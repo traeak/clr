@@ -45,13 +45,17 @@ whether a map has custody of the pointed-to values; `deinit` frees its backing
 storage only. Unlisted HashMap methods are unsupported until given focused
 boundary tests.
 
-The experimental `while (iterator.next()) |item|` traversal model executes one
-abstract payload pass. Therefore, destructively processing the payload of a
-known-empty HashMap is deliberately rejected with `InvalidReallocInput`: the
-HashMap override leaves the nonexistent value as a placeholder and the payload
-operation makes that missing provenance explicit. This conservative rejection
-is accepted for now; it does not claim that an empty runtime iterator actually
-yields an item.
+Loops over a HashMap iterator run like any other loop, until the analysis state
+repeats. `Iterator.next` describes the same set of entries on every pass, because
+CLR does not track which entries were already yielded. Freeing the yielded value
+inside the loop is therefore reported as a `DoubleFree`, even though each entry is
+visited once at runtime
+(`test/cases/std/hashmap_pointerunion_delete.zig`,
+`test/cases/std/hashmap_optional_configuration_cleanup.zig`).
+
+Processing the payload of a known-empty HashMap destructively is rejected with
+`InvalidReallocInput`: the nonexistent value is left as a placeholder. This
+conservative rejection does not claim that an empty iterator yields an item.
 
 This is a stdlib-specific override. User datastructures could eventually allow 
 similar analysis of user datas through a declarative refinement/tag mechanism 
@@ -109,25 +113,24 @@ multiple-source pointer gap below.
 
 ### Multiple-Source Pointers
 
-CLR does not yet model pointers whose target can legally come from multiple
-possible source GIDs as a first-class refinement. These pointers can arise after
-branch merges, indirect selection, or aggregate propagation where the pointer
-value is valid but the precise pointee identity is a set rather than a single
-GID.
+A pointer that may have come from several sources after a branch is represented
+as a `pointer_union` listing every candidate. Reads require every candidate to be
+valid, and writes apply to all of them. `destroy` and `free` require every
+candidate to be a live allocation of a matching allocator, so a stack-or-heap
+pointer is rejected.
 
-The intended model is not to reject all operations through such pointers. Some
-operations can safely fan out to every possible source, such as scalar writes
-that update equivalent state on each target, or narrow recursive structure
-updates where every candidate target supports the same field path. Other
-operations must remain illegal or require a stronger proof. In particular,
-destructive ownership/provenance operations such as `destroy`, `free`, or other
-delete-like actions should not be allowed through a multiple-source pointer
-unless the operation can prove exactly which allocation root is being consumed.
+Known gaps:
 
-Until this is represented explicitly, CLR can be either conservative or
-imprecise around merged pointer values: it may reject legal scalar/recursive
-updates, or it may require narrower special-case handling to avoid applying an
-unsafe destructive operation to an ambiguous source.
+- `free` accepts a slice that is a constant on some paths and an allocation on
+  others. This is how a growable list starts (`items = &.{}`), and freeing an empty
+  slice is a no-op. Lengths are not tracked, so a non-empty constant such as a
+  string literal is accepted in the same position.
+- `@fieldParentPtr` through a pointer union with one agreed field origin is not
+  implemented and panics. Conflicting origins are reported.
+- Whether memory was freed is not tied to which result a function returned. A
+  function that frees only on success, called with an `errdefer` that frees on
+  error, is reported as a `DoubleFree`. `File.readToEndAlloc` hits this through
+  `ArrayList.toOwnedSlice` (`test/cases/fd_safety/read_to_end_alloc_valid.zig`).
 
 ### Aliasing safety
 

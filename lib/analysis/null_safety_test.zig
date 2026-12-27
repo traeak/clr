@@ -582,3 +582,18 @@ test "aggregate_init incorporates null_safety from source elements" {
     const field1_ns = refinements.at(field1_gid).optional.analyte.null_safety.?;
     try std.testing.expect(field1_ns == .non_null);
 }
+
+test "br of an interned null marks the block result null" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [2]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    try Inst.apply(state, 1, .{ .br = .{
+        .block = 0,
+        .src = .{ .interned = .{ .ip_idx = 7, .ty = .{ .null = .{ .to = &.{ .scalar = .{} } } } } },
+    } });
+    try std.testing.expect(refinements.at(results[0].refinement.?).optional.analyte.null_safety.? == .null);
+}

@@ -633,6 +633,12 @@ pub const MemorySafety = union(enum) {
             .fnptr => return, // interned constant, can't track
         };
         const ptr_ref = refinements.at(ptr_idx);
+        if (ptr_ref.* == .pointer_union) {
+            // Candidates with conflicting field origins have no origin after the merge;
+            // fieldparentptr_safety reports that as an invalid @fieldParentPtr.
+            if (ptr_ref.pointer_union.analyte.fieldparentptr_safety == null) return;
+            std.debug.panic("field_parent_ptr: recovering parents through a pointer union is not implemented", .{});
+        }
         // field_parent_ptr should only receive pointers from codegen
         if (ptr_ref.* != .pointer) std.debug.panic("field_parent_ptr: expected pointer, got {s}", .{@tagName(ptr_ref.*)});
 
@@ -1058,6 +1064,10 @@ pub const MemorySafety = union(enum) {
         if (is_success) {
             // === SUCCESS BRANCH ===
             const old_slice_ref = refinements.at(old_slice_gid);
+            if (old_slice_ref.* == .pointer_union) {
+                remapUnionSource(refinements, ctx, old_slice_ref.pointer_union.members, new_region_gid);
+                return;
+            }
             if (old_slice_ref.* != .pointer) return;
 
             const old_region_gid = old_slice_ref.pointer.info.to;
@@ -1108,6 +1118,35 @@ pub const MemorySafety = union(enum) {
             // Mark the region as placeholder (unreachable memory behind null optional).
             paintSpatialMemory(refinements, new_region_gid, .{ .placeholder = {} });
         }
+    }
+
+    /// Successful remap of a slice with several possible sources. Only an allocated
+    /// source can have been remapped: the new region takes over its allocation and
+    /// every allocated source is freed. With none, success is unreachable.
+    fn remapUnionSource(
+        refinements: *Refinements,
+        ctx: *Context,
+        members: []const Refinements.Refinement.PointerInfo,
+        new_region_gid: Gid,
+    ) void {
+        const free_meta: Free = .{ .trace = ctx.captureTrace(), .name_at_free = null };
+        var new_ms: MemorySafety = .{ .error_stub = {} };
+        for (members) |member| {
+            const old_ms = getAnalytePtr(refinements.at(member.to)).memory_safety orelse
+                std.debug.panic("remap_setup: old_ms is null - old slice should have memory_safety", .{});
+            if (old_ms != .allocated) continue;
+            if (new_ms != .allocated) new_ms = .{
+                .allocated = .{
+                    .trace = ctx.captureTrace(),
+                    .allocator_gid = old_ms.allocated.allocator_gid,
+                    .type_id = old_ms.allocated.type_id,
+                    .freed = null,
+                    .root_gid = null, // New region is the root
+                },
+            };
+            setFreedRecursive(refinements, member.to, free_meta);
+        }
+        paintSpatialMemory(refinements, new_region_gid, new_ms);
     }
 
     /// cond_br handler for error path detection.
@@ -1213,7 +1252,7 @@ pub const MemorySafety = union(enum) {
     /// Called on function close to check for memory leaks and stack pointer escapes.
     /// With global refinements, args share entities directly with caller.
     /// Stack pointer escapes through args are detected by checking arg pointees.
-    pub fn onFinish(results: []Inst, ctx: *Context, refinements: *Refinements, return_gid: Gid) !void {
+    pub fn onFinish(results: []Inst, ctx: *Context, refinements: *Refinements, return_gid: Gid, locals_are_stale: bool) !void {
         const func_name = ctx.currentFunction();
 
         // Check for stack pointer escapes via pointer arguments
@@ -1296,6 +1335,7 @@ pub const MemorySafety = union(enum) {
         defer checked_pointees.deinit();
 
         for (results) |inst| {
+            if (locals_are_stale) break; // checked by ret_safe on every path
             const idx = inst.refinement orelse continue;
             const refinement = refinements.at(idx);
             if (refinement.* != .pointer) continue;
@@ -1325,6 +1365,8 @@ pub const MemorySafety = union(enum) {
                 if (ms == .allocated) {
                     const alloc_id = allocationRootGid(pointee_idx, ms.allocated);
                     if (arg_alloc_ids.contains(alloc_id)) continue;
+                    // Merging return paths copies allocations stored through arguments
+                    if (hasEquivalentAllocationInSet(refinements, &arg_reachable, ms.allocated)) continue;
                     if (return_alloc_ids.contains(alloc_id)) continue;
                     if (hasEquivalentAllocationInSet(refinements, &return_reachable, ms.allocated)) continue;
                     if (!in_main and global_alloc_ids.contains(alloc_id)) continue;
@@ -1417,6 +1459,9 @@ pub const MemorySafety = union(enum) {
                 }
                 break :blk isReachableFromInner(refinements, target_gid, p.info.to, depth + 1);
             },
+            .pointer_union => |p| for (p.members) |member| {
+                if (isReachableFromInner(refinements, target_gid, member.to, depth + 1)) break true;
+            } else false,
             .optional => |o| isReachableFromInner(refinements, target_gid, o.to, depth + 1),
             .errorunion => |e| isReachableFromInner(refinements, target_gid, e.to, depth + 1),
             .@"struct" => |s| blk: {
@@ -1649,6 +1694,20 @@ pub const MemorySafety = union(enum) {
                     }
                 }
                 return hasMatchingAllocationInner(refinements, p.info.to, allocation_root_gid, depth + 1);
+            },
+            .pointer_union => |p| {
+                for (p.members) |member| {
+                    if (hasMatchingAllocationInner(refinements, member.to, allocation_root_gid, depth + 1)) return true;
+                }
+                return false;
+            },
+            .hashmap => |h| {
+                if (hasMatchingAllocationInner(refinements, h.metadata_gid, allocation_root_gid, depth + 1)) return true;
+                for (h.entries) |entry| {
+                    if (hasMatchingAllocationInner(refinements, entry.key, allocation_root_gid, depth + 1) or
+                        hasMatchingAllocationInner(refinements, entry.value, allocation_root_gid, depth + 1)) return true;
+                }
+                return false;
             },
             .optional => |o| return hasMatchingAllocationInner(refinements, o.to, allocation_root_gid, depth + 1),
             .errorunion => |e| return hasMatchingAllocationInner(refinements, e.to, allocation_root_gid, depth + 1),
@@ -2044,6 +2103,15 @@ pub const MemorySafety = union(enum) {
         // Set memory_safety on result pointer
         const result_ref_idx = requireResult(state, index, "memory_safety.ptr_elem_ptr");
         const result_ref = refinements.at(result_ref_idx);
+        if (result_ref.* == .pointer_union) {
+            // The result is derived from the base pointer, whichever candidate it holds.
+            const base_inst = params.base.inst; // tag handler only accepts inst bases
+            result_ref.pointer_union.analyte.memory_safety = .{ .stack = .{
+                .trace = ctx.captureTrace(),
+                .root_gid = results[base_inst].refinement.?,
+            } };
+            return checkPtrUseAfterFree(state, params.base);
+        }
         if (result_ref.* != .pointer) return;
 
         const base_ref: Gid = switch (params.base) {
@@ -3271,10 +3339,9 @@ pub const MemorySafety = union(enum) {
         const refinements = state.refinements;
 
         const ptr_idx = state.results[index].refinement orelse return;
-        const ptr = &refinements.at(ptr_idx).pointer;
 
         // If pointer already has memory_safety, nothing to do (shared from source)
-        if (ptr.analyte.memory_safety != null) return;
+        if (getAnalytePtr(refinements.at(ptr_idx)).memory_safety != null) return;
 
         // Source had no memory_safety - paint only the top-level pointer.
         // paintSpatialMemory stops at pointer indirection, so the region keeps
@@ -3507,6 +3574,21 @@ pub const MemorySafety = union(enum) {
 
     pub fn preserve_early_return_payload(refinements: *Refinements, gid: Gid) bool {
         return containsReachableAllocation(refinements, gid, 0);
+    }
+
+    /// Whether a pointer target is only a stand-in: the payload slot of an error or
+    /// null result, which no pointer on that path really refers to.
+    pub fn target_absent(refinements: *Refinements, gid: Gid) bool {
+        const ms = getMemorySafety(refinements.at(gid)) orelse return false;
+        return ms == .placeholder or ms == .error_stub;
+    }
+
+    /// Whether an entity that is still allocated in one path was freed in the merged table.
+    pub fn ended_on_other_path(merged: *Refinements, path: *Refinements, gid: Gid) bool {
+        const merged_ms = getMemorySafety(merged.at(gid)) orelse return false;
+        const path_ms = getMemorySafety(path.at(gid)) orelse return false;
+        if (merged_ms != .allocated or path_ms != .allocated) return false;
+        return merged_ms.allocated.freed != null and path_ms.allocated.freed == null;
     }
 
     fn containsReachableAllocation(refinements: *Refinements, gid: Gid, depth: usize) bool {
@@ -4110,11 +4192,13 @@ pub const MemorySafety = union(enum) {
         if (entry.* != .@"struct" or entry.@"struct".fields.len != 2) {
             @panic("hashmap Iterator.next payload is not a two-field entry struct");
         }
+        // Composing entries can reallocate the table and invalidate the entry pointer.
+        const entry_fields = entry.@"struct".fields;
         if (composeHashMapEntries(state, map_gid, .key) catch @panic("out of memory")) |keys_gid| {
-            paintPrivilegedHashMapView(state, entry.@"struct".fields[0], map_gid, keys_gid);
+            paintPrivilegedHashMapView(state, entry_fields[0], map_gid, keys_gid);
         }
         if (composeHashMapEntries(state, map_gid, .value) catch @panic("out of memory")) |values_gid| {
-            paintPrivilegedHashMapView(state, entry.@"struct".fields[1], map_gid, values_gid);
+            paintPrivilegedHashMapView(state, entry_fields[1], map_gid, values_gid);
         }
     }
 
@@ -4394,8 +4478,10 @@ pub const MemorySafety = union(enum) {
 
         const copied_gid = refinements.valueCopy(source_gid) catch @panic("out of memory");
         const copied = refinements.at(copied_gid).*;
-        slot.* = copied;
-        switch (slot.*) {
+        // valueCopy can grow the table, so the earlier slot pointer may be stale.
+        const current_slot = refinements.at(slot_gid);
+        current_slot.* = copied;
+        switch (current_slot.*) {
             .void, .noreturn, .unimplemented => {},
             inline else => |*data| data.gid = slot_gid,
         }
@@ -4421,9 +4507,12 @@ pub const MemorySafety = union(enum) {
         const result_gid = requireResult(state, index, "hashmap getPtr");
         const result = state.refinements.at(result_gid);
         if (result.* != .optional) @panic("hashmap getPtr result is not optional");
-        const pointer = state.refinements.at(result.optional.to);
-        if (pointer.* != .pointer) @panic("hashmap getPtr payload is not pointer");
-        pointer.pointer.info.to = composeHashMapEntries(state, map_gid, .value) catch @panic("out of memory") orelse return;
+        const pointer_gid = result.optional.to;
+        if (state.refinements.at(pointer_gid).* != .pointer) @panic("hashmap getPtr payload is not pointer");
+        const value_gid = composeHashMapEntries(state, map_gid, .value) catch @panic("out of memory") orelse return;
+        // Composing entries can grow the table, so look the pointer up afterwards.
+        const pointer = state.refinements.at(pointer_gid);
+        pointer.pointer.info.to = value_gid;
 
         const metadata_ms = state.refinements.at(map_gid).hashmap.analyte.memory_safety orelse
             @panic("hashmap getPtr before storage initialization");
@@ -4447,7 +4536,9 @@ pub const MemorySafety = union(enum) {
         const result_gid = requireResult(state, index, "hashmap get");
         const result = state.refinements.at(result_gid);
         if (result.* != .optional) @panic("hashmap get result is not optional");
-        result.optional.to = composeHashMapEntries(state, map_gid, .value) catch @panic("out of memory") orelse return;
+        const value_gid = composeHashMapEntries(state, map_gid, .value) catch @panic("out of memory") orelse return;
+        // Composing entries can grow the table, so look the result up again.
+        state.refinements.at(result_gid).optional.to = value_gid;
     }
 
     fn handleHashMapManagedDeinit(state: State, args: []const tag.Src) void {
@@ -5229,7 +5320,7 @@ pub const MemorySafety = union(enum) {
             .allocated => |a| {
                 if (a.root_gid != null) return reportFreeFieldPointer(ctx, a);
                 if (a.freed) |previous_free| return reportDoubleFree(ctx, a, previous_free);
-                if (a.allocator_gid != destroy_allocator.gid) {
+                if (a.allocator_gid != destroy_allocator.gid and a.type_id != destroy_allocator.type_id) {
                     return reportMismatchedAllocator(ctx, a, destroy_allocator.type_id);
                 }
                 if (pointee.getMultiplicity() == .region) return reportMethodMismatch(ctx, a, true, false);
@@ -5408,7 +5499,15 @@ pub const MemorySafety = union(enum) {
         const ptr_refinement = refinements.at(ptr_idx);
         if (ptr_refinement.* == .pointer_union) {
             const alloc_id = resolveAllocatorIdentity(results, refinements, allocator_src, "allocator_free") orelse return error.InvalidReallocInput;
-            for (ptr_refinement.pointer_union.members) |member| {
+            const members = ptr_refinement.pointer_union.members;
+            // A slice that starts as a constant (items = &.{}) and is allocated on some
+            // path is freed unconditionally: freeing an empty slice is a no-op. Lengths
+            // aren't tracked, so a non-empty constant is let through here as well.
+            const has_allocated = for (members) |member| {
+                if (isAllocatedMember(refinements, member)) break true;
+            } else false;
+            for (members) |member| {
+                if (has_allocated and isInternedMember(refinements, member)) continue;
                 try validateFreePointerMember(refinements, ctx, member, alloc_id, allow_interned_noop);
             }
             const slice_inst: ?usize = switch (slice_src) {
@@ -5501,6 +5600,16 @@ pub const MemorySafety = union(enum) {
         return alloc_id;
     }
 
+    fn isAllocatedMember(refinements: *Refinements, member: Refinements.Refinement.PointerInfo) bool {
+        const ms = getAnalytePtr(refinements.at(member.to)).memory_safety orelse return false;
+        return ms == .allocated;
+    }
+
+    fn isInternedMember(refinements: *Refinements, member: Refinements.Refinement.PointerInfo) bool {
+        const ms = getAnalytePtr(refinements.at(member.to)).memory_safety orelse return false;
+        return ms == .interned;
+    }
+
     fn validateFreePointerMember(
         refinements: *Refinements,
         ctx: *Context,
@@ -5521,7 +5630,11 @@ pub const MemorySafety = union(enum) {
             .allocated => |a| {
                 if (a.root_gid != null) return reportFreeFieldPointer(ctx, a);
                 if (a.freed) |previous_free| return reportDoubleFree(ctx, a, previous_free);
-                if (a.allocator_gid != allocator.gid) return reportMismatchedAllocator(ctx, a, allocator.type_id);
+                // Like the single-pointer check: an allocator passed through a call or a
+                // field is a separate entity, so only a different type is a mismatch.
+                if (a.allocator_gid != allocator.gid and a.type_id != allocator.type_id) {
+                    return reportMismatchedAllocator(ctx, a, allocator.type_id);
+                }
                 if (pointee.getMultiplicity() != .region and member.raw_bytes == null) {
                     return reportMethodMismatch(ctx, a, false, true);
                 }

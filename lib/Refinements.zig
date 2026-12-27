@@ -1430,8 +1430,54 @@ pub fn hash(self: *Refinements) u64 {
     var result: u64 = 0;
     for (self.list.items) |ref| {
         result ^= hashRefinement(ref);
+        if (ref == .hashmap) result ^= self.hashEntrySet(ref.hashmap.entries);
+        if (ref == .pointer_union) result ^= self.hashCandidateSet(ref.pointer_union.members);
     }
     return result;
+}
+
+/// Hash hashmap entries as a set of key/value states. Entry GIDs are fresh on
+/// every put, so hashing them would stop a loop containing put() from ever
+/// converging; a repeated state adds no new information.
+fn hashEntrySet(self: *Refinements, entries: []const Refinement.HashMapRef.Entry) u64 {
+    var result: u64 = 0;
+    for (entries, 0..) |entry, i| {
+        const entry_hash = self.hashEntry(entry);
+        const seen = for (entries[0..i]) |prior| {
+            if (self.hashEntry(prior) == entry_hash) break true;
+        } else false;
+        if (!seen) result ^= entry_hash;
+    }
+    return result;
+}
+
+/// Hash pointer union candidates as a set of target states, for the same reason:
+/// a loop that reallocates a buffer creates new targets on every pass.
+fn hashCandidateSet(self: *Refinements, members: []const Refinement.PointerInfo) u64 {
+    var result: u64 = 0;
+    for (members, 0..) |member, i| {
+        const member_hash = self.hashCandidate(member);
+        const seen = for (members[0..i]) |prior| {
+            if (self.hashCandidate(prior) == member_hash) break true;
+        } else false;
+        if (!seen) result ^= member_hash;
+    }
+    return result;
+}
+
+fn hashCandidate(self: *Refinements, member: Refinement.PointerInfo) u64 {
+    var hasher = std.hash.Wyhash.init(2);
+    hasher.update(std.mem.asBytes(&hashRefinement(self.at(member.to).*)));
+    hasher.update(&.{@intFromEnum(member.multiplicity)});
+    if (member.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
+    return hasher.final();
+}
+
+fn hashEntry(self: *Refinements, entry: Refinement.HashMapRef.Entry) u64 {
+    var hasher = std.hash.Wyhash.init(1);
+    hasher.update(std.mem.asBytes(&hashRefinement(self.at(entry.key).*)));
+    hasher.update(std.mem.asBytes(&hashRefinement(self.at(entry.value).*)));
+    return hasher.final();
 }
 
 fn hashRefinement(ref: Refinement) u64 {
@@ -1454,11 +1500,7 @@ fn hashRefinement(ref: Refinement) u64 {
         },
         .pointer_union => |p| {
             hashAnalyte(p.analyte, &hasher);
-            for (p.members) |member| {
-                hasher.update(std.mem.asBytes(&member.to));
-                hasher.update(&.{@intFromEnum(member.multiplicity)});
-                if (member.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
-            }
+            // Members are hashed by hashCandidateSet, which needs the whole table.
         },
         .optional => |o| hashAnalyte(o.analyte, &hasher),
         .errorunion => |e| hashAnalyte(e.analyte, &hasher),
@@ -1469,10 +1511,7 @@ fn hashRefinement(ref: Refinement) u64 {
         .hashmap => |h| {
             hashAnalyte(h.analyte, &hasher);
             hasher.update(std.mem.asBytes(&h.metadata_gid));
-            for (h.entries) |entry| {
-                hasher.update(std.mem.asBytes(&entry.key));
-                hasher.update(std.mem.asBytes(&entry.value));
-            }
+            // Entries are hashed by hashEntrySet, which needs the whole table.
         },
         .fnptr => |f| {
             hashAnalyte(f.analyte, &hasher);
@@ -1573,4 +1612,80 @@ test "pointer union valueCopy owns slot analyte and preserves targets" {
     } };
     try std.testing.expect(copied.pointer_union.analyte.undefined_safety.? == .defined);
     refinements.testValid(union_gid);
+}
+
+test "hash is stable when structurally equal hashmap entries accumulate" {
+    const allocator = std.testing.allocator;
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const map_gid = try refinements.appendEntity(try tag.typeToRefinement(.{ .hashmap = .{ .type_id = 1 } }, &refinements));
+
+    // A loop body that calls put() adds one entry per analysis pass. Convergence
+    // detection relies on the hash settling even though the entry GIDs are new.
+    var hashes: [3]u64 = undefined;
+    for (&hashes) |*result| {
+        const key = try refinements.appendEntity(.{ .scalar = .{} });
+        const value = try refinements.appendEntity(.{ .scalar = .{} });
+        const map = &refinements.at(map_gid).hashmap;
+        map.entries = try allocator.realloc(map.entries, map.entries.len + 1);
+        map.entries[map.entries.len - 1] = .{ .key = key, .value = value };
+        result.* = refinements.hash();
+    }
+    try std.testing.expectEqual(hashes[0], hashes[1]);
+    try std.testing.expectEqual(hashes[1], hashes[2]);
+}
+
+test "hash changes when a hashmap gains a structurally different entry" {
+    const allocator = std.testing.allocator;
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const map_gid = try refinements.appendEntity(try tag.typeToRefinement(.{ .hashmap = .{ .type_id = 1 } }, &refinements));
+    const plain = try refinements.appendEntity(.{ .scalar = .{} });
+    const defined = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const map = &refinements.at(map_gid).hashmap;
+    map.entries = try allocator.realloc(map.entries, 1);
+    map.entries[0] = .{ .key = plain, .value = plain };
+    const before = refinements.hash();
+    map.entries = try allocator.realloc(map.entries, 2);
+    map.entries[1] = .{ .key = plain, .value = defined };
+    try std.testing.expect(before != refinements.hash());
+}
+
+test "hash is stable when pointer union candidates are replaced by equal ones" {
+    const allocator = std.testing.allocator;
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const region: Refinement = .{ .scalar = .{ .multiplicity = .region } };
+    const union_gid = try refinements.appendEntity(.{ .pointer_union = .{ .members = try allocator.alloc(Refinement.PointerInfo, 0) } });
+
+    // A loop that reallocates a buffer produces new candidates on every pass.
+    var seen: [4]u64 = undefined;
+    for (&seen) |*result| {
+        const members = try allocator.alloc(Refinement.PointerInfo, 2);
+        for (members) |*member| member.* = .{ .to = try refinements.appendEntity(region) };
+        allocator.free(refinements.at(union_gid).pointer_union.members);
+        refinements.at(union_gid).pointer_union.members = members;
+        result.* = refinements.hash();
+    }
+    try std.testing.expectEqual(seen[0], seen[2]);
+    try std.testing.expectEqual(seen[1], seen[3]);
+}
+
+test "hash distinguishes pointer unions with different candidate states" {
+    const allocator = std.testing.allocator;
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const plain = try refinements.appendEntity(.{ .scalar = .{} });
+    const region = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region } });
+    const defined = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const union_gid = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = plain }, .{ .to = region } }),
+    } });
+    const before = refinements.hash();
+    refinements.at(union_gid).pointer_union.members[1].to = defined;
+    try std.testing.expect(before != refinements.hash());
 }

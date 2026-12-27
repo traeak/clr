@@ -124,6 +124,11 @@ load test_helper
     [ "$status" -eq 0 ]
 }
 
+@test "preserves candidates when converting a multipointer array to a slice" {
+    run compile_and_run "$TEST_CASES/allocator_safety/if/multipointer_array_to_slice_ok.zig"
+    [ "$status" -eq 0 ]
+}
+
 # =============================================================================
 # Switch memory safety tests
 # =============================================================================

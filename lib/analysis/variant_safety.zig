@@ -814,12 +814,14 @@ pub const VariantSafety = struct {
                 if (u.analyte.variant_safety == null) {
                     const allocator = refinements.list.allocator;
                     u.analyte.variant_safety = src_vs.copy(allocator) catch @panic("OOM");
+                    // copyTo can grow the table and invalidate u, but not the field list
+                    const dst_fields = u.fields;
 
                     // Also copy field entities for active variants
                     for (src_vs.active_metas, 0..) |meta_opt, i| {
                         if (meta_opt != null) {
-                            if (i < src_u.fields.len and i < u.fields.len) {
-                                if (u.fields[i] == null) {
+                            if (i < src_u.fields.len and i < dst_fields.len) {
+                                if (dst_fields[i] == null) {
                                     if (src_u.fields[i]) |src_field_gid| {
                                         const src_field_ref = refinements.at(src_field_gid).*;
                                         const copied_gid = Refinements.Refinement.copyTo(src_field_ref, refinements, refinements) catch @panic("OOM");

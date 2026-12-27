@@ -1247,6 +1247,30 @@ pub const RetLoad = struct {
 /// pointer entity. We only update the pointee's analysis state.
 /// Update .to references from dest to match src.
 /// Used when storing a struct to ensure pointer/optional/etc fields share targets.
+/// Point a pointer slot at everything the source pointer may point at. Either side
+/// may be a pointer union. The slot keeps its own GID and analysis state.
+fn retargetPointerSlot(refinements: *Refinements, dest_gid: Gid, src_gid: Gid) void {
+    if (dest_gid == src_gid) return;
+    const allocator = refinements.list.allocator;
+    const dest = refinements.at(dest_gid);
+    const analyte = switch (dest.*) {
+        .pointer => |p| p.analyte,
+        .pointer_union => |p| p.analyte,
+        else => @panic("retargetPointerSlot: destination is not a pointer"),
+    };
+    const new_value: Refinement = switch (refinements.at(src_gid).*) {
+        .pointer => |p| .{ .pointer = .{ .gid = dest_gid, .analyte = analyte, .info = p.info } },
+        .pointer_union => |p| .{ .pointer_union = .{
+            .gid = dest_gid,
+            .analyte = analyte,
+            .members = allocator.dupe(Refinement.PointerInfo, p.members) catch @panic("out of memory"),
+        } },
+        else => @panic("retargetPointerSlot: source is not a pointer"),
+    };
+    if (dest.* == .pointer_union) allocator.free(dest.pointer_union.members);
+    dest.* = new_value;
+}
+
 fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid) void {
     const dest_ref = refinements.at(dest_gid);
     const src_ref = refinements.at(src_gid);
@@ -1256,16 +1280,13 @@ fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid)
             if (src_ref.* == .pointer) {
                 // Share the same target
                 p.info.to = src_ref.pointer.info.to;
+            } else if (src_ref.* == .pointer_union) {
+                retargetPointerSlot(refinements, dest_gid, src_gid);
             }
         },
-        .pointer_union => |*p| {
-            if (src_ref.* != .pointer_union) return;
-            if (p.members.len != src_ref.pointer_union.members.len) {
-                @panic("updateFieldReferences: pointer union member count mismatch");
-            }
-            for (p.members, src_ref.pointer_union.members) |*dest_member, src_member| {
-                dest_member.to = src_member.to;
-            }
+        .pointer_union => {
+            if (src_ref.* != .pointer and src_ref.* != .pointer_union) return;
+            retargetPointerSlot(refinements, dest_gid, src_gid);
         },
         .optional => |*o| {
             if (src_ref.* == .optional) {
@@ -1420,6 +1441,13 @@ pub const Store = struct {
                         p.info.to = src.pointer.info.to;
                         p.info.raw_bytes = src.pointer.info.raw_bytes;
                         p.info.packed_field = src.pointer.info.packed_field;
+                    } else if (src.* == .pointer_union) {
+                        retargetPointerSlot(state.refinements, pointee_gid, src_ref);
+                    }
+                },
+                .pointer_union => {
+                    if (src.* == .pointer or src.* == .pointer_union) {
+                        retargetPointerSlot(state.refinements, pointee_gid, src_ref);
                     }
                 },
                 .optional => |*o| {
@@ -1427,7 +1455,7 @@ pub const Store = struct {
                     // Do not alias the source payload subtree directly.
                     if (src.* == .optional) {
                         o.to = try state.refinements.valueCopy(src.optional.to);
-                    } else if (src.* == .pointer) {
+                    } else if (src.* == .pointer or src.* == .pointer_union) {
                         // Storing pointer into optional<pointer> slot (e.g., `?*T = ptr`)
                         // installs a copied pointer value as the optional payload.
                         o.to = try state.refinements.valueCopy(src_ref);
@@ -2359,12 +2387,17 @@ pub const ArrayToSlice = struct {
         };
         if (state.results[src_idx].refinement) |src_gid| {
             const src_ref = state.refinements.at(src_gid);
-            if (src_ref.* != .pointer) @panic("ArrayToSlice: expected pointer source");
-            const region_gid = src_ref.pointer.info.to;
-            const new_ptr_gid = try state.refinements.appendEntity(.{ .pointer = .{ .info = .{
-                .to = region_gid,
-                .raw_bytes = src_ref.pointer.info.raw_bytes,
-            } } });
+            const new_ref: Refinement = switch (src_ref.*) {
+                .pointer => |p| .{ .pointer = .{ .info = .{
+                    .to = p.info.to,
+                    .raw_bytes = p.info.raw_bytes,
+                } } },
+                .pointer_union => |p| .{ .pointer_union = .{
+                    .members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, p.members),
+                } },
+                else => @panic("ArrayToSlice: expected pointer source"),
+            };
+            const new_ptr_gid = try state.refinements.appendEntity(new_ref);
             state.results[index].refinement = new_ptr_gid;
         } else {
             // Source has no refinement - create fresh
@@ -2435,12 +2468,18 @@ pub const PtrElemPtr = struct {
         // base is the slice value: pointer → region → element
         const base_refinement = state.refinements.at(base_ref).*;
         // Slice is pointer → region
-        const ptr = base_refinement.pointer;
         if (!base_refinement.hasRegionAccess(state.refinements)) @panic("ptr_elem_ptr: expected pointer to region");
-        _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer = .{ .info = .{
-            .to = ptr.info.to,
-            .raw_bytes = ptr.info.raw_bytes,
-        } } });
+        const result: Refinement = switch (base_refinement) {
+            .pointer => |ptr| .{ .pointer = .{ .info = .{
+                .to = ptr.info.to,
+                .raw_bytes = ptr.info.raw_bytes,
+            } } },
+            .pointer_union => |ptr| .{ .pointer_union = .{
+                .members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, ptr.members),
+            } },
+            else => @panic("ptr_elem_ptr: expected pointer base"),
+        };
+        _ = try Inst.clobberInst(state.refinements, state.results, index, result);
         try splat(.ptr_elem_ptr, state, index, self);
     }
 };
@@ -2754,7 +2793,8 @@ pub const SliceFieldPtr = struct {
         // Create a pointer whose .to is the slice GID, so stores update the original slice
         // But for ptr_slice_len_ptr, result is pointer to SCALAR, so we need type-based creation
         const result_is_ptr_to_ptr = self.ty == .pointer and self.ty.pointer.to.* == .pointer;
-        if (slice_ref.* == .pointer and result_is_ptr_to_ptr) {
+        const slice_is_ptr = slice_ref.* == .pointer or slice_ref.* == .pointer_union;
+        if (slice_is_ptr and result_is_ptr_to_ptr) {
             // Create pointer pointing to the existing slice entity
             // DON'T call splatInit here - that would traverse into the existing slice
             // and overwrite its memory_safety (e.g., changing .interned to .stack).
@@ -2786,10 +2826,12 @@ pub fn splat(comptime tag: anytype, state: State, index: usize, payload: anytype
 /// Called at the end of each function to allow analyses to perform final checks.
 /// Each analysis can implement `onFinish` to do end-of-function processing
 /// (e.g., memory leak detection after all paths have been processed).
-pub fn splatFinish(results: []Inst, ctx: *Context, refinements: *Refinements, return_gid: Gid) !void {
+/// locals_are_stale: no path reached the end of the function, so its local results
+/// don't describe a real state (see Inst.onFinish).
+pub fn splatFinish(results: []Inst, ctx: *Context, refinements: *Refinements, return_gid: Gid, locals_are_stale: bool) !void {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "onFinish")) {
-            try Analysis.onFinish(results, ctx, refinements, return_gid);
+            try Analysis.onFinish(results, ctx, refinements, return_gid, locals_are_stale);
         }
     }
 }
@@ -2969,7 +3011,9 @@ pub fn splatMergeEarlyReturns(
         };
     }
 
-    try splatMerge(.early_return, results, ctx, refinements, branches, base_gid, null, null);
+    // Only entities older than this call are the same in every returning path. Paths
+    // leave at different points, so later GIDs can name unrelated entities.
+    try splatMerge(.early_return, results, ctx, refinements, branches, base_gid, base_gid, null);
 
     // Also merge the return value from all early_returns.
     // The return_gid is not in the results table (ret_safe sets result to void),
@@ -2999,9 +3043,6 @@ pub fn splatMergeEarlyReturns(
         var copied_dummy = std.AutoHashMap(Gid, void).init(allocator);
         defer copied_dummy.deinit();
 
-        // base_len is current refinements length - entities >= this were created in branches
-        const merge_base_len: Gid = @intCast(refinements.list.items.len);
-
         try mergeRefinementRecursive(
             .early_return,
             allocator,
@@ -3012,7 +3053,7 @@ pub fn splatMergeEarlyReturns(
             branch_gids,
             &merged,
             &copied_dummy,
-            merge_base_len,
+            base_gid,
         );
     }
 }
@@ -3338,6 +3379,33 @@ fn splatPreserveEarlyReturnPayload(refinements: *Refinements, gid: Gid) bool {
     return false;
 }
 
+/// Ask the analyses whether the wrapper at gid is known to hold no payload.
+fn splatPayloadAbsent(refinements: *Refinements, gid: Gid) bool {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "payload_absent")) {
+            if (Analysis.payload_absent(refinements, gid)) return true;
+        }
+    }
+    return false;
+}
+
+/// Drop branches whose wrapper holds no payload, so their stale payload slot isn't
+/// merged as a candidate value. Does nothing if no branch holds a payload.
+fn dropAbsentPayloads(branches: []const ?State, branch_gids: []?Gid) void {
+    const any_present = for (branches, branch_gids) |branch_opt, gid_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        const gid = gid_opt orelse continue; // not present in this branch
+        if (!splatPayloadAbsent(branch.refinements, gid)) break true;
+    } else false;
+    if (!any_present) return;
+
+    for (branches, branch_gids) |branch_opt, *gid_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        const gid = gid_opt.* orelse continue; // not present in this branch
+        if (splatPayloadAbsent(branch.refinements, gid)) gid_opt.* = null;
+    }
+}
+
 /// Merge a specific GID across terminal states by result index.
 /// Used for entities created inside switch cases that don't exist in main results.
 pub fn splatMergeByGid(
@@ -3426,6 +3494,135 @@ fn followBranchGids(
 
 /// Recursively merge a refinement and its nested refinements.
 /// Calls analysis merge functions at each node, then recurses into children.
+/// Everything the pointer value at gid may point at. Borrows from the table.
+fn pointerCandidates(refinements: *Refinements, gid: Gid) []const Refinement.PointerInfo {
+    return switch (refinements.at(gid).*) {
+        .pointer => |*p| (&p.info)[0..1],
+        .pointer_union => |p| p.members,
+        else => @panic("pointer merge branch did not contain a pointer"),
+    };
+}
+
+fn samePointerTargets(lhs: []const Refinement.PointerInfo, rhs: []const Refinement.PointerInfo) bool {
+    if (lhs.len != rhs.len) return false;
+    for (lhs, rhs) |l, r| {
+        if (l.to != r.to) return false;
+    }
+    return true;
+}
+
+/// Whether an early return's pointer target should survive the merge: it exists on
+/// that path and no other path has freed it. A target older than the call is one
+/// shared entity, so it can't be live on one path and freed on another.
+fn isPreservedCandidate(refinements: *Refinements, branch: State, candidate: Refinement.PointerInfo, base_len: Gid) bool {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "target_absent")) {
+            if (Analysis.target_absent(branch.refinements, candidate.to)) return false;
+        }
+    }
+    if (candidate.to >= base_len) return true;
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "ended_on_other_path")) {
+            if (Analysis.ended_on_other_path(refinements, branch.refinements, candidate.to)) return false;
+        }
+    }
+    return true;
+}
+
+/// Whether some path carries out a tracked allocation worth preserving.
+fn anyPreservedCandidate(refinements: *Refinements, branches: []const ?State, branch_gids: []const ?Gid, base_len: Gid) bool {
+    for (branches, branch_gids) |branch_opt, gid_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        const gid = gid_opt orelse continue; // not present in this branch
+        for (pointerCandidates(branch.refinements, gid)) |candidate| {
+            if (!splatPreserveEarlyReturnPayload(branch.refinements, candidate.to)) continue;
+            if (isPreservedCandidate(refinements, branch, candidate, base_len)) return true;
+        }
+    }
+    return false;
+}
+
+/// Replace a pointer slot with every target it may hold after the branches: one
+/// pointer if they agree on a single target, a pointer union otherwise. The slot
+/// keeps its own analysis state; candidates only describe provenance.
+fn mergePointerCandidates(
+    allocator: std.mem.Allocator,
+    refinements: *Refinements,
+    orig_gid: Gid,
+    branches: []const ?State,
+    branch_gids: []const ?Gid,
+    copied_from_branch: *std.AutoHashMap(Gid, void),
+    base_len: Gid,
+) !void {
+    return mergeCandidates(false, allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+}
+
+/// mergePointerCandidates limited to targets worth carrying out of an early return.
+/// At least one must exist (see anyPreservedCandidate).
+fn mergePreservedCandidates(
+    allocator: std.mem.Allocator,
+    refinements: *Refinements,
+    orig_gid: Gid,
+    branches: []const ?State,
+    branch_gids: []const ?Gid,
+    copied_from_branch: *std.AutoHashMap(Gid, void),
+    base_len: Gid,
+) !void {
+    return mergeCandidates(true, allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+}
+
+fn mergeCandidates(
+    comptime only_preserved: bool,
+    allocator: std.mem.Allocator,
+    refinements: *Refinements,
+    orig_gid: Gid,
+    branches: []const ?State,
+    branch_gids: []const ?Gid,
+    copied_from_branch: *std.AutoHashMap(Gid, void),
+    base_len: Gid,
+) !void {
+    var members: std.ArrayListUnmanaged(Refinement.PointerInfo) = .empty;
+    defer members.deinit(allocator);
+
+    for (branches, branch_gids) |branch_opt, gid_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        const gid = gid_opt orelse continue; // not present in this branch
+        try copied_from_branch.put(gid, {});
+        try Refinement.collectReachableGids(branch.refinements.at(gid).*, branch.refinements, copied_from_branch);
+
+        for (pointerCandidates(branch.refinements, gid)) |candidate| {
+            if (only_preserved and !isPreservedCandidate(refinements, branch, candidate, base_len)) continue;
+            var member = candidate;
+            if (candidate.to >= base_len) {
+                // Created inside the branch, so it needs a counterpart here.
+                member.to = try Refinement.copyValuePreservingPointerTargets(candidate.to, branch.refinements, refinements);
+            }
+            // Targets that predate the branches can be candidates of several of them.
+            const known = for (members.items) |existing| {
+                if (std.meta.eql(existing, member)) break true;
+            } else false;
+            if (!known) try members.append(allocator, member);
+        }
+    }
+
+    // Reacquire: the copies above may have reallocated the table.
+    const slot = refinements.at(orig_gid);
+    const analyte = switch (slot.*) {
+        inline .pointer, .pointer_union => |p| p.analyte,
+        else => @panic("mergePointerCandidates: slot is not a pointer"),
+    };
+    const new_value: Refinement = if (members.items.len == 1)
+        .{ .pointer = .{ .gid = orig_gid, .analyte = analyte, .info = members.items[0] } }
+    else
+        .{ .pointer_union = .{
+            .gid = orig_gid,
+            .analyte = analyte,
+            .members = try allocator.dupe(Refinement.PointerInfo, members.items),
+        } };
+    if (slot.* == .pointer_union) allocator.free(slot.pointer_union.members);
+    slot.* = new_value;
+}
+
 fn mergeRefinementRecursive(
     comptime merge_tag: anytype,
     allocator: std.mem.Allocator,
@@ -3467,12 +3664,20 @@ fn mergeRefinementRecursive(
                 const branch = branch_opt orelse continue;
                 const gid = gid_opt orelse continue;
                 const branch_ref = branch.refinements.at(gid).*;
-                if (branch_ref == .pointer_union) {
-                    try copied_from_branch.put(gid, {});
-                    try Refinement.collectReachableGids(branch_ref, branch.refinements, copied_from_branch);
-                    try Refinement.copyToSlot(orig_gid, branch_ref, branch.refinements, refinements);
-                    return;
+                if (branch_ref != .pointer_union) continue;
+                if (merge_tag != .early_return) {
+                    return mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
                 }
+                // Early returns mix real payloads with error-path placeholders, which
+                // are not candidates. Keep what each path really holds; if no path holds
+                // a tracked allocation, keep the first union.
+                if (anyPreservedCandidate(refinements, branches, branch_gids, base_len)) {
+                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                }
+                try copied_from_branch.put(gid, {});
+                try Refinement.collectReachableGids(branch_ref, branch.refinements, copied_from_branch);
+                try Refinement.copyToSlot(orig_gid, branch_ref, branch.refinements, refinements);
+                return;
             }
 
             var first_target: ?Gid = null;
@@ -3524,6 +3729,10 @@ fn mergeRefinementRecursive(
             // the existing structural payload merge so the successful return shape
             // remains available to the caller.
             if (merge_tag == .early_return) {
+                // Paths that hand back different allocations are a real selection.
+                if (anyPreservedCandidate(refinements, branches, branch_gids, base_len)) {
+                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                }
                 for (branches, branch_gids) |branch_opt, gid_opt| {
                     const branch = branch_opt orelse continue;
                     const gid = gid_opt orelse continue;
@@ -3535,43 +3744,45 @@ fn mergeRefinementRecursive(
                 return;
             }
 
-            // The original pointer's analyte describes the GID slot being replaced.
-            // Candidate members are provenance only; they must never own analysis state.
-            const union_analyte = try p.analyte.copy(allocator);
-            errdefer union_analyte.deinit(allocator);
-            const members = try allocator.alloc(Refinement.PointerInfo, member_count);
-            errdefer allocator.free(members);
-            var member_index: usize = 0;
+            try mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+        },
+        .pointer_union => |p| {
+            var changed = false;
             for (branches, branch_gids) |branch_opt, gid_opt| {
                 const branch = branch_opt orelse continue;
                 const gid = gid_opt orelse continue;
-                const source_pointer = branch.refinements.at(gid).pointer;
-                try copied_from_branch.put(gid, {});
-                try Refinement.collectReachableGids(branch.refinements.at(gid).*, branch.refinements, copied_from_branch);
-
-                var member = source_pointer.info;
-                member.to = if (member.to < base_len)
-                    member.to
-                else
-                    try Refinement.copyValuePreservingPointerTargets(member.to, branch.refinements, refinements);
-                members[member_index] = member;
-                member_index += 1;
+                if (!samePointerTargets(p.members, pointerCandidates(branch.refinements, gid))) changed = true;
+            }
+            if (changed) {
+                // See the .pointer case for early returns.
+                if (merge_tag == .early_return and anyPreservedCandidate(refinements, branches, branch_gids, base_len)) {
+                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                }
+                return mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
             }
 
-            // Copy operations above may reallocate the table, so reacquire before replacing.
-            const destination = refinements.at(orig_gid);
-            destination.pointer.analyte.deinit(allocator);
-            destination.* = .{ .pointer_union = .{
-                .gid = orig_gid,
-                .analyte = union_analyte,
-                .members = members,
-            } };
+            // The pointer value is unchanged, but branches may have written through it.
+            // Merging a target can grow the table, so don't hold on to the members.
+            const members = try allocator.dupe(Refinement.PointerInfo, p.members);
+            defer allocator.free(members);
+            const target_gids = try allocator.alloc(?Gid, branches.len);
+            defer allocator.free(target_gids);
+            for (members) |member| {
+                for (branch_gids, target_gids) |gid_opt, *target_gid| {
+                    target_gid.* = if (gid_opt == null) null else member.to;
+                }
+                try mergeRefinementRecursive(merge_tag, allocator, ctx, refinements, member.to, branches, target_gids, merged, copied_from_branch, base_len);
+            }
         },
-        .pointer_union => {},
         // For optional/errorunion: follow .to in all branches
         // Types always match when following the same structural path
         // If branch exists, gid exists (they're always in sync)
         inline .optional, .errorunion => |*data, tag| {
+            // Decide which branches hold a payload before branch_gids moves on to it.
+            const payload_gids = try allocator.dupe(?Gid, branch_gids);
+            defer allocator.free(payload_gids);
+            dropAbsentPayloads(branches, payload_gids);
+
             followBranchGids(tag, branches, branch_gids);
 
             // Check if branches have a consistent different .to than parent
@@ -3641,6 +3852,9 @@ fn mergeRefinementRecursive(
                 break :blk data.to;
             };
 
+            for (payload_gids, branch_gids) |payload_gid, *branch_gid| {
+                if (payload_gid == null) branch_gid.* = null;
+            }
             try mergeRefinementRecursive(merge_tag, allocator, ctx, refinements, inner_to_merge, branches, branch_gids, merged, copied_from_branch, base_len);
         },
         .@"struct" => |s| {
@@ -5307,4 +5521,629 @@ test "bitcast from [*]T to *T preserves region structure" {
     try std.testing.expect(results[1].refinement.? != ptr_gid);
     try std.testing.expectEqual(.pointer, std.meta.activeTag(refinements.at(results[1].refinement.?).*));
     try std.testing.expectEqual(region_gid, refinements.at(results[1].refinement.?).pointer.info.to);
+}
+
+test "ptr_elem_ptr on a pointer union keeps every candidate region" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    var results: [2]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    const region_analyte: Analyte = .{
+        .memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } },
+        .undefined_safety = .{ .defined = {} },
+    };
+    const first = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = region_analyte } });
+    const second = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = region_analyte } });
+    results[0].refinement = try refinements.appendEntity(.{ .pointer_union = .{
+        .analyte = region_analyte,
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = first }, .{ .to = second } }),
+    } });
+
+    try Inst.apply(state, 1, .{ .ptr_elem_ptr = .{ .base = .{ .inst = 0 } } });
+
+    const result_ref = refinements.at(results[1].refinement.?);
+    try std.testing.expectEqual(.pointer_union, std.meta.activeTag(result_ref.*));
+    try std.testing.expectEqual(@as(usize, 2), result_ref.pointer_union.members.len);
+    try std.testing.expectEqual(first, result_ref.pointer_union.members[0].to);
+    try std.testing.expectEqual(second, result_ref.pointer_union.members[1].to);
+    refinements.testValid(state.base_gid);
+}
+
+test "cond_br merge ignores the payload of a known-null optional branch" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const old_target = try refinements.appendEntity(.{ .scalar = .{} });
+    const new_target = try refinements.appendEntity(.{ .scalar = .{} });
+    const payload_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_target } } });
+    const optional_gid = try refinements.appendEntity(.{ .optional = .{ .to = payload_gid, .analyte = .{ .null_safety = .{ .unknown = {} } } } });
+
+    var some_refinements = try refinements.clone(allocator);
+    defer some_refinements.deinit();
+    var null_refinements = try refinements.clone(allocator);
+    defer null_refinements.deinit();
+    some_refinements.at(optional_gid).optional.analyte.null_safety = .{ .non_null = ctx.meta };
+    some_refinements.at(payload_gid).pointer.info.to = new_target;
+    null_refinements.at(optional_gid).optional.analyte.null_safety = .{ .null = ctx.meta };
+
+    var results = [_]Inst{.{ .refinement = optional_gid }};
+    var some_results = results;
+    var null_results = results;
+    const branches = [_]State{
+        testState(&ctx, &some_results, &some_refinements),
+        testState(&ctx, &null_results, &null_refinements),
+    };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+
+    // A null optional holds no pointer, so there is only one candidate.
+    const payload = refinements.at(refinements.at(optional_gid).optional.to);
+    try std.testing.expectEqual(.pointer, std.meta.activeTag(payload.*));
+    try std.testing.expectEqual(new_target, payload.pointer.info.to);
+}
+
+test "store keeps every target when a pointer slot receives or drops a pointer union" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    var results: [6]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    // inst 0: slot holding a pointer; inst 1 and 2: two candidate targets
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = .{ .pointer = .{ .to = &.{ .scalar = .{} } } } } });
+    try Inst.apply(state, 1, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 2, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    const slot_gid = refinements.at(results[0].refinement.?).pointer.info.to;
+    const first = refinements.at(results[1].refinement.?).pointer;
+    const second = refinements.at(results[2].refinement.?).pointer;
+    results[3].refinement = try refinements.appendEntity(.{ .pointer_union = .{
+        .analyte = try first.analyte.copy(allocator),
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ first.info, second.info }),
+    } });
+
+    try Inst.apply(state, 4, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .inst = 3 } } });
+    const stored_union = refinements.at(slot_gid).pointer_union;
+    try std.testing.expectEqual(slot_gid, stored_union.gid);
+    try std.testing.expectEqual(@as(usize, 2), stored_union.members.len);
+    try std.testing.expectEqual(first.info.to, stored_union.members[0].to);
+    try std.testing.expectEqual(second.info.to, stored_union.members[1].to);
+
+    // Overwriting the union with a single pointer leaves only that target.
+    try Inst.apply(state, 5, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .inst = 2 } } });
+    try std.testing.expectEqual(second.info.to, refinements.at(slot_gid).pointer.info.to);
+}
+
+fn expectUnionTargets(refinements: *Refinements, gid: Gid, expected: []const Gid) !void {
+    const members = refinements.at(gid).pointer_union.members;
+    try std.testing.expectEqual(expected.len, members.len);
+    for (expected) |target| {
+        const found = for (members) |member| {
+            if (member.to == target) break true;
+        } else false;
+        try std.testing.expect(found);
+    }
+}
+
+test "cond_br merge keeps the pointer from one branch beside the union from the other" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var targets: [4]Gid = undefined;
+    for (&targets) |*target| target.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = targets[3] } } });
+
+    var a_refinements = try refinements.clone(allocator);
+    defer a_refinements.deinit();
+    var b_refinements = try refinements.clone(allocator);
+    defer b_refinements.deinit();
+    retargetPointerSlot(&a_refinements, slot_gid, try a_refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = targets[0] }, .{ .to = targets[1] } }),
+    } }));
+    b_refinements.at(slot_gid).pointer.info.to = targets[2];
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var a_results = results;
+    var b_results = results;
+    const branches = [_]State{
+        testState(&ctx, &a_results, &a_refinements),
+        testState(&ctx, &b_results, &b_refinements),
+    };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+    try expectUnionTargets(&refinements, slot_gid, targets[0..3]);
+}
+
+test "cond_br merge applies a branch assignment to a slot that already held a union" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var targets: [4]Gid = undefined;
+    for (&targets) |*target| target.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const slot_gid = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = targets[0] }, .{ .to = targets[1] } }),
+    } });
+
+    var a_refinements = try refinements.clone(allocator);
+    defer a_refinements.deinit();
+    var b_refinements = try refinements.clone(allocator);
+    defer b_refinements.deinit();
+    retargetPointerSlot(&a_refinements, slot_gid, try a_refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = targets[2] } } }));
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var a_results = results;
+    var b_results = results;
+    const branches = [_]State{
+        testState(&ctx, &a_results, &a_refinements),
+        testState(&ctx, &b_results, &b_refinements),
+    };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+    try expectUnionTargets(&refinements, slot_gid, targets[0..3]);
+}
+
+test "cond_br merge collapses a union when every branch assigns the same pointer" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var targets: [4]Gid = undefined;
+    for (&targets) |*target| target.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const slot_gid = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = targets[0] }, .{ .to = targets[1] } }),
+    } });
+
+    var a_refinements = try refinements.clone(allocator);
+    defer a_refinements.deinit();
+    var b_refinements = try refinements.clone(allocator);
+    defer b_refinements.deinit();
+    for ([_]*Refinements{ &a_refinements, &b_refinements }) |branch| {
+        retargetPointerSlot(branch, slot_gid, try branch.appendEntity(.{ .pointer = .{ .info = .{ .to = targets[2] } } }));
+    }
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var a_results = results;
+    var b_results = results;
+    const branches = [_]State{
+        testState(&ctx, &a_results, &a_refinements),
+        testState(&ctx, &b_results, &b_refinements),
+    };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+    try std.testing.expectEqual(targets[2], refinements.at(slot_gid).pointer.info.to);
+}
+
+test "cond_br merge carries state changes made through an unchanged union" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var targets: [4]Gid = undefined;
+    for (&targets) |*target| target.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const slot_gid = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = targets[0] }, .{ .to = targets[1] } }),
+    } });
+
+    var a_refinements = try refinements.clone(allocator);
+    defer a_refinements.deinit();
+    var b_refinements = try refinements.clone(allocator);
+    defer b_refinements.deinit();
+    a_refinements.at(targets[0]).scalar.analyte.undefined_safety = .{ .undefined = .{ .meta = ctx.meta } };
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var a_results = results;
+    var b_results = results;
+    const branches = [_]State{
+        testState(&ctx, &a_results, &a_refinements),
+        testState(&ctx, &b_results, &b_refinements),
+    };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+    try expectUnionTargets(&refinements, slot_gid, targets[0..2]);
+    try std.testing.expect(refinements.at(targets[0]).scalar.analyte.undefined_safety.? == .inconsistent);
+    try std.testing.expect(refinements.at(targets[1]).scalar.analyte.undefined_safety.? == .defined);
+}
+
+test "ptr_slice_ptr_ptr on a union slice field updates the original field" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    var results: [5]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    const region_ty: Type = .{ .scalar = .{ .multiplicity = .region } };
+    const slice_ty: Type = .{ .pointer = .{ .to = &region_ty } };
+
+    // inst 0: the slice field; inst 1 and 2: regions; the field may hold either
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = slice_ty } });
+    try Inst.apply(state, 1, .{ .alloc = .{ .ty = region_ty } });
+    try Inst.apply(state, 2, .{ .alloc = .{ .ty = region_ty } });
+    const field_gid = refinements.at(results[0].refinement.?).pointer.info.to;
+    const first = refinements.at(results[1].refinement.?).pointer;
+    const second = refinements.at(results[2].refinement.?).pointer;
+    retargetPointerSlot(&refinements, field_gid, try refinements.appendEntity(.{ .pointer_union = .{
+        .analyte = try first.analyte.copy(allocator),
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ first.info, second.info }),
+    } }));
+
+    try Inst.apply(state, 3, .{ .ptr_slice_ptr_ptr = .{ .src = .{ .inst = 0 }, .ty = .{ .pointer = .{ .to = &slice_ty } } } });
+    try std.testing.expectEqual(field_gid, refinements.at(results[3].refinement.?).pointer.info.to);
+
+    // Assigning slice.ptr must be visible through the field itself.
+    try Inst.apply(state, 4, .{ .store = .{ .ptr = .{ .inst = 3 }, .src = .{ .inst = 2 } } });
+    try std.testing.expectEqual(second.info.to, refinements.at(field_gid).pointer.info.to);
+}
+
+test "array_to_slice on a pointer union keeps every candidate region" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    var results: [2]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    const region_analyte: Analyte = .{
+        .memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } },
+        .undefined_safety = .{ .defined = {} },
+    };
+    const first = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = region_analyte } });
+    const second = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = region_analyte } });
+    results[0].refinement = try refinements.appendEntity(.{ .pointer_union = .{
+        .analyte = region_analyte,
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = first }, .{ .to = second } }),
+    } });
+
+    try Inst.apply(state, 1, .{ .array_to_slice = .{ .source = .{ .inst = 0 } } });
+
+    const result_ref = refinements.at(results[1].refinement.?);
+    try std.testing.expectEqual(.pointer_union, std.meta.activeTag(result_ref.*));
+    try std.testing.expectEqual(@as(usize, 2), result_ref.pointer_union.members.len);
+    try std.testing.expectEqual(first, result_ref.pointer_union.members[0].to);
+    try std.testing.expectEqual(second, result_ref.pointer_union.members[1].to);
+    refinements.testValid(state.base_gid);
+}
+
+test "early_return merge applies an assignment to a slot that already held a union" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var targets: [4]Gid = undefined;
+    for (&targets) |*target| target.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const slot_gid = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = targets[0] }, .{ .to = targets[1] } }),
+    } });
+
+    var a_refinements = try refinements.clone(allocator);
+    defer a_refinements.deinit();
+    var b_refinements = try refinements.clone(allocator);
+    defer b_refinements.deinit();
+    retargetPointerSlot(&a_refinements, slot_gid, try a_refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = targets[2] } } }));
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var a_results = results;
+    var b_results = results;
+    const branches = [_]State{
+        testState(&ctx, &a_results, &a_refinements),
+        testState(&ctx, &b_results, &b_refinements),
+    };
+    try splatMerge(.early_return, &results, &ctx, &refinements, &branches, null, null, null);
+    try expectUnionTargets(&refinements, slot_gid, targets[0..3]);
+}
+
+test "early_return merge keeps allocations from every path when one holds a union" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const old_target = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_target } } });
+    const return_gid = try refinements.appendEntity(.void);
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+    const heap: Refinement = .{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = alloc_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } };
+
+    // Early path: the slot may hold an allocation or an error-path placeholder.
+    var early = try refinements.clone(allocator);
+    defer early.deinit();
+    const early_target = try early.appendEntity(heap);
+    const placeholder = try early.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .placeholder = {} } } } });
+    retargetPointerSlot(&early, slot_gid, try early.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = early_target }, .{ .to = placeholder } }),
+    } }));
+
+    // Main path: the early target's GID belongs to an unrelated entity.
+    const unrelated = try refinements.appendEntity(.{ .scalar = .{} });
+    try std.testing.expectEqual(early_target, unrelated);
+    const main_target = try refinements.appendEntity(heap);
+    refinements.at(slot_gid).pointer.info.to = main_target;
+    var main = try refinements.clone(allocator);
+    defer main.deinit();
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var early_state = testState(&ctx, &results, &early);
+    var main_state = testState(&ctx, &results, &main);
+    early_state.return_gid = return_gid;
+    main_state.return_gid = return_gid;
+    try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{ early_state, main_state }, base_gid);
+
+    const candidates = pointerCandidates(&refinements, slot_gid);
+    try std.testing.expectEqual(@as(usize, 2), candidates.len);
+    for (candidates) |candidate| {
+        try std.testing.expect(refinements.at(candidate.to).scalar.analyte.memory_safety.? == .allocated);
+    }
+}
+
+test "early_return merge drops a target another path already freed" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const heap: Refinement = .{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = alloc_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } };
+    const old_a = try refinements.appendEntity(heap);
+    const old_b = try refinements.appendEntity(heap);
+    const slot_gid = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = old_a }, .{ .to = old_b } }),
+    } });
+    const return_gid = try refinements.appendEntity(.void);
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+
+    // Early path: there was enough room, so nothing changed.
+    var early = try refinements.clone(allocator);
+    defer early.deinit();
+
+    // Main path (list growth): free the old buffer and point the slot at a new one.
+    for ([_]Gid{ old_a, old_b }) |old| {
+        refinements.at(old).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
+    }
+    const grown = try refinements.appendEntity(heap);
+    retargetPointerSlot(&refinements, slot_gid, try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = grown } } }));
+    var main = try refinements.clone(allocator);
+    defer main.deinit();
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var early_state = testState(&ctx, &results, &early);
+    var main_state = testState(&ctx, &results, &main);
+    early_state.return_gid = return_gid;
+    main_state.return_gid = return_gid;
+    try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{ early_state, main_state }, base_gid);
+
+    const candidates = pointerCandidates(&refinements, slot_gid);
+    try std.testing.expectEqual(@as(usize, 1), candidates.len);
+    try std.testing.expect(refinements.at(candidates[0].to).scalar.analyte.memory_safety.?.allocated.freed == null);
+}
+
+test "early_return merge drops freed targets when the slot holds a union" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const heap: Refinement = .{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = alloc_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } };
+    const old_a = try refinements.appendEntity(heap);
+    const old_b = try refinements.appendEntity(heap);
+    const slot_gid = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = old_a }, .{ .to = old_b } }),
+    } });
+    const return_gid = try refinements.appendEntity(.void);
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+
+    // Early path: there was enough room, so nothing changed.
+    var early = try refinements.clone(allocator);
+    defer early.deinit();
+
+    // Main path (list growth): free the old buffer and point the slot at a new one.
+    for ([_]Gid{ old_a, old_b }) |old| {
+        refinements.at(old).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
+    }
+    const remapped = try refinements.appendEntity(heap);
+    const grown = try refinements.appendEntity(heap);
+    retargetPointerSlot(&refinements, slot_gid, try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = remapped }, .{ .to = grown } }),
+    } }));
+    var main = try refinements.clone(allocator);
+    defer main.deinit();
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var early_state = testState(&ctx, &results, &early);
+    var main_state = testState(&ctx, &results, &main);
+    early_state.return_gid = return_gid;
+    main_state.return_gid = return_gid;
+    try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{ early_state, main_state }, base_gid);
+
+    const candidates = pointerCandidates(&refinements, slot_gid);
+    try std.testing.expectEqual(@as(usize, 2), candidates.len);
+    for (candidates) |candidate| {
+        try std.testing.expect(refinements.at(candidate.to).scalar.analyte.memory_safety.?.allocated.freed == null);
+    }
+}
+
+test "early_return merge returns every allocation the paths hand back" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const old_target = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_target } } });
+    const return_gid = try refinements.appendEntity(.void);
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+    const heap: Refinement = .{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = alloc_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } };
+
+    // Two paths hand back different allocations (remap succeeded, or alloc + copy).
+    var early = try refinements.clone(allocator);
+    defer early.deinit();
+    const early_target = try early.appendEntity(heap);
+    early.at(slot_gid).pointer.info.to = early_target;
+
+    // Main path: the early target's GID belongs to an unrelated entity.
+    const unrelated = try refinements.appendEntity(.{ .scalar = .{} });
+    try std.testing.expectEqual(early_target, unrelated);
+    const main_target = try refinements.appendEntity(heap);
+    refinements.at(slot_gid).pointer.info.to = main_target;
+    var main = try refinements.clone(allocator);
+    defer main.deinit();
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var early_state = testState(&ctx, &results, &early);
+    var main_state = testState(&ctx, &results, &main);
+    early_state.return_gid = return_gid;
+    main_state.return_gid = return_gid;
+    try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{ early_state, main_state }, base_gid);
+
+    const candidates = pointerCandidates(&refinements, slot_gid);
+    try std.testing.expectEqual(@as(usize, 2), candidates.len);
+    for (candidates) |candidate| {
+        try std.testing.expect(refinements.at(candidate.to).scalar.analyte.memory_safety.? == .allocated);
+    }
+}
+
+test "early_return merge keeps a stack candidate beside an allocation" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const old_target = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_target } } });
+    const return_gid = try refinements.appendEntity(.void);
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+    const heap: Refinement = .{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = alloc_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } };
+
+    // One path hands back a caller's stack value, the other an allocation.
+    var early = try refinements.clone(allocator);
+    defer early.deinit();
+    const early_target = try early.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } } } } });
+    early.at(slot_gid).pointer.info.to = early_target;
+
+    // Main path: the early target's GID belongs to an unrelated entity.
+    const unrelated = try refinements.appendEntity(.{ .scalar = .{} });
+    try std.testing.expectEqual(early_target, unrelated);
+    const main_target = try refinements.appendEntity(heap);
+    refinements.at(slot_gid).pointer.info.to = main_target;
+    var main = try refinements.clone(allocator);
+    defer main.deinit();
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var early_state = testState(&ctx, &results, &early);
+    var main_state = testState(&ctx, &results, &main);
+    early_state.return_gid = return_gid;
+    main_state.return_gid = return_gid;
+    try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{ early_state, main_state }, base_gid);
+
+    const candidates = pointerCandidates(&refinements, slot_gid);
+    try std.testing.expectEqual(@as(usize, 2), candidates.len);
+    try std.testing.expect(refinements.at(candidates[0].to).scalar.analyte.memory_safety.? == .stack);
+    try std.testing.expect(refinements.at(candidates[1].to).scalar.analyte.memory_safety.? == .allocated);
 }

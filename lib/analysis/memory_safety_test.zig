@@ -2560,3 +2560,200 @@ test "aggregate_init initializes allocator pointer and interned scalar fields" {
         @import("memory_safety.zig").testValid(refinement, idx);
     }
 }
+
+/// A pointer union over regions with the given memory states.
+fn appendRegionUnion(refinements: *Refinements, regions: *[2]Gid, states: [2]MemorySafety) !Gid {
+    for (regions, states) |*region, state| {
+        region.* = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = state } } });
+    }
+    return refinements.appendEntity(.{ .pointer_union = .{
+        .members = try std.testing.allocator.dupe(Refinements.Refinement.PointerInfo, &.{ .{ .to = regions[0] }, .{ .to = regions[1] } }),
+    } });
+}
+
+test "remap of a pointer union allocates the new region and frees allocated candidates" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    var regions: [2]Gid = undefined;
+    const old_gid = try appendRegionUnion(&refinements, &regions, .{
+        .{ .placeholder = {} },
+        .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = alloc_gid, .type_id = 100, .root_gid = null } },
+    });
+    const new_region = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region } });
+    const new_ptr = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = new_region } } });
+    const result_gid = try refinements.appendEntity(.{ .optional = .{ .to = new_ptr } });
+
+    MemorySafety.remap_setup(&refinements, &ctx, true, old_gid, result_gid);
+
+    const new_ms = refinements.at(new_region).scalar.analyte.memory_safety.?;
+    try std.testing.expectEqual(alloc_gid, new_ms.allocated.allocator_gid);
+    try std.testing.expect(new_ms.allocated.freed == null);
+    try std.testing.expect(refinements.at(regions[0]).scalar.analyte.memory_safety.? == .placeholder);
+    try std.testing.expect(refinements.at(regions[1]).scalar.analyte.memory_safety.?.allocated.freed != null);
+}
+
+test "free of a slice that is either a constant or an allocation frees the allocation" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    // items = &.{}, replaced by an allocation on one path: freeing an empty slice is a no-op.
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    var regions: [2]Gid = undefined;
+    const slice_gid = try appendRegionUnion(&refinements, &regions, .{
+        .{ .interned = ctx.meta },
+        .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = alloc_gid, .type_id = 100, .root_gid = null } },
+    });
+
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = alloc_gid;
+    results[1].refinement = slice_gid;
+    const args = &[_]tag.Src{ .{ .inst = 0 }, .{ .inst = 1 } };
+    try Inst.call(testState(&ctx, &results, &refinements), 2, null, .{ .void = {} }, args, "std.mem.Allocator.free");
+
+    try std.testing.expect(refinements.at(regions[0]).scalar.analyte.memory_safety.? == .interned);
+    try std.testing.expect(refinements.at(regions[1]).scalar.analyte.memory_safety.?.allocated.freed != null);
+}
+
+test "free of a slice that can only be a constant is reported" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    var regions: [2]Gid = undefined;
+    const slice_gid = try appendRegionUnion(&refinements, &regions, .{ .{ .interned = ctx.meta }, .{ .interned = ctx.meta } });
+
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = alloc_gid;
+    results[1].refinement = slice_gid;
+    const args = &[_]tag.Src{ .{ .inst = 0 }, .{ .inst = 1 } };
+    try std.testing.expectError(
+        error.FreeGlobalMemory,
+        Inst.call(testState(&ctx, &results, &refinements), 2, null, .{ .void = {} }, args, "std.mem.Allocator.free"),
+    );
+}
+
+const FinishCase = struct { top_level_return: bool = false, uses_ret_ptr: bool = false };
+
+/// Finish a function whose table still shows an unfreed local allocation, after a
+/// nested path has returned.
+fn finishAfterNestedReturn(case: FinishCase) !void {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    const return_gid = try refinements.appendEntity(.void);
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+    const heap_gid = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = alloc_gid,
+        .type_id = 100,
+        .root_gid = null,
+    } } } } });
+
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = heap_gid } } });
+    if (case.uses_ret_ptr) results[1].inst_tag = .{ .ret_ptr = .{ .ty = .{ .scalar = .{} } } };
+    if (case.top_level_return) results[2].inst_tag = .{ .ret_safe = .{ .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } };
+
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
+    defer Inst.freeEarlyReturns(&early_returns, std.testing.allocator);
+    const snapshot = try std.testing.allocator.create(Refinements);
+    snapshot.* = try refinements.clone(std.testing.allocator);
+
+    var state = testState(&ctx, &results, &refinements);
+    state.return_gid = return_gid;
+    state.base_gid = base_gid;
+    state.early_returns = &early_returns;
+    try early_returns.append(std.testing.allocator, .{ .ctx = &ctx, .results = &results, .refinements = snapshot, .return_gid = return_gid });
+    try Inst.onFinish(state);
+}
+
+test "onFinish ignores stale locals when every path returned from a nested block" {
+    // while (true) { ... return; } never reaches the end of the function.
+    try finishAfterNestedReturn(.{});
+}
+
+test "onFinish reports a leaked local when the function returns at top level" {
+    try std.testing.expectError(error.MemoryLeak, finishAfterNestedReturn(.{ .top_level_return = true }));
+}
+
+test "onFinish reports a leaked local in functions returning through ret_ptr" {
+    // ret_load has no leak check of its own.
+    try std.testing.expectError(error.MemoryLeak, finishAfterNestedReturn(.{ .uses_ret_ptr = true }));
+}
+
+/// Free a slice with two allocated candidates through the given allocator.
+fn freeUnionWith(owner_type: u32, freeing_type: u32) !void {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const owner_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = owner_type } });
+    // The same allocator passed through a call or struct field is a separate entity.
+    const freeing_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = freeing_type } });
+    const owned: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = owner_gid, .type_id = owner_type, .root_gid = null } };
+    var regions: [2]Gid = undefined;
+    const slice_gid = try appendRegionUnion(&refinements, &regions, .{ owned, owned });
+
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = freeing_gid;
+    results[1].refinement = slice_gid;
+    const args = &[_]tag.Src{ .{ .inst = 0 }, .{ .inst = 1 } };
+    try Inst.call(testState(&ctx, &results, &refinements), 2, null, .{ .void = {} }, args, "std.mem.Allocator.free");
+}
+
+test "free of a pointer union accepts a copy of the owning allocator" {
+    try freeUnionWith(100, 100);
+}
+
+test "free of a pointer union rejects a different allocator type" {
+    try std.testing.expectError(error.MismatchedAllocator, freeUnionWith(100, 200));
+}
+
+/// Look up a value in a three-entry map whose table starts with `padding` unrelated
+/// entities, so that over a range of paddings the table grows at every possible step.
+fn lookUpWithPadding(comptime method: []const u8, return_type: tag.Type, padding: usize) !void {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    for (0..padding) |_| _ = try refinements.appendEntity(.void);
+    const stack: MemorySafety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+    const map_gid = try refinements.appendEntity(try tag.typeToRefinement(.{ .hashmap = .{ .type_id = 1 } }, &refinements));
+    MemorySafety.paintSpatialMemory(&refinements, map_gid, stack);
+    const entries = try std.testing.allocator.alloc(Refinements.Refinement.HashMapRef.Entry, 3);
+    for (entries) |*entry| {
+        const gid = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = stack } } });
+        entry.* = .{ .key = gid, .value = gid };
+    }
+    std.testing.allocator.free(refinements.at(map_gid).hashmap.entries);
+    refinements.at(map_gid).hashmap.entries = entries;
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = map_gid;
+    const args = &[_]tag.Src{ .{ .inst = 0 }, .{ .interned = .{ .ip_idx = 9, .ty = .{ .scalar = .{} } } } };
+    try Inst.call(testState(&ctx, &results, &refinements), 1, null, return_type, args, "hash_map.HashMap(u32,u32,hash_map.AutoContext(u32),80)." ++ method);
+
+    // The looked-up value is a view over all entries, marked as a region.
+    const payload = refinements.at(results[1].refinement.?).optional.to;
+    const value_gid = switch (refinements.at(payload).*) {
+        .pointer => |p| p.info.to,
+        else => payload,
+    };
+    try std.testing.expectEqual(.region, refinements.at(value_gid).getMultiplicity());
+    try std.testing.expect(refinements.at(value_gid).scalar.analyte.memory_safety.? == .stack);
+}
+
+test "hashmap get survives table growth at any point" {
+    for (0..80) |padding| try lookUpWithPadding("get", .{ .optional = .{ .to = &.{ .scalar = .{} } } }, padding);
+}
+
+test "hashmap getPtr survives table growth at any point" {
+    for (0..80) |padding| try lookUpWithPadding("getPtr", .{ .optional = .{ .to = &.{ .pointer = .{ .to = &.{ .scalar = .{} } } } } }, padding);
+}

@@ -61,6 +61,17 @@ pub const NullSafety = union(enum) {
         // Pure operation - does nothing to the analyte
     }
 
+    /// A block result yielded from a constant is as null or non-null as the constant.
+    /// Instruction sources already carry their state through the value copy.
+    pub fn br(state: State, index: usize, params: tag.Br) !void {
+        _ = index;
+        if (params.src != .interned) return;
+        const interned = params.src.interned;
+        // Tracked globals are value-copied by the tag handler, state included
+        if (state.refinements.getGlobal(interned.ip_idx) != null) return;
+        applyInternedNullSafety(state.refinements, state.results[params.block].refinement.?, interned.ty, state.ctx.meta);
+    }
+
     /// wrap_optional constructs a known non-null optional.
     pub fn wrap_optional(state: State, index: usize, params: tag.WrapOptional) !void {
         _ = params;
@@ -571,6 +582,15 @@ pub const NullSafety = union(enum) {
             },
             .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .noreturn, .unimplemented => {},
         }
+    }
+
+    /// A known-null optional holds no payload, so whatever its payload slot
+    /// contains must not take part in a merge.
+    pub fn payload_absent(refinements: *Refinements, gid: Gid) bool {
+        const ref = refinements.at(gid);
+        if (ref.* != .optional) return false;
+        const null_safety = ref.optional.analyte.null_safety orelse return false;
+        return null_safety == .null;
     }
 
     /// Merge null_safety states for a single optional node.

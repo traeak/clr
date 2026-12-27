@@ -147,11 +147,16 @@ pub const FieldParentPtrSafety = struct {
         };
         const ptr_ref = refinements.at(ptr_idx);
 
-        // ptr must be a pointer refinement
-        if (ptr_ref.* != .pointer) return;
+        // A pointer union's analyte describes the merged pointer value; merge()
+        // already cleared its origin if the candidates disagree.
+        const ptr_analyte = switch (ptr_ref.*) {
+            .pointer => |p| p.analyte,
+            .pointer_union => |p| p.analyte,
+            else => return,
+        };
 
         // Check 1: Pointer must have fieldparentptr_safety (came from struct_field_ptr)
-        const origin = ptr_ref.pointer.analyte.fieldparentptr_safety orelse {
+        const origin = ptr_analyte.fieldparentptr_safety orelse {
             return reportNotFieldPointer(state.ctx, params);
         };
 

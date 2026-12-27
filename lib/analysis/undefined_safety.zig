@@ -224,8 +224,11 @@ pub const UndefinedSafety = union(enum) {
         const refinements = state.refinements;
         // The pointer itself is defined (it exists and points to a valid element)
         const ptr_idx = results[index].refinement.?;
-        const ptr = &refinements.at(ptr_idx).pointer;
-        ptr.analyte.undefined_safety = .{ .defined = {} };
+        switch (refinements.at(ptr_idx).*) {
+            .pointer => |*ptr| ptr.analyte.undefined_safety = .{ .defined = {} },
+            .pointer_union => |*ptr| ptr.analyte.undefined_safety = .{ .defined = {} },
+            else => @panic("undefined_safety.ptr_elem_ptr: expected pointer result"),
+        }
         // The element's undefined state is already set (it's the shared region element from alloc)
     }
 
@@ -260,8 +263,10 @@ pub const UndefinedSafety = union(enum) {
         // The slice pointer itself is defined; the pointee state remains whatever
         // the source pointer's region/object already carried.
         const ptr_idx = results[index].refinement.?;
-        const ptr = &refinements.at(ptr_idx).pointer;
-        ptr.analyte.undefined_safety = .{ .defined = {} };
+        switch (refinements.at(ptr_idx).*) {
+            inline .pointer, .pointer_union => |*ptr| ptr.analyte.undefined_safety = .{ .defined = {} },
+            else => @panic("undefined_safety.array_to_slice: expected pointer result"),
+        }
     }
 
     pub fn ptr_add(state: State, index: usize, params: tag.PtrAdd) !void {
@@ -569,9 +574,10 @@ pub const UndefinedSafety = union(enum) {
         try checkSrcUndefined(state, params.dest);
         try checkSrcUndefined(state, params.value);
 
-        // After memset, destination region elements are defined (they're set to value)
-        const dest_elem_gid = (try getRegionElementGid(state, params.dest)) orelse return;
-        setSafetyState(state.refinements, dest_elem_gid, .{ .defined = {} });
+        // After memset, destination region elements are defined (they're set to value).
+        // The destination may be undefined beforehand: filling it is the point.
+        const dest_infos = regionPointerInfos(state, params.dest) orelse return;
+        for (dest_infos) |info| setSafetyState(state.refinements, info.to, .{ .defined = {} });
     }
     pub const memset = memsetHandler;
     pub const memset_safe = memsetHandler;
@@ -581,39 +587,56 @@ pub const UndefinedSafety = union(enum) {
         try checkSrcUndefined(state, params.dest);
         try checkSrcUndefined(state, params.src);
 
-        // Propagate defined state from source region element to dest region element
-        const src_elem_gid = (try getRegionElementGid(state, params.src)) orelse return;
-        const dest_elem_gid = (try getRegionElementGid(state, params.dest)) orelse return;
+        const src_infos = regionPointerInfos(state, params.src) orelse return;
+        const dest_infos = regionPointerInfos(state, params.dest) orelse return;
 
-        // Copy undefined state from source to destination
-        copyUndefinedStateRecursive(state.refinements, dest_elem_gid, src_elem_gid);
+        // Copying undefined memory is legal, so propagate the state instead of
+        // reporting it. Of several possible sources, the least defined one decides.
+        const src_gid = for (src_infos) |info| {
+            if (!fullyDefined(state.refinements, info.to, 0)) break info.to;
+        } else src_infos[0].to;
+        for (dest_infos) |info| copyUndefinedStateRecursive(state.refinements, info.to, src_gid);
     }
     pub const memcpy = memcpyHandler;
     pub const memmove = memcpyHandler;
 
-    /// Helper to get the region element GID from a Src that points to a region.
-    /// Returns null if the Src doesn't resolve to a pointer->region chain.
-    fn getRegionElementGid(state: State, src: tag.Src) !?Gid {
+    /// Whether a value and everything stored inside it is defined. Like loads, this
+    /// doesn't follow pointers: their targets are separate memory.
+    fn fullyDefined(refinements: *Refinements, gid: Gid, depth: usize) bool {
+        if (depth > 100) return true; // recursive type
+        return switch (refinements.at(gid).*) {
+            inline .scalar, .pointer, .pointer_union, .allocator, .fnptr, .hashmap => |data| if (data.analyte.undefined_safety) |u| u == .defined else true,
+            .optional => |o| fullyDefined(refinements, o.to, depth + 1),
+            .errorunion => |e| fullyDefined(refinements, e.to, depth + 1),
+            .@"struct" => |s| for (s.fields) |field_gid| {
+                if (!fullyDefined(refinements, field_gid, depth + 1)) break false;
+            } else true,
+            .@"union" => |u| for (u.fields) |maybe_field_gid| {
+                const field_gid = maybe_field_gid orelse continue; // inactive variant
+                if (!fullyDefined(refinements, field_gid, depth + 1)) break false;
+            } else true,
+            .recursive, .void, .noreturn, .unimplemented => true,
+        };
+    }
+
+    /// Every region a Src may point to: one entry for a pointer, one per candidate
+    /// for a pointer union. Returns null if the Src isn't tracked as a region pointer.
+    /// The slice borrows from the refinement table, so don't append while using it.
+    fn regionPointerInfos(state: State, src: tag.Src) ?[]const Refinements.Refinement.PointerInfo {
         const ptr_gid: Gid = switch (src) {
-            .inst => |inst| state.results[inst].refinement orelse return null,
+            .inst => |inst| requireInst(state, inst, "undefined_safety.regionPointerInfos"),
+            // Interned pointers without a global refinement are untracked constants
             .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse return null,
             .fnptr => return null,
         };
-
         const ptr_ref = state.refinements.at(ptr_gid);
-        const infos: []const Refinements.Refinement.PointerInfo = switch (ptr_ref.*) {
-            .pointer => |p| &.{p.info},
+        if (ptr_ref.* != .pointer and ptr_ref.* != .pointer_union) return null;
+        if (!ptr_ref.hasRegionAccess(state.refinements)) return null;
+        return switch (ptr_ref.*) {
+            .pointer => |*p| (&p.info)[0..1],
             .pointer_union => |p| p.members,
-            else => return null,
+            else => unreachable,
         };
-
-        if (infos.len == 0) @panic("undefined_safety.getRegionElementGid: empty pointer union");
-        for (infos) |info| {
-            const region_ref = state.refinements.at(info.to);
-            if (region_ref.getMultiplicity() != .region and info.raw_bytes == null) return null;
-            try checkUndefinedRecursive(state, info.to);
-        }
-        return infos[0].to;
     }
 
     /// Check if a Src operand is undefined and error if so
@@ -1694,7 +1717,7 @@ pub const UndefinedSafety = union(enum) {
                     .defined => {},
                 }
             },
-            .pointer => |ind| {
+            inline .pointer, .pointer_union => |ind| {
                 const undef = ind.analyte.undefined_safety orelse @panic("struct_field_val: field pointer has no undefined state");
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),

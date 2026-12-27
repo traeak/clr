@@ -367,7 +367,8 @@ pub const FdSafety = struct {
     }
 
     /// End-of-function checks - detect fd leaks.
-    pub fn onFinish(results: []Inst, ctx: *Context, refinements: *Refinements, return_gid: Gid) !void {
+    pub fn onFinish(results: []Inst, ctx: *Context, refinements: *Refinements, return_gid: Gid, locals_are_stale: bool) !void {
+        _ = locals_are_stale; // descriptors have no check at the return itself
         var returned_fds = std.AutoHashMap(FdRef, void).init(ctx.allocator);
         defer returned_fds.deinit();
         collectReachableFds(refinements, return_gid, &returned_fds);

@@ -179,6 +179,12 @@ load test_helper
     [ "$status" -eq 0 ]
 }
 
+@test "HashMap put inside a loop converges" {
+    run timeout 120 bash -c 'source "$1"; TEST_TEMP="$2"; compile_and_run "$3"' _ \
+        "$BATS_TEST_DIRNAME/test_helper.bash" "$TEST_TEMP" "$TEST_CASES/std/hashmap_put_in_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
 @test "splitScalar traversal cleans nullable pointer groups" {
     run compile_and_run "$TEST_CASES/std/split_scalar_nullable_pointer_cleanup.zig"
     [ "$status" -eq 0 ]

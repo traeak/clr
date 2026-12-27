@@ -259,7 +259,7 @@ test "onFinish descopes local fd copy without leaking while arg remains live" {
     results[0].inst_tag = .{ .arg = .{ .value = arg_gid, .name_id = 0 } };
     results[1].refinement = local_copy_gid;
 
-    try FdSafety.onFinish(&results, &ctx, &refinements, return_gid);
+    try FdSafety.onFinish(&results, &ctx, &refinements, return_gid, false);
 
     try std.testing.expect(!refinements.at(arg_gid).scalar.analyte.fd_safety.?.descoped);
     try std.testing.expect(refinements.at(local_copy_gid).scalar.analyte.fd_safety.?.descoped);
@@ -279,7 +279,7 @@ test "onFinish reports local fd leak after all refinements descope" {
     var results = [_]Inst{.{}} ** 1;
     results[0].refinement = fd_gid;
 
-    try std.testing.expectError(error.FdLeak, FdSafety.onFinish(&results, &ctx, &refinements, return_gid));
+    try std.testing.expectError(error.FdLeak, FdSafety.onFinish(&results, &ctx, &refinements, return_gid, false));
     try std.testing.expect(refinements.at(fd_gid).scalar.analyte.fd_safety.?.descoped);
 }
 

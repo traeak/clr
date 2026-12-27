@@ -1474,3 +1474,71 @@ test "load pointer with null undefined_safety sets result to defined" {
     try std.testing.expect(result_ref.pointer.analyte.undefined_safety != null);
     try std.testing.expectEqual(.defined, std.meta.activeTag(result_ref.pointer.analyte.undefined_safety.?));
 }
+
+test "memset marks an undefined destination region as defined" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [2]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = .{ .scalar = .{ .multiplicity = .region } } } });
+    const region_gid = refinements.at(results[0].refinement.?).pointer.info.to;
+    try std.testing.expect(refinements.at(region_gid).scalar.analyte.undefined_safety.? == .undefined);
+
+    try Inst.apply(state, 1, .{ .memset = .{
+        .dest = .{ .inst = 0 },
+        .value = .{ .interned = .{ .ip_idx = 1, .ty = .{ .scalar = .{} } } },
+    } });
+    try std.testing.expect(refinements.at(region_gid).scalar.analyte.undefined_safety.? == .defined);
+}
+
+test "memset through a pointer union marks every candidate as defined" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [3]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = .{ .scalar = .{ .multiplicity = .region } } } });
+    try Inst.apply(state, 1, .{ .alloc = .{ .ty = .{ .scalar = .{ .multiplicity = .region } } } });
+    const first = refinements.at(results[0].refinement.?).pointer.info;
+    const second = refinements.at(results[1].refinement.?).pointer.info;
+    results[2].refinement = try refinements.appendEntity(.{ .pointer_union = .{
+        .analyte = .{ .undefined_safety = .{ .defined = {} } },
+        .members = try std.testing.allocator.dupe(Refinements.Refinement.PointerInfo, &.{ first, second }),
+    } });
+
+    var memset_results = [_]Inst{ results[2], .{} };
+    try Inst.apply(testState(&ctx, &memset_results, &refinements), 1, .{ .memset = .{
+        .dest = .{ .inst = 0 },
+        .value = .{ .interned = .{ .ip_idx = 1, .ty = .{ .scalar = .{} } } },
+    } });
+    try std.testing.expect(refinements.at(first.to).scalar.analyte.undefined_safety.? == .defined);
+    try std.testing.expect(refinements.at(second.to).scalar.analyte.undefined_safety.? == .defined);
+}
+
+test "memcpy from a pointer union propagates its least defined candidate" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [3]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    const defined = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = .{ .undefined_safety = .{ .defined = {} } } } });
+    const undefined_gid = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } } } });
+    results[0].refinement = try refinements.appendEntity(.{ .pointer_union = .{
+        .analyte = .{ .undefined_safety = .{ .defined = {} } },
+        .members = try std.testing.allocator.dupe(Refinements.Refinement.PointerInfo, &.{ .{ .to = defined }, .{ .to = undefined_gid } }),
+    } });
+    try Inst.apply(state, 1, .{ .alloc = .{ .ty = .{ .scalar = .{ .multiplicity = .region } } } });
+    const dest_gid = refinements.at(results[1].refinement.?).pointer.info.to;
+    refinements.at(dest_gid).scalar.analyte.undefined_safety = .{ .defined = {} };
+
+    // Copying undefined bytes is legal; reading them afterwards is not.
+    try Inst.apply(state, 2, .{ .memcpy = .{ .dest = .{ .inst = 1 }, .src = .{ .inst = 0 } } });
+    try std.testing.expect(refinements.at(dest_gid).scalar.analyte.undefined_safety.? == .undefined);
+}

@@ -109,6 +109,31 @@ load test_helper
     [[ "$output" =~ "nested_break_outer.zig" ]]
 }
 
+@test "detects value left undefined when an optional loop runs zero times" {
+    run compile_and_run "$TEST_CASES/undefined_safety/loops/optional_loop_zero_iterations.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of value that may be undefined in optional_loop_zero_iterations.main" ]]
+    [[ "$output" =~ "optional_loop_zero_iterations.zig:15:" ]]
+}
+
+@test "detects undefined use in optional loop else clause" {
+    run compile_and_run "$TEST_CASES/undefined_safety/loops/optional_loop_else_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in optional_loop_else_undefined.main" ]]
+    [[ "$output" =~ "optional_loop_else_undefined.zig:16:" ]]
+    [[ "$output" =~ "undefined value assigned to 'x' in optional_loop_else_undefined.main" ]]
+    [[ "$output" =~ "optional_loop_else_undefined.zig:11:" ]]
+}
+
+@test "detects undefined use in optional if-else inside an infinite loop" {
+    run compile_and_run "$TEST_CASES/undefined_safety/loops/optional_if_else_in_loop.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in optional_if_else_in_loop.main" ]]
+    [[ "$output" =~ "optional_if_else_in_loop.zig:17:" ]]
+    [[ "$output" =~ "undefined value assigned to 'x' in optional_if_else_in_loop.main" ]]
+    [[ "$output" =~ "optional_if_else_in_loop.zig:11:" ]]
+}
+
 # =============================================================================
 # Memory Safety Loop Tests
 # =============================================================================
@@ -126,6 +151,16 @@ load test_helper
 @test "optional iterator cleans nullable slice items" {
     run compile_and_run "$TEST_CASES/allocator_safety/loops/optional_iterator_nullable_slice_cleanup.zig"
     [ "$status" -eq 0 ]
+}
+
+@test "detects double-free across iterations of an optional loop" {
+    run compile_and_run "$TEST_CASES/allocator_safety/loops/optional_loop_double_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in optional_loop_double_free.main" ]]
+    [[ "$output" =~ "optional_loop_double_free.zig:18:25)" ]]
+    [[ "$output" =~ "'ptr' previously freed in optional_loop_double_free.main" ]]
+    [[ "$output" =~ "originally allocated in optional_loop_double_free.main" ]]
+    [[ "$output" =~ "optional_loop_double_free.zig:14:32)" ]]
 }
 
 @test "detects memory leak in loop" {
@@ -238,4 +273,18 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "variant" ]]
     [[ "$output" =~ "variant_change_in_loop.zig" ]]
+}
+
+@test "accepts freeing before the only return inside an infinite loop" {
+    run compile_and_run "$TEST_CASES/allocator_safety/loops/infinite_loop_return_frees.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects leak at the only return inside an infinite loop" {
+    run compile_and_run "$TEST_CASES/allocator_safety/loops/infinite_loop_return_leaks.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in infinite_loop_return_leaks.work" ]]
+    [[ "$output" =~ "infinite_loop_return_leaks.zig:15:12)" ]]
+    [[ "$output" =~ "allocated in infinite_loop_return_leaks.work" ]]
+    [[ "$output" =~ "infinite_loop_return_leaks.zig:9:32)" ]]
 }

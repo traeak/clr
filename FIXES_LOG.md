@@ -4,6 +4,66 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Pointer unions across merges, loops and early returns
+
+**Date:** 2026-12-27
+
+**Symptom:**
+After pointer unions were introduced, valid programs using `@memset`, `@memcpy`,
+`std.ArrayList`, `remap` and optional file handles were rejected or crashed the
+analyzer.
+
+**Root Cause and Fix:**
+- `memset`/`memcpy` required the destination to be defined already. They now
+  define every destination candidate; `memcpy` propagates the source state.
+- Merging kept only the first union it found and ignored assignments to a slot that
+  already held one. Merges now collect the candidates of every branch.
+- A known-null optional contributed its placeholder payload as a candidate, and
+  `br` of a constant null did not record that it was null.
+- Storing a union into a pointer slot, or a pointer into a union slot, kept the old
+  target. `ptr_slice_ptr_ptr` on a union returned a detached copy of the field.
+- `ptr_elem_ptr`, `array_to_slice`, `remap` and `@fieldParentPtr` did not handle
+  unions.
+- Early-return merges treated the GIDs of one path as valid in another. Only
+  entities older than the call are now shared; the rest are copied.
+- After a loop that is only left by `return`, the pre-loop state was checked for
+  leaks. `ret_safe` already checks each returning path, so this state is skipped.
+- HashMap `get`, `getPtr` and `Iterator.next` used pointers into the refinement
+  table after growing it. Depending on table size this crashed the analyzer.
+
+**Integration Tests:**
+- `test/cases/allocator_safety/if/multipointer_array_to_slice_ok.zig`
+- `test/cases/allocator_safety/loops/infinite_loop_return_{frees,leaks}.zig`
+- existing `std/arraylist_basic`, `misc/slice_ptr_store_reachable`,
+  `allocator_safety/remap/remap_orelse_fallback`, `fd_safety/optional_*`
+
+---
+
+## Fix: Analyze optional loops to a fixed point and converge on HashMap.put
+
+**Date:** 2026-12-27
+
+**Symptom:**
+Loops of the form `while (next()) |item|` were analyzed for a single pass, which
+missed double frees across iterations, values left undefined by zero iterations and
+errors in `else` clauses. Loops calling `HashMap.put` never finished.
+
+**Root Cause and Fix:**
+The one-pass optional loop was removed; these loops use the general fixed-point
+analysis again. HashMap entries and pointer union candidates were hashed by GID, and
+each pass creates new GIDs, so the state never repeated. Both are now hashed as a
+set of states.
+
+**Cost:** two HashMap iterator cleanup tests that relied on the single pass now
+report a `DoubleFree`; see "Stdlib HashMap Invariants" in `LIMITATIONS.md`.
+
+**Integration Tests:**
+- `test/cases/allocator_safety/loops/optional_loop_double_free.zig`
+- `test/cases/undefined_safety/loops/optional_{loop_zero_iterations,loop_else_undefined,if_else_in_loop}.zig`
+- `test/cases/std/hashmap_put_in_loop.zig`
+
+---
+
 ## Fix: Preserve HashMap value storage identity
 
 **Date:** 2026-07-02
