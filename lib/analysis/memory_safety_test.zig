@@ -42,7 +42,7 @@ test "alloc sets stack metadata on pointee" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Alloc creates a stack pointer
@@ -74,7 +74,7 @@ test "set_union_tag initializes pointer field targets as placeholders" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const union_type = tag.Type{ .@"union" = &.{
@@ -161,7 +161,7 @@ test "hashmap_header inherits memory safety from metadata pointer" {
         .analyte = .{ .memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = struct_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -198,7 +198,7 @@ test "hashmap_header rejects placeholder metadata provenance" {
         .fields = fields,
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = struct_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -214,7 +214,7 @@ test "array_elem_val from region value copies element memory safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const elem_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -234,7 +234,7 @@ test "struct_field_ptr through reinterpreted region inherits base pointer memory
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const elem_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -267,7 +267,7 @@ test "struct_field_ptr through reinterpreted region initializes pointer field ta
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const elem_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -303,7 +303,7 @@ test "bitcast initializes missing children under initialized pointer target" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const field_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -333,7 +333,7 @@ test "call intercepts mem.Allocator.create and sets allocation metadata" {
     // Create allocator refinement (the allocator argument)
     const alloc_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = alloc_gid; // allocator at inst 0
 
     const state = testState(&ctx, &results, &refinements);
@@ -374,7 +374,7 @@ test "call intercepts mem.Allocator.destroy and marks allocation freed" {
     } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = scalar_gid } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = alloc_gid; // allocator at inst 0
     results[1].refinement = ptr_gid; // pointer at inst 1
 
@@ -395,7 +395,7 @@ test "call intercepts HashMap Metadata mutator" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const return_gid = try refinements.appendEntity(.{ .void = {} });
@@ -445,7 +445,7 @@ test "call intercepts HashMap keys accessor with metadata-backed pointer view" {
     fields[1] = size_gid;
     const self_gid = try refinements.appendEntity(.{ .@"struct" = .{ .type_id = 200, .fields = fields } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = self_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -500,7 +500,7 @@ test "call intercepts HashMap capacity-assume mutator" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const return_gid = try refinements.appendEntity(.{ .void = {} });
@@ -522,7 +522,7 @@ test "call intercepts public HashMap put" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     results[0].refinement = try refinements.appendEntity(.{ .void = {} });
@@ -583,7 +583,7 @@ test "privileged HashMap iterator preserves map and entry slot identity" {
     const entry_gid = try refinements.appendEntity(try tag.typeToRefinement(entry_type, &refinements));
     tag.splatInitCallReturnSlot(&refinements, entry_gid, &ctx);
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = map_gid;
     results[1].refinement = iterator_gid;
     results[2].refinement = entry_gid;
@@ -631,9 +631,9 @@ test "allocation stored in caller-owned privileged HashMap is not reported as ca
     const return_gid = try refinements.appendEntity(.{ .void = {} });
     const base_gid: Gid = @intCast(refinements.list.items.len);
 
-    var results = [_]Inst{.{}} ** 5;
+    var results: [5]Inst = @splat(.{});
     results[0].refinement = allocator_gid;
-    var early_returns = std.ArrayListUnmanaged(State){};
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
     const state = State{
         .ctx = &ctx,
@@ -672,7 +672,7 @@ test "call intercepts process args iterator init" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const return_type = tag.Type{ .@"struct" = &.{
@@ -711,7 +711,7 @@ test "call intercepts process args iterator next" {
         .to = iterator_slot_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = iterator_ptr_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -778,7 +778,7 @@ test "call intercepts HashMap deallocate and frees metadata allocation" {
         .analyte = .{ .memory_safety = refinements.at(metadata_region_gid).scalar.analyte.memory_safety },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = self_gid;
     results[1].refinement = try refinements.appendEntity(.{ .void = {} });
     const state = testState(&ctx, &results, &refinements);
@@ -816,7 +816,7 @@ test "destroy of interned pointer reports global memory free" {
         .to = scalar_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = ptr_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -848,7 +848,7 @@ test "destroy of interned pointer value to allocated pointee frees allocation" {
         .to = scalar_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = ptr_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -870,8 +870,8 @@ test "ret_load of struct with slice pointer field leaves no invalid orphaned mem
     try ctx.push_fn("test_func");
     defer ctx.pop_fn();
 
-    var results = [_]Inst{.{}} ** 9;
-    var early_returns = std.ArrayListUnmanaged(State){};
+    var results: [9]Inst = @splat(.{});
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
     const caller_meta = core.Meta{ .function = "caller", .file = "caller.zig", .line = 1, .column = 1 };
 
@@ -945,9 +945,9 @@ test "allocation returned through block break is not reported as callee leak" {
     const return_gid = try refinements.appendEntity(return_ref);
     tag.splatInitCallReturnSlot(&refinements, return_gid, &ctx);
 
-    var results = [_]Inst{.{}} ** 8;
+    var results: [8]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
-    var early_returns = std.ArrayListUnmanaged(State){};
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
     const state = State{
         .ctx = &ctx,
@@ -1009,9 +1009,9 @@ test "early error return does not overwrite successful struct pointer payload wi
         .type_id = 100,
     } };
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = success_gid;
-    var early_returns = std.ArrayListUnmanaged(State){};
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
     const state = State{
         .ctx = &ctx,
@@ -1062,7 +1062,7 @@ test "error return preserves allocated return slot and marks payload inactive" {
     } };
 
     var results = [_]Inst{.{}};
-    var early_returns = std.ArrayListUnmanaged(State){};
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
     const state = State{
         .ctx = &ctx,
@@ -1113,8 +1113,8 @@ test "local pointer slot containing argument allocation is not reported as calle
     } } });
     const return_gid = try refinements.appendEntity(.{ .void = {} });
 
-    var results = [_]Inst{.{}} ** 4;
-    var early_returns = std.ArrayListUnmanaged(State){};
+    var results: [4]Inst = @splat(.{});
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
     const state = State{
         .ctx = &ctx,
@@ -1148,7 +1148,7 @@ test "ret_safe ignores invalid root gid while collecting argument reachability" 
     } } });
     const return_gid = try refinements.appendEntity(.{ .void = {} });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = State{
         .ctx = &ctx,
         .results = &results,
@@ -1240,7 +1240,7 @@ test "slice from ptr_add is treated as derived pointer on free" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 5;
+    var results: [5]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = base_ptr_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -1276,7 +1276,7 @@ test "slice from zero ptr_add preserves base pointer provenance on free" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 5;
+    var results: [5]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = base_ptr_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -1312,7 +1312,7 @@ test "ptr_sub from derived pointer remains derived on free" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 6;
+    var results: [6]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = base_ptr_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -1349,7 +1349,7 @@ test "ptr_sub derived provenance survives pointer slot store load before free" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 12;
+    var results: [12]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = base_ptr_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -1400,7 +1400,7 @@ test "bitcast preserves derived pointer provenance on free" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 6;
+    var results: [6]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = base_ptr_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -1435,7 +1435,7 @@ test "bitcast to optional pointer initializes copied pointer target memory safet
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = ptr_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -1625,7 +1625,7 @@ test "early return ignores allocation reachable through copied argument" {
         .to = local_elem_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = arg_struct_gid;
     results[1].refinement = local_ptr_gid;
     const state = State{
@@ -1731,7 +1731,7 @@ test "load detects use after free" {
     } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = scalar_gid } } });
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = ptr_gid;
 
@@ -1777,7 +1777,7 @@ test "memcpy detects use after free on dest" {
     const src_region_gid = makeRegion(&refinements, src_elem_gid);
     const src_ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = src_region_gid } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = dest_ptr_gid;
     results[1].refinement = src_ptr_gid;
 
@@ -1819,7 +1819,7 @@ test "memcpy detects use after free on src" {
     });
     const src_ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = src_region_gid } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = dest_ptr_gid;
     results[1].refinement = src_ptr_gid;
 
@@ -1855,7 +1855,7 @@ test "memmove detects use after free on dest" {
     const src_region_gid = makeRegion(&refinements, src_elem_gid);
     const src_ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = src_region_gid } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = dest_ptr_gid;
     results[1].refinement = src_ptr_gid;
 
@@ -1888,7 +1888,7 @@ test "memset detects use after free on dest" {
     // Value is just a scalar (the byte value to set)
     const value_gid = try refinements.appendEntity(.{ .scalar = .{} });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = dest_ptr_gid;
     results[1].refinement = value_gid;
 
@@ -1920,7 +1920,7 @@ test "memset_safe detects use after free on dest" {
 
     const value_gid = try refinements.appendEntity(.{ .scalar = .{} });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = dest_ptr_gid;
     results[1].refinement = value_gid;
 
@@ -1944,7 +1944,7 @@ test "memcpy succeeds with valid pointers" {
     const src_region_gid = makeRegion(&refinements, src_elem_gid);
     const src_ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = src_region_gid } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = dest_ptr_gid;
     results[1].refinement = src_ptr_gid;
 
@@ -1968,7 +1968,7 @@ test "free on region with null memory_safety does not error" {
     const region_gid = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = region_gid } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = ptr_gid;
 
@@ -1992,7 +1992,7 @@ test "allocator free treats error_stub slice as no-op" {
     } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = region_gid } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = alloc_gid;
     results[1].refinement = ptr_gid;
 
@@ -2038,7 +2038,7 @@ test "ret_safe does not report stack escape when pointer points to allocated mem
         .type_id = 200,
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = struct_gid;
 
     ctx.push_fn("test_func") catch unreachable;
@@ -2104,7 +2104,7 @@ test "block initializes memory_safety for pointer types" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const nested_type = tag.Type{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } };
@@ -2142,7 +2142,7 @@ test "splatMerge propagates optional wrapper memory_safety from branches" {
     const payload_gid = try refinements.appendEntity(.{ .scalar = .{} });
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = payload_gid } });
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     results[0].refinement = opt_gid;
 
     var branch1_refinements = try refinements.clone(allocator);
@@ -2184,7 +2184,7 @@ test "splatMerge propagates region wrapper memory_safety from branches" {
     const elem_gid = try refinements.appendEntity(.{ .scalar = .{} });
     const region_gid = makeRegion(&refinements, elem_gid);
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     results[0].refinement = region_gid;
 
     var branch1_refinements = try refinements.clone(allocator);
@@ -2227,7 +2227,7 @@ test "memcpy propagates region element memory_safety" {
         .to = src_region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = dest_ptr_gid;
     results[1].refinement = src_ptr_gid;
 
@@ -2242,7 +2242,7 @@ test "boolean ops set result memory_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     const dummy_src = tag.Src{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} } } };
 
@@ -2258,7 +2258,7 @@ test "scalar arithmetic cast and unary ops set result memory_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 29;
+    var results: [29]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     const dummy_src = tag.Src{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} } } };
 
@@ -2302,7 +2302,7 @@ test "select reduce and predicate queries set result memory_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 7;
+    var results: [7]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     const dummy_src = tag.Src{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} } } };
 
@@ -2324,7 +2324,7 @@ test "shift overflow op sets result memory_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     const dummy_src = tag.Src{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} } } };
 
@@ -2352,7 +2352,7 @@ test "store interned pointer initializes destination pointer target memory_safet
         .to = pointer_slot_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = slot_ptr_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -2380,7 +2380,7 @@ test "store interned struct initializes destination fields memory_safety" {
         .to = struct_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = ptr_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -2426,7 +2426,7 @@ test "store pointer into pointer slot does not paint old target as allocated" {
         .to = new_region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = slot_ptr_gid;
     results[1].refinement = src_ptr_gid;
 
@@ -2473,7 +2473,7 @@ test "store pointer into pointer slot reports clobbered live allocation" {
         .to = new_scalar_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = slot_ptr_gid;
     results[1].refinement = src_ptr_gid;
 
@@ -2489,7 +2489,7 @@ test "aggregate_init sets struct container memory_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     const dummy_src = tag.Src{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} } } };
 
@@ -2511,7 +2511,7 @@ test "aggregate_init with privileged hashmap leaves no uninitialized orphan stor
     const hashmap_gid = try refinements.appendEntity(try tag.typeToRefinement(hashmap_type, &refinements));
     tag.splatInitCallReturnSlot(&refinements, hashmap_gid, &ctx);
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = hashmap_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -2542,7 +2542,7 @@ test "aggregate_init initializes allocator pointer and interned scalar fields" {
     tag.splatInitCallReturnSlot(&refinements, allocator_gid, &ctx);
     tag.splatInitCallReturnSlot(&refinements, buffer_gid, &ctx);
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = allocator_gid;
     results[1].refinement = buffer_gid;
     const state = testState(&ctx, &results, &refinements);
@@ -2752,6 +2752,39 @@ fn lookUpWithPadding(comptime method: []const u8, return_type: tag.Type, padding
 
 test "hashmap get survives table growth at any point" {
     for (0..80) |padding| try lookUpWithPadding("get", .{ .optional = .{ .to = &.{ .scalar = .{} } } }, padding);
+}
+
+test "hashmap valueIterator survives table growth at any point" {
+    const iterator_type: tag.Type = .{ .@"struct" = &.{ .type_id = 201, .fields = &.{
+        .{ .scalar = .{} },
+        .{ .pointer = .{ .to = &.{ .scalar = .{} } } },
+        .{ .pointer = .{ .to = &.{ .scalar = .{} } } },
+    } } };
+    for (0..80) |padding| try iterateWithPadding(iterator_type, padding);
+}
+
+fn iterateWithPadding(iterator_type: tag.Type, padding: usize) !void {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    for (0..padding) |_| _ = try refinements.appendEntity(.void);
+    const stack: MemorySafety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+    const map_gid = try refinements.appendEntity(try tag.typeToRefinement(.{ .hashmap = .{ .type_id = 1 } }, &refinements));
+    MemorySafety.paintSpatialMemory(&refinements, map_gid, stack);
+    const value_gid = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = stack } } });
+    const entries = try std.testing.allocator.alloc(Refinements.Refinement.HashMapRef.Entry, 1);
+    entries[0] = .{ .key = value_gid, .value = value_gid };
+    std.testing.allocator.free(refinements.at(map_gid).hashmap.entries);
+    refinements.at(map_gid).hashmap.entries = entries;
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = map_gid;
+    try Inst.call(testState(&ctx, &results, &refinements), 1, null, iterator_type, &.{.{ .inst = 0 }}, "hash_map.HashMap(u32,u32,hash_map.AutoContext(u32),80).valueIterator");
+
+    const fields = refinements.at(results[1].refinement.?).@"struct".fields;
+    const values_gid = refinements.at(fields[2]).pointer.info.to;
+    try std.testing.expect(refinements.at(values_gid).scalar.analyte.memory_safety.? == .stack);
 }
 
 test "hashmap getPtr survives table growth at any point" {

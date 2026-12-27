@@ -34,7 +34,7 @@ test "is_non_null does not modify analyte" {
     // Create an optional refinement with no null_safety set
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = 0 } });
 
-    var results = [_]Inst{.{ .refinement = opt_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = opt_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // is_non_null is a pure operation - does nothing to the analyte
@@ -52,7 +52,7 @@ test "is_null does not modify analyte" {
     // Create an optional refinement with no null_safety set
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = 0 } });
 
-    var results = [_]Inst{.{ .refinement = opt_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = opt_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // is_null is a pure operation - does nothing to the analyte
@@ -71,7 +71,7 @@ test "cond_br sets non_null on true branch after is_non_null check" {
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = 0 } });
 
     // Set up results: inst 0 = optional, inst 1 = is_non_null check
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = opt_gid;
     results[1].inst_tag = .{ .is_non_null = .{ .src = .{ .inst = 0 } } };
     const state = testState(&ctx, &results, &refinements);
@@ -92,7 +92,7 @@ test "cond_br sets null on false branch after is_non_null check" {
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = 0 } });
 
     // Set up results: inst 0 = optional, inst 1 = is_non_null check
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = opt_gid;
     results[1].inst_tag = .{ .is_non_null = .{ .src = .{ .inst = 0 } } };
     const state = testState(&ctx, &results, &refinements);
@@ -121,7 +121,7 @@ test "cond_br narrows struct_field_val source field" {
         .fields = fields,
     } });
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     results[0].refinement = struct_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -157,7 +157,7 @@ test "cond_br narrows prior struct store copy of checked field" {
         .fields = fields,
     } });
 
-    var results = [_]Inst{.{}} ** 6;
+    var results: [6]Inst = @splat(.{});
     results[0].refinement = struct_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -195,7 +195,7 @@ test "cond_br propagates already known struct field state to prior copy" {
         .fields = fields,
     } });
 
-    var results = [_]Inst{.{}} ** 6;
+    var results: [6]Inst = @splat(.{});
     results[0].refinement = struct_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -236,7 +236,7 @@ test "hashmap_header marks metadata non_null" {
         .fields = fields,
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = struct_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -258,7 +258,7 @@ test "optional_payload errors on unchecked unwrap" {
     const inner_gid = try refinements.appendEntity(.{ .scalar = .{} });
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = inner_gid } });
 
-    var results = [_]Inst{.{ .refinement = opt_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = opt_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // optional_payload should error on unchecked optional
@@ -278,7 +278,7 @@ test "optional_payload errors on known null unwrap" {
         .to = inner_gid,
     } });
 
-    var results = [_]Inst{.{ .refinement = opt_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = opt_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // optional_payload should error on known null
@@ -298,7 +298,7 @@ test "optional_payload succeeds on checked non_null" {
         .to = inner_gid,
     } });
 
-    var results = [_]Inst{.{ .refinement = opt_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = opt_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // optional_payload should succeed on checked non_null
@@ -318,7 +318,7 @@ test "store to optional with null sets null state" {
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = inner_gid } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = opt_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Store null to the optional
@@ -340,7 +340,7 @@ test "store to optional with value sets non_null state" {
     const opt_gid = try refinements.appendEntity(.{ .optional = .{ .to = inner_gid } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = opt_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Store a runtime value to the optional
@@ -355,7 +355,7 @@ test "store interned struct with null optional field sets field null" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const struct_ty: tag.Type = .{ .@"struct" = &.{
@@ -449,7 +449,7 @@ test "call is no-op for null_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // null_safety.call returns false (no intercepts)
@@ -464,7 +464,7 @@ test "call intercepts HashMapUnmanaged.getIndex with unknown optional result" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const payload_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -492,7 +492,7 @@ test "call intercepts HashMap capacity-assume lookup helper" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     results[0].refinement = try refinements.appendEntity(.{ .void = {} });
 
@@ -520,7 +520,7 @@ test "optional_payload succeeds when preceded by is_non_null assertion on same s
     // inst 0 = the optional value
     // inst 1 = is_non_null assertion (Zig's safety check for .?)
     // inst 2 = optional_payload (the actual unwrap)
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = opt_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -553,7 +553,7 @@ test "aggregate_init incorporates null_safety from source elements" {
         .to = inner2,
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = null_opt;
     results[1].refinement = nonnull_opt;
     const state = testState(&ctx, &results, &refinements);

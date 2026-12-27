@@ -63,7 +63,7 @@ test "union_init sets only initialized variant active" {
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
     tag.splatInit(&refinements, scalar_gid, &ctx, .defined);
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = scalar_gid;
     const state = fullTestState(&ctx, &results, &refinements);
 
@@ -89,7 +89,7 @@ test "store of interned union value sets active variant" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = fullTestState(&ctx, &results, &refinements);
 
     const union_type = tag.Type{ .@"union" = &.{
@@ -131,7 +131,7 @@ test "set_union_tag sets active variant" {
     const union_gid = try refinements.appendEntity(.{ .@"union" = .{ .fields = fields, .type_id = 0 } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = union_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // set_union_tag should update the active variant
@@ -167,7 +167,7 @@ test "struct_field_ptr allows access to active variant" {
     } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = union_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Accessing the active field should succeed
@@ -197,7 +197,7 @@ test "struct_field_ptr errors on inactive variant" {
     } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = union_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Accessing inactive field (field 1) should error
@@ -231,7 +231,7 @@ test "struct_field_val errors on inactive variant" {
         .analyte = .{ .variant_safety = .{ .active_metas = active_metas } },
     } });
 
-    var results = [_]Inst{.{ .refinement = union_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = union_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Accessing inactive field 0 via struct_field_val should error
@@ -265,7 +265,7 @@ test "struct_field_ptr errors on ambiguous variant after merge" {
     } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = union_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Access any field when ambiguous - should error
@@ -278,7 +278,7 @@ test "cond_br is no-op for variant_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // cond_br should succeed without modifying anything
@@ -308,7 +308,7 @@ test "switch_br sets active variant" {
         .analyte = .{ .variant_safety = .{ .active_metas = active_metas } },
     } });
 
-    var results = [_]Inst{.{ .refinement = union_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = union_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // switch_br with field_index 1 should set only field 1 as active
@@ -341,7 +341,7 @@ test "switch_br creates initialized active field when narrowing missing variant"
         .analyte = .{ .variant_safety = .{ .active_metas = active_metas } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = union_gid;
     const state = fullTestState(&ctx, &results, &refinements);
 
@@ -371,7 +371,7 @@ test "cond_br creates initialized active field when narrowing missing variant" {
         .analyte = .{ .variant_safety = .{ .active_metas = active_metas } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = union_gid;
     const state = fullTestState(&ctx, &results, &refinements);
 
@@ -390,7 +390,7 @@ test "call is no-op for variant_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // variant_safety.call returns false (no intercepts)
@@ -419,7 +419,7 @@ test "aggregate_init incorporates variant_safety state from source elements" {
         .analyte = .{ .variant_safety = .{ .active_metas = active_metas } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = union_gid;
 
     const state = testState(&ctx, &results, &refinements);

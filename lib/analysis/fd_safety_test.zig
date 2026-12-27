@@ -42,7 +42,7 @@ test "ret_safe does not modify fd_safety state (connectivity tracking handles le
         .analyte = .{ .fd_safety = try FdSafety.createForTest(.{ .trace = ctx.captureTrace(), .fd_type = .file }) },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = fd_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -62,7 +62,7 @@ test "call intercepts posix.open and sets fd_safety.open state" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
 
     const state = testState(&ctx, &results, &refinements);
 
@@ -99,7 +99,7 @@ test "call intercepts posix.close and marks fd as closed" {
         .analyte = .{ .fd_safety = try FdSafety.createForTest(.{ .trace = ctx.captureTrace(), .fd_type = .file }) },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = fd_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -119,7 +119,7 @@ test "call intercepts posix.socket and sets socket fd_type" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
 
     const state = testState(&ctx, &results, &refinements);
 
@@ -147,7 +147,7 @@ test "aggregate_init incorporates fd_safety state from source elements" {
     } });
     const other_gid = try refinements.appendEntity(.{ .scalar = .{} });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = fd_gid;
     results[1].refinement = other_gid;
 
@@ -184,7 +184,7 @@ test "close through copied fd handle closes original safety state" {
         .analyte = .{ .fd_safety = fd_handle },
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = original_gid;
     results[1].refinement = copied_gid;
 
@@ -208,7 +208,7 @@ test "close in cloned branch does not close parent fd state" {
     var branch_refinements = try refinements.clone(ctx.allocator);
     defer branch_refinements.deinit();
 
-    var branch_results = [_]Inst{.{}} ** 2;
+    var branch_results: [2]Inst = @splat(.{});
     branch_results[0].refinement = fd_gid;
     const branch_state = testState(&ctx, &branch_results, &branch_refinements);
     try Inst.call(branch_state, 1, null, .{ .void = {} }, &.{.{ .inst = 0 }}, "std.posix.close");
@@ -228,7 +228,7 @@ test "mathematical operation on fd scalar reports error" {
     } });
     const rhs_gid = try refinements.appendEntity(.{ .scalar = .{} });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = fd_gid;
     results[1].refinement = rhs_gid;
 
@@ -254,7 +254,7 @@ test "onFinish descopes local fd copy without leaking while arg remains live" {
     } });
     const return_gid = try refinements.appendEntity(.{ .void = {} });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = arg_gid;
     results[0].inst_tag = .{ .arg = .{ .value = arg_gid, .name_id = 0 } };
     results[1].refinement = local_copy_gid;
@@ -276,7 +276,7 @@ test "onFinish reports local fd leak after all refinements descope" {
     } });
     const return_gid = try refinements.appendEntity(.{ .void = {} });
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     results[0].refinement = fd_gid;
 
     try std.testing.expectError(error.FdLeak, FdSafety.onFinish(&results, &ctx, &refinements, return_gid, false));
@@ -306,7 +306,7 @@ test "finalizeModule accepts closed tracked fd" {
         .analyte = .{ .fd_safety = try FdSafety.createForTest(.{ .trace = ctx.captureTrace(), .fd_type = .file }) },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = fd_gid;
 
     const state = testState(&ctx, &results, &refinements);

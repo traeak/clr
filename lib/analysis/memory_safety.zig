@@ -4207,20 +4207,22 @@ pub const MemorySafety = union(enum) {
         if (result_ref.* != .@"struct" or result_ref.@"struct".fields.len != 3) {
             std.debug.panic("hashmap valueIterator: expected three-field iterator struct", .{});
         }
+        // The field list is allocated separately, so it survives table growth.
+        const fields = result_ref.@"struct".fields;
 
         if (getHashMapGid(state, args[0])) |map_gid| {
             const map_ref = state.refinements.at(map_gid);
             if (map_ref.* == .hashmap) {
-                paintPrivilegedHashMapView(state, result_ref.@"struct".fields[1], map_gid, map_ref.hashmap.metadata_gid);
+                paintPrivilegedHashMapView(state, fields[1], map_gid, map_ref.hashmap.metadata_gid);
                 if (try composeHashMapEntries(state, map_gid, .value)) |values_gid| {
-                    paintPrivilegedHashMapView(state, result_ref.@"struct".fields[2], map_gid, values_gid);
+                    paintPrivilegedHashMapView(state, fields[2], map_gid, values_gid);
                 }
                 return;
             }
         }
 
-        try paintHashMapPointerView(state, result_ref.@"struct".fields[1], args[0]);
-        try paintHashMapPointerView(state, result_ref.@"struct".fields[2], args[0]);
+        try paintHashMapPointerView(state, fields[1], args[0]);
+        try paintHashMapPointerView(state, fields[2], args[0]);
     }
 
     fn handleHashMapIterator(state: State, index: usize, args: []const tag.Src) void {
@@ -6040,7 +6042,7 @@ pub const MemorySafety = union(enum) {
 // Validation
 // =========================================================================
 
-const debug = @import("builtin").mode == .Debug;
+const debug = core.debug_mode;
 
 /// Validates that memory_safety is correctly set on refinements.
 /// - MUST EXIST: .scalar, .pointer, .optional, .errorunion, .recursive, .struct, .union, .fnptr, .allocator
@@ -6052,7 +6054,7 @@ pub fn testValid(refinement: Refinements.Refinement, idx: usize) void {
         .scalar => |s| {
             if (s.analyte.memory_safety == null) {
                 std.debug.print("TESTVALID FAIL: scalar at idx={d} - memory_safety is null\n", .{idx});
-                std.debug.dumpCurrentStackTrace(@returnAddress());
+                core.dumpStackTrace(@returnAddress());
                 std.debug.panic("memory_safety must be set on scalar (idx={d})", .{idx});
             }
         },

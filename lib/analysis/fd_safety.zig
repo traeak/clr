@@ -826,7 +826,7 @@ fn hasOpenFdRef(refinements: *Refinements, target_ref: FdRef) bool {
     return false;
 }
 
-const debug = @import("builtin").mode == .Debug;
+const debug = core.debug_mode;
 
 /// Validates that fd_safety is correctly set on refinements.
 /// - ALLOWED: .scalar (file descriptors are integer values)

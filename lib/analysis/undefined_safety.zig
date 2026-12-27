@@ -2242,7 +2242,7 @@ pub const UndefinedSafety = union(enum) {
     }
 };
 
-const debug = @import("builtin").mode == .Debug;
+const debug = core.debug_mode;
 
 /// Validate that a refinement conforms to undefined tracking rules:
 /// - MUST EXIST: .scalar, .pointer, .fnptr, .allocator

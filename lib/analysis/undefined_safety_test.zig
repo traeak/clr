@@ -45,7 +45,7 @@ test "alloc creates pointer with undefined pointee" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Alloc creates a pointer to a scalar
@@ -79,7 +79,7 @@ test "hashmap_header marks result defined" {
         .fields = fields,
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = struct_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -102,7 +102,7 @@ test "call intercepts HashMap Metadata predicate and marks result defined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const result_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -163,7 +163,7 @@ test "store with undefined type wrapper keeps state undefined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // First alloc at instruction 1, then store with .undefined wrapper
@@ -183,7 +183,7 @@ test "store with defined value sets state to defined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // First alloc at instruction 1, then store a defined value
@@ -201,7 +201,7 @@ test "load from undefined value returns error" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Alloc creates undefined pointee
@@ -217,7 +217,7 @@ test "load from defined value succeeds" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Alloc and store a defined value
@@ -290,7 +290,7 @@ test "set_union_tag does not set undefined_safety on union container" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const fields = try std.testing.allocator.alloc(?Gid, 2);
@@ -312,7 +312,7 @@ test "set_union_tag marks active field undefined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const fields = try std.testing.allocator.alloc(?Gid, 2);
@@ -335,7 +335,7 @@ test "store with .null to optional sets inner to defined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Alloc at instruction 0 with optional type, then store null
@@ -366,7 +366,7 @@ test "call errors on undefined arg to posix.close" {
         .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = undef_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -387,7 +387,7 @@ test "call succeeds on defined arg to posix.close" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = defined_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -415,7 +415,7 @@ test "binop errors on undefined lhs" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = undef_gid;
     results[1].refinement = defined_gid;
 
@@ -440,7 +440,7 @@ test "binop errors on undefined rhs" {
         .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } },
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = defined_gid;
     results[1].refinement = undef_gid;
 
@@ -468,7 +468,7 @@ test "binop succeeds on defined operands" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = defined1;
     results[1].refinement = defined2;
 
@@ -498,7 +498,7 @@ test "overflow ops succeed on defined operands" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = defined1;
     results[1].refinement = defined2;
 
@@ -536,7 +536,7 @@ test "unop errors on undefined operand" {
         .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = undef_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -557,7 +557,7 @@ test "unop succeeds on defined operand" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = defined_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -573,7 +573,7 @@ test "error_set_has_value marks result defined for boolean use" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     const interned_scalar: tag.Src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .scalar = .{} } } };
 
@@ -606,7 +606,7 @@ test "SIMD cmp_vector succeeds on defined operands and marks result defined" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = defined1;
     results[1].refinement = defined2;
 
@@ -628,7 +628,7 @@ test "SIMD cmp_vector errors on undefined operand" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     results[0].refinement = undef_gid;
     results[1].refinement = defined_gid;
 
@@ -647,7 +647,7 @@ test "SIMD reduce succeeds on defined operand and marks result defined" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = defined_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -665,7 +665,7 @@ test "SIMD reduce errors on undefined operand" {
         .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = undef_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -683,7 +683,7 @@ test "SIMD splat succeeds on defined operand and marks result defined" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = defined_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -701,7 +701,7 @@ test "SIMD splat errors on undefined operand" {
         .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } },
     } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = undef_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -725,7 +725,7 @@ test "select succeeds on defined operands and marks result defined" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     results[0].refinement = defined_mask;
     results[1].refinement = defined_a;
     results[2].refinement = defined_b;
@@ -756,7 +756,7 @@ test "select errors on undefined mask" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     results[0].refinement = undef_mask;
     results[1].refinement = defined_a;
     results[2].refinement = defined_b;
@@ -786,7 +786,7 @@ test "select errors on undefined selected operand" {
         .analyte = .{ .undefined_safety = .{ .defined = {} } },
     } });
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     results[0].refinement = defined_mask;
     results[1].refinement = undef_a;
     results[2].refinement = defined_b;
@@ -806,7 +806,7 @@ test "aggregate_init incorporates undefined state from source elements" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create source scalars - one defined, one undefined
@@ -847,7 +847,7 @@ test "get_union_tag on union with no active variant marks result as undefined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a union with variant tracking but no active variant.
@@ -879,7 +879,7 @@ test "get_union_tag on union with no variant_safety marks result as undefined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a union with no variant_safety
@@ -908,7 +908,7 @@ test "get_union_tag on union with empty active_metas marks result as undefined" 
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a union with variant_safety where all active_metas are null
@@ -941,7 +941,7 @@ test "get_union_tag on union with active variant succeeds" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a field scalar for the active variant
@@ -981,7 +981,7 @@ test "field value read from whole undefined union reports use before assign afte
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 5;
+    var results: [5]Inst = @splat(.{});
     const state = fullTestState(&ctx, &results, &refinements);
 
     try Inst.apply(state, 0, .{ .alloc = .{ .ty = .{ .@"union" = &.{
@@ -1020,7 +1020,7 @@ test "load with is_packed_rmw skips undefined check and marks result defined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Alloc creates pointer to undefined scalar (simulating packed struct backing byte)
@@ -1044,7 +1044,7 @@ test "load through packed_field pointer errors on undefined field" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a packed struct with undefined fields
@@ -1077,7 +1077,7 @@ test "load through packed_field pointer succeeds on defined field" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a packed struct with field 1 defined
@@ -1113,7 +1113,7 @@ test "store through packed_field pointer marks only that field as defined" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a packed struct with all undefined fields
@@ -1180,7 +1180,7 @@ test "slice from pointer shares region and preserves defined state" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = ptr_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -1230,7 +1230,7 @@ test "slice from ptr_add result shares region and preserves defined state" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 8;
+    var results: [8]Inst = @splat(.{});
     results[0].refinement = input_slice_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -1309,7 +1309,7 @@ test "struct_field_val with region field succeeds" {
         .type_id = 0,
     } });
 
-    var results = [_]Inst{.{ .refinement = struct_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = struct_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // struct_field_val on the region field should succeed (not panic)
@@ -1346,7 +1346,7 @@ test "slice sets undefined_safety on result pointer" {
         },
     });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = ptr_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -1387,7 +1387,7 @@ test "ptr_add sets undefined_safety on result pointer" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = ptr_gid;
 
     const state = testState(&ctx, &results, &refinements);
@@ -1416,7 +1416,7 @@ test "ptr_sub sets undefined_safety on result pointer" {
         .to = region_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = ptr_gid;
     const state = testState(&ctx, &results, &refinements);
 
@@ -1458,7 +1458,7 @@ test "load pointer with null undefined_safety sets result to defined" {
         .to = inner_ptr_gid,
     } } });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     results[0].refinement = outer_ptr_gid;
 
     const state = testState(&ctx, &results, &refinements);

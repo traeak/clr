@@ -438,7 +438,7 @@ pub const Br = struct {
                 // Add to this frame's br_states for the target block
                 const gop = frame.br_states.getOrPut(allocator, self.block) catch @panic("OOM");
                 if (!gop.found_existing) {
-                    gop.value_ptr.* = .{};
+                    gop.value_ptr.* = .empty;
                 }
                 gop.value_ptr.append(allocator, br_state) catch @panic("OOM");
 
@@ -1451,22 +1451,26 @@ pub const Store = struct {
                         retargetPointerSlot(state.refinements, pointee_gid, src_ref);
                     }
                 },
-                .optional => |*o| {
+                // valueCopy can move the table, so look the slot up again after copying.
+                .optional => {
                     // Storing into an existing optional slot mutates the destination value.
                     // Do not alias the source payload subtree directly.
                     if (src.* == .optional) {
-                        o.to = try state.refinements.valueCopy(src.optional.to);
+                        const payload_gid = try state.refinements.valueCopy(src.optional.to);
+                        state.refinements.at(pointee_gid).optional.to = payload_gid;
                     } else if (src.* == .pointer or src.* == .pointer_union) {
                         // Storing pointer into optional<pointer> slot (e.g., `?*T = ptr`)
                         // installs a copied pointer value as the optional payload.
-                        o.to = try state.refinements.valueCopy(src_ref);
+                        const payload_gid = try state.refinements.valueCopy(src_ref);
+                        state.refinements.at(pointee_gid).optional.to = payload_gid;
                     }
                 },
-                .errorunion => |*e| {
+                .errorunion => {
                     // Storing into an existing errorunion slot mutates the destination value.
                     // Do not alias the source payload subtree directly.
                     if (src.* == .errorunion) {
-                        e.to = try state.refinements.valueCopy(src.errorunion.to);
+                        const payload_gid = try state.refinements.valueCopy(src.errorunion.to);
+                        state.refinements.at(pointee_gid).errorunion.to = payload_gid;
                     }
                 },
                 .@"struct" => |*dest_struct| {
@@ -3981,7 +3985,7 @@ fn mergeHashMapEntries(
     if (original.* != .hashmap) @panic("mergeHashMapEntries target is not hashmap");
     const original_entries = original.hashmap.entries;
 
-    var entries = std.ArrayListUnmanaged(Refinements.Refinement.HashMapRef.Entry){};
+    var entries: std.ArrayListUnmanaged(Refinements.Refinement.HashMapRef.Entry) = .empty;
     errdefer entries.deinit(allocator);
     try entries.appendSlice(allocator, original_entries);
 
@@ -4064,7 +4068,7 @@ test "dbg_var_ptr sets name on target instruction" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // First alloc to create a pointer
@@ -4089,7 +4093,7 @@ test "dbg_var_ptr with null ptr does nothing" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // dbg_var_ptr with null ptr should not crash
@@ -4111,7 +4115,7 @@ test "arg shares eidx from caller (global refinements)" {
     // With global refinements, the caller's entity is already in refinements
     const arg_gid = try refinements.appendEntity(.{ .scalar = .{} });
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // arg should share the entity (same gid), not copy
@@ -4135,7 +4139,7 @@ test "br valueCopies source refinement into block" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a block at index 0
@@ -4163,7 +4167,7 @@ test "dbg_stmt does nothing" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // dbg_stmt should not crash and should set void refinement
@@ -4184,7 +4188,7 @@ test "optional_payload extracts inner value from optional" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create an optional with a scalar inside, marked as non-null (checked)
@@ -4218,7 +4222,7 @@ test "unwrap_errunion_payload extracts payload from error union" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create an error union with a scalar payload
@@ -4250,7 +4254,7 @@ test "unwrap_errunion_payload errors on error path payload" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const payload_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -4274,7 +4278,7 @@ test "struct_field_val valueCopies field" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const field_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -4312,7 +4316,7 @@ test "aggregate_init preserves tracked interned allocator identity" {
     var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     try Inst.apply(state, 0, .{ .aggregate_init = .{
@@ -4336,7 +4340,7 @@ test "aggregate_init pointer field shares source target" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
     const pointer_ty: Type = .{ .pointer = .{ .to = &.{ .scalar = .{} } } };
 
@@ -4512,7 +4516,7 @@ test "store struct preserves allocator field identity" {
     var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const struct_ty: Type = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{.{ .allocator = .{ .type_id = 2705 } }} } };
@@ -4540,7 +4544,7 @@ test "store allocator through struct field pointer updates parent field identity
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 517906155 } });
@@ -4571,7 +4575,7 @@ test "wrap_optional valueCopies inst payload" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const payload_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -4605,7 +4609,7 @@ test "wrap_errunion_payload valueCopies inst payload" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const payload_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -4639,7 +4643,7 @@ test "wrap_optional valueCopies tracked global payload" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const global_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -4669,7 +4673,7 @@ test "wrap_errunion_payload valueCopies tracked global payload" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const global_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -4699,7 +4703,7 @@ test "Simple tags produce scalar" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 6;
+    var results: [6]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // BinOp and UnOp tags should produce scalar refinements
@@ -4731,7 +4735,7 @@ test "block creates refinement based on type" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Block with scalar type
@@ -4756,7 +4760,7 @@ test "unreach does nothing" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // unreach should set noreturn refinement
@@ -4777,7 +4781,7 @@ test "struct_field_ptr gets pointer to struct field" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a pointer to a struct with two scalar fields
@@ -4814,7 +4818,7 @@ test "struct_field_val extracts field value from struct" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a struct with two scalar fields (both defined)
@@ -4847,7 +4851,7 @@ test "set_union_tag updates union variant" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a union with two fields
@@ -4883,7 +4887,7 @@ test "get_union_tag produces scalar" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a union with an active variant
@@ -4923,7 +4927,7 @@ test "union_init creates union with active variant" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a value to use as the init value
@@ -4958,7 +4962,7 @@ test "union_init valueCopies tracked global payload" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const global_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -4990,7 +4994,7 @@ test "br valueCopies inst source into block result" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const src_gid = try refinements.appendEntity(.{ .scalar = .{
@@ -5029,10 +5033,10 @@ test "ret_safe with deeply nested type (3 levels) with early_returns" {
     // Create the return slot at the expected position
     const return_gid = try refinements.appendEntity(.{ .optional = .{ .to = 0 } }); // placeholder
 
-    var results = [_]Inst{.{}} ** 20;
+    var results: [20]Inst = @splat(.{});
 
     // Set up early_returns to match the real scenario
-    var early_returns = std.ArrayListUnmanaged(State){};
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer {
         for (early_returns.items) |s| {
             s.refinements.deinit();
@@ -5152,7 +5156,7 @@ test "slice_ptr produces pointer to region (multi-item pointer)" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create a slice structure: pointer -> region -> element (scalar)
@@ -5193,7 +5197,7 @@ test "bitcast preserves existing region element refinement" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create source: pointer → region → scalar (simulating [*]u8)
@@ -5247,7 +5251,7 @@ test "ptr_add on pointer to region returns pointer to same region" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create: pointer → region → scalar
@@ -5277,7 +5281,7 @@ test "raw_bytes pointer to single object supports byte-view pointer arithmetic" 
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 4;
+    var results: [4]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5312,7 +5316,7 @@ test "raw_bytes pointer to single object supports byte-view element pointer" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5343,7 +5347,7 @@ test "store and load preserve raw_bytes pointer view" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 5;
+    var results: [5]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5379,7 +5383,7 @@ test "slice preserves raw_bytes pointer view" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 3;
+    var results: [3]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5419,7 +5423,7 @@ test "ptr_sub on pointer to region returns pointer to same region" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create: pointer → region → scalar
@@ -5449,7 +5453,7 @@ test "ptr_add on non-region pointer errors" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5471,7 +5475,7 @@ test "ptr_sub on non-region pointer errors" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5493,7 +5497,7 @@ test "array_to_slice returns fresh pointer to same region" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const elem_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5521,7 +5525,7 @@ test "array_elem_val on region-multiplicity pointer value returns single pointer
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     const pointee_gid = try refinements.appendEntity(.{ .scalar = .{} });
@@ -5555,7 +5559,7 @@ test "bitcast from [*]T to *T preserves region structure" {
     var refinements = Refinements.init(allocator);
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 2;
+    var results: [2]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // Create source: pointer → region → struct (simulating [*]Header)
@@ -6200,4 +6204,45 @@ test "early_return merge keeps a stack candidate beside an allocation" {
     try std.testing.expectEqual(@as(usize, 2), candidates.len);
     try std.testing.expect(refinements.at(candidates[0].to).scalar.analyte.memory_safety.? == .stack);
     try std.testing.expect(refinements.at(candidates[1].to).scalar.analyte.memory_safety.? == .allocated);
+}
+
+/// Store a wrapped pointer into a slot of the same type, in a table that starts with
+/// `padding` unrelated entities so that it grows at a different step each time.
+fn storeWithPadding(comptime wrapper: std.meta.Tag(Refinement), padding: usize) !void {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    for (0..padding) |_| _ = try refinements.appendEntity(.void);
+
+    const Wrapped = struct {
+        fn append(table: *Refinements, test_ctx: *Context) ![2]Gid {
+            const ms: @import("analysis/memory_safety.zig").MemorySafety = .{ .stack = .{ .trace = test_ctx.captureTrace(), .root_gid = null } };
+            const target = try table.appendEntity(.{ .scalar = .{ .analyte = .{ .undefined_safety = .{ .defined = {} }, .memory_safety = ms } } });
+            const pointer = try table.appendEntity(.{ .pointer = .{ .analyte = .{ .undefined_safety = .{ .defined = {} }, .memory_safety = ms }, .info = .{ .to = target } } });
+            const outer = try table.appendEntity(@unionInit(Refinement, @tagName(wrapper), .{ .analyte = .{ .memory_safety = ms }, .to = pointer }));
+            return .{ outer, target };
+        }
+    };
+    const slot, _ = try Wrapped.append(&refinements, &ctx);
+    const source, const target = try Wrapped.append(&refinements, &ctx);
+    const slot_pointer = try refinements.appendEntity(.{ .pointer = .{ .analyte = .{ .undefined_safety = .{ .defined = {} } }, .info = .{ .to = slot } } });
+
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = slot_pointer;
+    results[1].refinement = source;
+    try Inst.apply(testState(&ctx, &results, &refinements), 2, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .inst = 1 } } });
+
+    const stored = @field(refinements.at(slot).*, @tagName(wrapper)).to;
+    try std.testing.expectEqual(target, refinements.at(stored).pointer.info.to);
+}
+
+test "storing an optional or error union survives table growth at any point" {
+    for (0..80) |padding| {
+        try storeWithPadding(.optional, padding);
+        try storeWithPadding(.errorunion, padding);
+    }
 }

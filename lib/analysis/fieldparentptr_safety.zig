@@ -1,4 +1,5 @@
 const std = @import("std");
+const core = @import("../core.zig");
 const Refinements = @import("../Refinements.zig");
 const Gid = Refinements.Gid;
 const Tid = Refinements.Tid;
@@ -231,7 +232,7 @@ pub const FieldParentPtrSafety = struct {
     }
 };
 
-const debug = @import("builtin").mode == .Debug;
+const debug = core.debug_mode;
 
 /// Validates that fieldparentptr_safety is correctly set on refinements.
 /// - ALLOWED: .pointer (tracks where the pointer came from)

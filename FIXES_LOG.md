@@ -4,6 +4,30 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Stale table pointers when storing optionals and creating value iterators
+
+**Date:** 2026-12-27
+
+**Symptom:**
+Analyzers crashed on Zig 0.17.1 when storing an optional pointer into a global or a
+struct field, and in `HashMap.valueIterator`. The same code could crash on 0.15.2 at
+other table sizes.
+
+**Root Cause:**
+`Store.apply` and `handleHashMapValueIterator` kept a pointer into the refinement
+table while copying values, which can move the table. Zig 0.17.1 grows lists at
+different sizes, so existing test cases started to hit it.
+
+**The Fix:**
+Both look the entity up again by GID after copying.
+
+**Unit Tests:**
+- `lib/tag.zig`: "storing an optional or error union survives table growth at any point"
+- `lib/analysis/memory_safety_test.zig`: "hashmap valueIterator survives table growth
+  at any point"
+
+---
+
 ## Fix: HashMap iterators yield each entry once
 
 **Date:** 2026-12-27

@@ -13,6 +13,27 @@ pub const Gid = u32;
 /// indicates a bug where the refinement wasn't properly added via appendEntity.
 pub const INVALID_GID: Gid = std.math.maxInt(Gid);
 
+/// True when CLR itself is built in debug mode, which turns on the testValid checks.
+/// Zig 0.17 renamed the enum value from Debug to debug, so compare by name.
+pub const debug_mode = std.ascii.eqlIgnoreCase(@tagName(@import("builtin").mode), "debug");
+
+/// Print the current stack trace, starting at the given return address.
+pub fn dumpStackTrace(first_address: usize) void {
+    if (@hasDecl(std.debug, "StackUnwindOptions")) {
+        std.debug.dumpCurrentStackTrace(.{ .first_address = first_address });
+    } else {
+        std.debug.dumpCurrentStackTrace(first_address); // Zig 0.15
+    }
+}
+
+test "testValid checks are on in debug builds" {
+    // Safety checks are also on in ReleaseSafe, where testValid stays off.
+    if (!std.debug.runtime_safety) try std.testing.expect(!debug_mode);
+    const mode = @tagName(@import("builtin").mode);
+    const expected = std.mem.eql(u8, mode, "Debug") or std.mem.eql(u8, mode, "debug");
+    try std.testing.expectEqual(expected, debug_mode);
+}
+
 /// Generic metadata struct for source locations, used by various analytes.
 pub const Meta = struct {
     function: []const u8,

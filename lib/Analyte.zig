@@ -55,9 +55,9 @@ pub fn finalizeModules(ctx: *Context, refinements: *@import("Refinements.zig")) 
 /// Deep copy the analyte, calling .copy() on each analysis type.
 pub fn copy(self: Analyte, allocator: std.mem.Allocator) error{OutOfMemory}!Analyte {
     var result: Analyte = .{};
-    inline for (@typeInfo(Analyte).@"struct".fields) |field| {
-        if (@field(self, field.name)) |value| {
-            @field(result, field.name) = try value.copy(allocator);
+    inline for (comptime std.meta.fieldNames(Analyte)) |field_name| {
+        if (@field(self, field_name)) |value| {
+            @field(result, field_name) = try value.copy(allocator);
         }
     }
     return result;
@@ -65,8 +65,8 @@ pub fn copy(self: Analyte, allocator: std.mem.Allocator) error{OutOfMemory}!Anal
 
 /// Free allocated resources in analysis types (e.g., variant_safety.active_metas).
 pub fn deinit(self: Analyte, allocator: std.mem.Allocator) void {
-    inline for (@typeInfo(Analyte).@"struct".fields) |field| {
-        if (@field(self, field.name)) |value| {
+    inline for (comptime std.meta.fieldNames(Analyte)) |field_name| {
+        if (@field(self, field_name)) |value| {
             if (@hasDecl(@TypeOf(value), "deinit")) {
                 value.deinit(allocator);
             }
@@ -77,8 +77,8 @@ pub fn deinit(self: Analyte, allocator: std.mem.Allocator) void {
 /// Hash the analyte state for memoization.
 /// Calls .hash() on each analysis type that implements it.
 pub fn hash(self: Analyte, hasher: *std.hash.Wyhash) void {
-    inline for (@typeInfo(Analyte).@"struct".fields) |field| {
-        if (@field(self, field.name)) |value| {
+    inline for (comptime std.meta.fieldNames(Analyte)) |field_name| {
+        if (@field(self, field_name)) |value| {
             hasher.update(&.{1}); // present
             if (@hasDecl(@TypeOf(value), "hash")) {
                 value.hash(hasher);

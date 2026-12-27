@@ -55,8 +55,8 @@ pub const LoopFrame = struct {
         pre_loop_snapshot.* = try pre_loop_refs.clone(allocator);
         return .{
             .block_idx = 0,
-            .br_states = .{},
-            .deferred_region_gids = .{},
+            .br_states = .empty,
+            .deferred_region_gids = .empty,
             .pre_loop_refinements = pre_loop_snapshot,
         };
     }
@@ -109,7 +109,7 @@ pub fn init(allocator: std.mem.Allocator, writer: *std.Io.Writer) Context {
         .getName = &testGetName,
         .getFieldId = &testGetFieldId,
         .error_name_arena = std.heap.ArenaAllocator.init(allocator),
-        .loop_stack = .{},
+        .loop_stack = .empty,
     };
 }
 

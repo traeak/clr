@@ -313,14 +313,14 @@ pub fn cond_br(
     defer false_refinements.deinit();
 
     // Create GID tracking lists for each branch
-    var true_created = std.ArrayListUnmanaged(Refinements.Gid){};
+    var true_created: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer true_created.deinit(ctx.allocator);
-    var true_modified = std.ArrayListUnmanaged(Refinements.Gid){};
+    var true_modified: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer true_modified.deinit(ctx.allocator);
 
-    var false_created = std.ArrayListUnmanaged(Refinements.Gid){};
+    var false_created: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer false_created.deinit(ctx.allocator);
-    var false_modified = std.ArrayListUnmanaged(Refinements.Gid){};
+    var false_modified: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer false_modified.deinit(ctx.allocator);
 
     // Track if each branch returns (for merge exclusion)
@@ -328,8 +328,8 @@ pub fn cond_br(
     var false_returns: bool = false;
 
     // Create branch-local early_returns lists (will be propagated to parent)
-    var true_early_returns = std.ArrayListUnmanaged(State){};
-    var false_early_returns = std.ArrayListUnmanaged(State){};
+    var true_early_returns: std.ArrayListUnmanaged(State) = .empty;
+    var false_early_returns: std.ArrayListUnmanaged(State) = .empty;
 
     // Build state for each branch - same ctx, cloned refinements
     // Propagate dispatch_target, copied_gids, and base_gid so switch_dispatch works inside cond_br
@@ -489,14 +489,14 @@ pub fn remap_br(
     tag.splatRemapSetup(&false_refinements, ctx, false, old_slice_gid, failure_result_gid);
 
     // Create GID tracking lists for each branch
-    var true_created = std.ArrayListUnmanaged(Refinements.Gid){};
+    var true_created: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer true_created.deinit(ctx.allocator);
-    var true_modified = std.ArrayListUnmanaged(Refinements.Gid){};
+    var true_modified: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer true_modified.deinit(ctx.allocator);
 
-    var false_created = std.ArrayListUnmanaged(Refinements.Gid){};
+    var false_created: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer false_created.deinit(ctx.allocator);
-    var false_modified = std.ArrayListUnmanaged(Refinements.Gid){};
+    var false_modified: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
     defer false_modified.deinit(ctx.allocator);
 
     // Track if each branch returns
@@ -504,8 +504,8 @@ pub fn remap_br(
     var false_returns: bool = false;
 
     // Create branch-local early_returns lists
-    var true_early_returns = std.ArrayListUnmanaged(State){};
-    var false_early_returns = std.ArrayListUnmanaged(State){};
+    var true_early_returns: std.ArrayListUnmanaged(State) = .empty;
+    var false_early_returns: std.ArrayListUnmanaged(State) = .empty;
 
     // Build state for each branch
     const true_state = State{
@@ -614,16 +614,16 @@ pub fn switch_br(
     var branch_refinements: [num_cases]Refinements = undefined;
     var branch_created: [num_cases]std.ArrayListUnmanaged(Refinements.Gid) = undefined;
     var branch_modified: [num_cases]std.ArrayListUnmanaged(Refinements.Gid) = undefined;
-    var branch_returns: [num_cases]bool = [_]bool{false} ** num_cases;
+    var branch_returns: [num_cases]bool = @splat(false);
     var branch_early_returns: [num_cases]std.ArrayListUnmanaged(State) = undefined;
 
     // Clone state for each branch - same ctx, cloned refinements
     inline for (0..num_cases) |i| {
         branch_results[i] = try clone_results_list(results, ctx.allocator);
         branch_refinements[i] = try state.refinements.clone(ctx.allocator);
-        branch_created[i] = .{};
-        branch_modified[i] = .{};
-        branch_early_returns[i] = .{};
+        branch_created[i] = .empty;
+        branch_modified[i] = .empty;
+        branch_early_returns[i] = .empty;
     }
 
     // Deferred cleanup
@@ -754,7 +754,7 @@ pub fn loop_switch_br(
     defer seen_hashes.deinit();
 
     // Worklist of cases to execute
-    var worklist = std.ArrayListUnmanaged(WorkItem){};
+    var worklist: std.ArrayListUnmanaged(WorkItem) = .empty;
     defer {
         // Clean up any remaining worklist items
         for (worklist.items) |item| {
@@ -766,7 +766,7 @@ pub fn loop_switch_br(
     }
 
     // Terminal states for merge (cases that exited without dispatching)
-    var terminal_states = std.ArrayListUnmanaged(State){};
+    var terminal_states: std.ArrayListUnmanaged(State) = .empty;
     defer {
         for (terminal_states.items) |s| {
             clear_results_list(s.results, allocator);
@@ -777,7 +777,7 @@ pub fn loop_switch_br(
     }
 
     // Accumulated early returns from all case executions
-    var all_early_returns = std.ArrayListUnmanaged(State){};
+    var all_early_returns: std.ArrayListUnmanaged(State) = .empty;
     defer all_early_returns.deinit(allocator);
 
     // Track GIDs created by copyTo across nested merges (cond_br inside cases)
@@ -823,12 +823,12 @@ pub fn loop_switch_br(
         var dispatch_target: ?usize = null;
 
         // Create tracking lists for this execution
-        var case_created = std.ArrayListUnmanaged(Refinements.Gid){};
+        var case_created: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
         defer case_created.deinit(allocator);
-        var case_modified = std.ArrayListUnmanaged(Refinements.Gid){};
+        var case_modified: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
         defer case_modified.deinit(allocator);
         var case_returns: bool = false;
-        var case_early_returns = std.ArrayListUnmanaged(State){};
+        var case_early_returns: std.ArrayListUnmanaged(State) = .empty;
 
         // Build state for this case execution
         const case_state = State{
@@ -978,7 +978,7 @@ pub fn loop(
     defer seen_hashes.deinit();
 
     // Accumulate iteration states for merging
-    var iteration_states = std.ArrayListUnmanaged(State){};
+    var iteration_states: std.ArrayListUnmanaged(State) = .empty;
     defer {
         for (iteration_states.items) |iter_state| {
             clear_results_list(iter_state.results, allocator);
@@ -1008,16 +1008,16 @@ pub fn loop(
         var loop_completed: bool = false;
 
         // Create GID tracking lists for this iteration
-        var iter_created = std.ArrayListUnmanaged(Refinements.Gid){};
+        var iter_created: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
         defer iter_created.deinit(allocator);
-        var iter_modified = std.ArrayListUnmanaged(Refinements.Gid){};
+        var iter_modified: std.ArrayListUnmanaged(Refinements.Gid) = .empty;
         defer iter_modified.deinit(allocator);
 
         // Track if this iteration returns
         var iter_returns: bool = false;
 
         // Create branch-local early_returns list
-        var iter_early_returns = std.ArrayListUnmanaged(State){};
+        var iter_early_returns: std.ArrayListUnmanaged(State) = .empty;
 
         // Build state for this iteration
         const iter_state = State{
@@ -1132,7 +1132,7 @@ pub fn loop(
 
     // Collect all states for merge: br_states (loop exits) at index 0, then iteration states
     // Index 0 = "null case" (loop didn't run / broke out early) - important for memory_safety merge
-    var all_states = std.ArrayListUnmanaged(State){};
+    var all_states: std.ArrayListUnmanaged(State) = .empty;
     defer all_states.deinit(allocator);
 
     // Add br_states FIRST (index 0) - these are states captured when br targeted this loop's exit block
@@ -1236,7 +1236,7 @@ pub fn mergeEarlyReturns(state: State) !void {
     );
 }
 
-const debug = @import("builtin").mode == .Debug;
+const debug = core.debug_mode;
 
 pub fn onFinish(state: State) !void {
     try tag.splatFinish(state.results, state.ctx, state.refinements, state.return_gid, localsAreStale(state));

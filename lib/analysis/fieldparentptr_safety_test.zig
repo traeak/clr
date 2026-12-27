@@ -39,7 +39,7 @@ test "struct_field_ptr records origin on field pointer" {
     const struct_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 100 } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = struct_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // struct_field_ptr should record origin info (type_id must match struct's type_id)
@@ -66,7 +66,7 @@ test "field_parent_ptr succeeds when origin matches" {
     const struct_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 100 } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = struct_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 3;
+    var results: [3]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Get field pointer (type_id must match struct's type_id)
@@ -89,7 +89,7 @@ test "field_parent_ptr errors on wrong field index" {
     const struct_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 100 } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = struct_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 3;
+    var results: [3]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Get field pointer to field 0 (type_id must match struct's type_id)
@@ -109,7 +109,7 @@ test "field_parent_ptr errors on non-field pointer" {
     const scalar_gid = try refinements.appendEntity(.{ .scalar = .{} });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = scalar_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 2;
+    var results: [2]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // field_parent_ptr with pointer that doesn't have origin info should error
@@ -122,7 +122,7 @@ test "call is no-op for fieldparentptr_safety" {
     defer ctx.deinit();
     defer refinements.deinit();
 
-    var results = [_]Inst{.{}} ** 1;
+    var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
     // fieldparentptr_safety.call returns false (no intercepts)
@@ -143,7 +143,7 @@ test "field_parent_ptr errors on wrong container type" {
     const struct_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 100 } });
     const ptr_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = struct_gid } } });
 
-    var results = [_]Inst{.{ .refinement = ptr_gid }} ** 3;
+    var results: [3]Inst = @splat(.{ .refinement = ptr_gid });
     const state = testState(&ctx, &results, &refinements);
 
     // Get field pointer (type_id = 100 matches struct)
