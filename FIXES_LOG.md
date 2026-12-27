@@ -4,6 +4,38 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: HashMap iterators yield each entry once
+
+**Date:** 2026-12-27
+
+**Symptom:**
+Freeing every value in a `while (iterator.next())` loop was reported as a
+`DoubleFree`.
+
+**Root Cause:**
+`next()` described the same entries on every pass of the fixed-point loop analysis,
+so the second pass freed them again. The exit where the first `next()` returns null
+also made the merge treat the entries as not freed on every path.
+
+**The Fix:**
+`Refinement.Struct` has a new field, `iteration`, that records how far a HashMap
+iterator got. After the first `next()`, targets that were already freed are replaced
+by unfreed copies standing for other entries. The loop body still runs on every pass,
+so double frees of unrelated pointers are found. When merging loop exits, an exit
+that visited no entry no longer counts as "not freed" for memory held by that map.
+
+**Unit Tests:**
+- `lib/analysis/memory_safety_test.zig`: iterator, loop merge and `cond_br` tests
+- `lib/Refinements.zig`, `lib/tag.zig`: the field survives copies, stores and merges
+
+**Integration Tests:**
+- `test/cases/std/hashmap_entry_iterator_free.zig`
+- `test/cases/std/hashmap_iterator_*.zig`
+- existing `std/hashmap_pointerunion_delete`,
+  `std/hashmap_optional_configuration_cleanup`
+
+---
+
 ## Fix: Pointer unions across merges, loops and early returns
 
 **Date:** 2026-12-27
@@ -53,9 +85,6 @@ The one-pass optional loop was removed; these loops use the general fixed-point
 analysis again. HashMap entries and pointer union candidates were hashed by GID, and
 each pass creates new GIDs, so the state never repeated. Both are now hashed as a
 set of states.
-
-**Cost:** two HashMap iterator cleanup tests that relied on the single pass now
-report a `DoubleFree`; see "Stdlib HashMap Invariants" in `LIMITATIONS.md`.
 
 **Integration Tests:**
 - `test/cases/allocator_safety/loops/optional_loop_double_free.zig`

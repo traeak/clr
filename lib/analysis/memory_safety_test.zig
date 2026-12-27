@@ -2757,3 +2757,176 @@ test "hashmap get survives table growth at any point" {
 test "hashmap getPtr survives table growth at any point" {
     for (0..80) |padding| try lookUpWithPadding("getPtr", .{ .optional = .{ .to = &.{ .pointer = .{ .to = &.{ .scalar = .{} } } } } }, padding);
 }
+
+/// Call next() twice on an iterator over pointer values, freeing the yielded targets
+/// in between. `targets` gives the allocation each entry points to.
+fn iterateFreeing(comptime entry_iterator: bool, freed_before: bool, targets: []const usize) ![2]usize {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const allocator = std.testing.allocator;
+
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    const map_gid = try refinements.appendEntity(try tag.typeToRefinement(.{ .hashmap = .{ .type_id = 200 } }, &refinements));
+    const allocation: MemorySafety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .root_gid = null,
+        .allocator_gid = allocator_gid,
+        .type_id = 100,
+    } };
+    refinements.at(map_gid).hashmap.analyte.memory_safety = allocation;
+
+    var allocations: [2]Gid = undefined;
+    for (&allocations) |*gid| gid.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = allocation } } });
+    const entries = try allocator.alloc(Refinements.Refinement.HashMapRef.Entry, targets.len);
+    for (entries, targets) |*entry, target| entry.* = .{
+        .key = try refinements.appendEntity(.{ .scalar = .{} }),
+        .value = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = allocations[target] } } }),
+    };
+    allocator.free(refinements.at(map_gid).hashmap.entries);
+    refinements.at(map_gid).hashmap.entries = entries;
+
+    const pointer_type: tag.Type = .{ .pointer = .{ .to = &.{ .scalar = .{} } } };
+    const value_type: tag.Type = .{ .pointer = .{ .to = &pointer_type } };
+    const map_pointer: tag.Type = .{ .pointer = .{ .to = &.{ .hashmap = .{ .type_id = 200 } } } };
+    const iterator_type: tag.Type = if (entry_iterator)
+        .{ .@"struct" = &.{ .type_id = 201, .fields = &.{ map_pointer, .{ .scalar = .{} } } } }
+    else
+        .{ .@"struct" = &.{ .type_id = 201, .fields = &.{ .{ .scalar = .{} }, pointer_type, value_type } } };
+    const next_type: tag.Type = if (entry_iterator)
+        .{ .optional = .{ .to = &.{ .@"struct" = &.{ .type_id = 202, .fields = &.{ pointer_type, value_type } } } } }
+    else
+        .{ .optional = .{ .to = &value_type } };
+
+    const freed_now = @import("memory_safety.zig").Free{ .trace = ctx.captureTrace() };
+    if (freed_before) refinements.at(allocations[0]).scalar.analyte.memory_safety.?.allocated.freed = freed_now;
+
+    var results: [4]Inst = @splat(.{});
+    results[0].refinement = map_gid;
+    const state = testState(&ctx, &results, &refinements);
+    const prefix = "hash_map.HashMapUnmanaged(u8,*u8,hash_map.AutoContext(u8),80).";
+    try Inst.call(state, 1, null, iterator_type, &.{.{ .inst = 0 }}, prefix ++ if (entry_iterator) "iterator" else "valueIterator");
+
+    var freed_targets: [2]usize = .{ 0, 0 };
+    for (&freed_targets, 2..) |*count, index| {
+        try Inst.call(state, index, null, next_type, &.{.{ .inst = 1 }}, prefix ++ if (entry_iterator) "Iterator.next" else "FieldIterator(*u8).next");
+        const payload = refinements.at(results[index].refinement.?).optional.to;
+        const value_pointer = if (entry_iterator) refinements.at(payload).@"struct".fields[1] else payload;
+        const value = refinements.at(refinements.at(value_pointer).pointer.info.to);
+        const single: []const Refinements.Refinement.PointerInfo = switch (value.*) {
+            .pointer => |*p| @as(*const [1]Refinements.Refinement.PointerInfo, &p.info),
+            .pointer_union => |p| p.members,
+            else => unreachable,
+        };
+        for (single) |member| {
+            const target = &refinements.at(member.to).scalar.analyte.memory_safety.?.allocated;
+            if (target.freed != null) count.* += 1;
+            target.freed = freed_now;
+        }
+    }
+    // The allocations of the known entries stay freed.
+    for (targets) |target| try std.testing.expect(refinements.at(allocations[target]).scalar.analyte.memory_safety.?.allocated.freed != null);
+    return freed_targets;
+}
+
+test "hashmap iterators do not yield an entry freed by an earlier pass again" {
+    inline for (.{ false, true }) |entry_iterator| {
+        try std.testing.expectEqual([2]usize{ 0, 0 }, try iterateFreeing(entry_iterator, false, &.{0}));
+        try std.testing.expectEqual([2]usize{ 0, 0 }, try iterateFreeing(entry_iterator, false, &.{ 0, 1 }));
+    }
+}
+
+test "hashmap iterators yield entries freed before the iteration started" {
+    inline for (.{ false, true }) |entry_iterator| {
+        const freed = try iterateFreeing(entry_iterator, true, &.{ 0, 1 });
+        try std.testing.expectEqual(1, freed[0]);
+    }
+}
+
+test "hashmap iterators yield memory shared by two entries again" {
+    inline for (.{ false, true }) |entry_iterator| {
+        const freed = try iterateFreeing(entry_iterator, false, &.{ 0, 0 });
+        try std.testing.expect(freed[1] > 0);
+    }
+}
+
+/// Merge two loop exits: `early` with the iterator in the given state and nothing
+/// freed, and a later one where the map's only allocation was freed. Returns whether
+/// the allocation counts as freed afterwards.
+fn mergeIteratorExits(entry_iterator: bool, early: Refinements.Refinement.Iteration, in_map: bool) !bool {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const allocator = std.testing.allocator;
+
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    const allocation_gid = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .root_gid = null,
+        .allocator_gid = allocator_gid,
+        .type_id = 100,
+    } } } } });
+    const other_gid = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = if (in_map) allocation_gid else other_gid } } });
+    const map_gid = try refinements.appendEntity(try tag.typeToRefinement(.{ .hashmap = .{ .type_id = 200 } }, &refinements));
+    const entries = try allocator.alloc(Refinements.Refinement.HashMapRef.Entry, 1);
+    entries[0] = .{ .key = other_gid, .value = slot_gid };
+    allocator.free(refinements.at(map_gid).hashmap.entries);
+    refinements.at(map_gid).hashmap.entries = entries;
+
+    const view_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = if (entry_iterator) map_gid else slot_gid } } });
+    const fields = try allocator.dupe(Gid, if (entry_iterator) &.{ view_gid, other_gid } else &.{ other_gid, other_gid, view_gid });
+    const iterator_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 201 } });
+
+    var early_refinements = try refinements.clone(allocator);
+    defer early_refinements.deinit();
+    early_refinements.at(iterator_gid).@"struct".iteration = early;
+    var late_refinements = try refinements.clone(allocator);
+    defer late_refinements.deinit();
+    late_refinements.at(iterator_gid).@"struct".iteration = .repeated;
+    late_refinements.at(allocation_gid).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
+
+    var results: [1]Inst = @splat(.{});
+    const branches = [_]?State{ testState(&ctx, &results, &early_refinements), testState(&ctx, &results, &late_refinements) };
+    try MemorySafety.merge(&ctx, .loop, &refinements, allocation_gid, &branches, &.{ allocation_gid, allocation_gid });
+    return refinements.at(allocation_gid).scalar.analyte.memory_safety.?.allocated.freed != null;
+}
+
+test "loop merge ignores the exit where a hashmap iterator skipped its entries" {
+    for ([_]bool{ false, true }) |entry_iterator| {
+        try std.testing.expect(try mergeIteratorExits(entry_iterator, .skipped, true));
+    }
+}
+
+test "loop merge counts other exits that did not free hashmap entries" {
+    for ([_]bool{ false, true }) |entry_iterator| {
+        // Left by break after the first next(), or the allocation is not in the map.
+        try std.testing.expect(!try mergeIteratorExits(entry_iterator, .{ .first = 0 }, true));
+        try std.testing.expect(!try mergeIteratorExits(entry_iterator, .repeated, true));
+        try std.testing.expect(!try mergeIteratorExits(entry_iterator, .skipped, false));
+    }
+}
+
+test "null result of the first hashmap next marks the iterator as skipped" {
+    const Iteration = Refinements.Refinement.Iteration;
+    const Case = struct { branch: bool, start: Iteration, expected: std.meta.Tag(Iteration) };
+    for ([_]Case{
+        .{ .branch = false, .start = .{ .first = 0 }, .expected = .skipped },
+        .{ .branch = true, .start = .{ .first = 0 }, .expected = .first },
+        .{ .branch = false, .start = .{ .first = 9 }, .expected = .first },
+        .{ .branch = false, .start = .repeated, .expected = .repeated },
+    }) |case| {
+        var ctx, var refinements = initTest();
+        defer ctx.deinit();
+        defer refinements.deinit();
+        const optional_gid = try refinements.appendEntity(.{ .optional = .{ .to = 1 } });
+        _ = try refinements.appendEntity(.{ .scalar = .{} });
+        const iterator_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 201, .iteration = case.start } });
+
+        var results: [2]Inst = @splat(.{});
+        results[0].refinement = optional_gid;
+        results[1].inst_tag = .{ .is_non_null = .{ .src = .{ .inst = 0 } } };
+        try MemorySafety.cond_br(testState(&ctx, &results, &refinements), 0, .{ .branch = case.branch, .condition_idx = 1 });
+        try std.testing.expectEqual(case.expected, std.meta.activeTag(refinements.at(iterator_gid).@"struct".iteration));
+    }
+}

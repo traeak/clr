@@ -179,6 +179,71 @@ load test_helper
     [ "$status" -eq 0 ]
 }
 
+@test "HashMap entry iterator cleanup frees every entry" {
+    run compile_and_run "$TEST_CASES/std/hashmap_entry_iterator_free.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "HashMap can be read by one iterator and freed by another" {
+    run compile_and_run "$TEST_CASES/std/hashmap_iterator_read_then_free.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free of an unrelated pointer inside a HashMap iterator loop" {
+    run compile_and_run "$TEST_CASES/std/hashmap_iterator_frees_other_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in hashmap_iterator_frees_other_pointer.main" ]]
+    [[ "$output" =~ "hashmap_iterator_frees_other_pointer.zig:36:25)" ]]
+    [[ "$output" =~ "'other' previously freed in hashmap_iterator_frees_other_pointer.main" ]]
+    [[ "$output" =~ "originally allocated in hashmap_iterator_frees_other_pointer.main" ]]
+    [[ "$output" =~ "hashmap_iterator_frees_other_pointer.zig:10:34)" ]]
+}
+
+@test "detects double free when two HashMap iterators free the same entries" {
+    run compile_and_run "$TEST_CASES/std/hashmap_iterator_frees_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in hashmap_iterator_frees_twice.main" ]]
+    [[ "$output" =~ "hashmap_iterator_frees_twice.zig:32:25)" ]]
+    [[ "$output" =~ "'value' previously freed in hashmap_iterator_frees_twice.main" ]]
+    [[ "$output" =~ "hashmap_iterator_frees_twice.zig:28:25)" ]]
+    [[ "$output" =~ "originally allocated in hashmap_iterator_frees_twice.main" ]]
+}
+
+@test "detects leak when a HashMap iterator loop frees nothing" {
+    run compile_and_run "$TEST_CASES/std/hashmap_iterator_frees_nothing.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in hashmap_iterator_frees_nothing.main" ]]
+    [[ "$output" =~ "hashmap_iterator_frees_nothing.zig:31:4)" ]]
+    [[ "$output" =~ "allocated in hashmap_iterator_frees_nothing.main" ]]
+    [[ "$output" =~ "hashmap_iterator_frees_nothing.zig:5:34)" ]]
+}
+
+@test "detects leak when a HashMap iterator loop returns before freeing" {
+    run compile_and_run "$TEST_CASES/std/hashmap_iterator_returns_early.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in hashmap_iterator_returns_early.main" ]]
+    [[ "$output" =~ "hashmap_iterator_returns_early.zig:28:28)" ]]
+    [[ "$output" =~ "allocated in hashmap_iterator_returns_early.main" ]]
+}
+
+@test "detects leak when a HashMap iterator loop breaks before freeing" {
+    run compile_and_run "$TEST_CASES/std/hashmap_iterator_breaks_early.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in hashmap_iterator_breaks_early.main" ]]
+    [[ "$output" =~ "hashmap_iterator_breaks_early.zig:31:4)" ]]
+    [[ "$output" =~ "allocated in hashmap_iterator_breaks_early.main" ]]
+    [[ "$output" =~ "hashmap_iterator_breaks_early.zig:5:34)" ]]
+}
+
+@test "detects value left undefined when a HashMap iterator yields nothing" {
+    run compile_and_run "$TEST_CASES/std/hashmap_iterator_zero_iterations.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of value that may be undefined in hashmap_iterator_zero_iterations.main" ]]
+    [[ "$output" =~ "hashmap_iterator_zero_iterations.zig:19:4)" ]]
+    [[ "$output" =~ "variable 'last' was set to undefined in hashmap_iterator_zero_iterations.main" ]]
+    [[ "$output" =~ "hashmap_iterator_zero_iterations.zig:14:4)" ]]
+}
+
 @test "HashMap put inside a loop converges" {
     run timeout 120 bash -c 'source "$1"; TEST_TEMP="$2"; compile_and_run "$3"' _ \
         "$BATS_TEST_DIRNAME/test_helper.bash" "$TEST_TEMP" "$TEST_CASES/std/hashmap_put_in_loop.zig"

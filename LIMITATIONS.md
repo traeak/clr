@@ -46,12 +46,19 @@ storage only. Unlisted HashMap methods are unsupported until given focused
 boundary tests.
 
 Loops over a HashMap iterator run like any other loop, until the analysis state
-repeats. `Iterator.next` describes the same set of entries on every pass, because
-CLR does not track which entries were already yielded. Freeing the yielded value
-inside the loop is therefore reported as a `DoubleFree`, even though each entry is
-visited once at runtime
-(`test/cases/std/hashmap_pointerunion_delete.zig`,
-`test/cases/std/hashmap_optional_configuration_cleanup.zig`).
+repeats. The first `next()` yields all entries CLR knows about at once. Later calls
+stand for entries not seen before, so memory the loop already freed is replaced by an
+unfreed copy, and freeing each yielded value once is accepted. Memory freed before
+the iterator was created, or shared by two pointer entries, is still reported.
+
+Known gaps:
+
+- If the loop frees an entry through another variable instead of the yielded value,
+  a later pass yields an unfreed copy, so using that entry afterwards inside the loop
+  is not reported.
+- The exit where the first `next()` returns null is ignored when deciding whether the
+  loop freed the map's entries. If entries were removed from the map before the loop,
+  their leak is not reported. Other analyses still see the zero-iteration path.
 
 Processing the payload of a known-empty HashMap destructively is rejected with
 `InvalidReallocInput`: the nonexistent value is left as a placeholder. This

@@ -122,6 +122,20 @@ pub const Refinement = union(enum) {
         /// To obtain the fieldname use field_id = ctx.getFieldId(type_id, field_index) and ctx.getName(field_id)
         fields: []const Gid,
         type_id: Tid,
+        /// Only used on std HashMap iterators: how far next() got.
+        iteration: Iteration = .not_started,
+    };
+
+    /// Progress of a std HashMap iterator. The first next() yields every entry CLR
+    /// knows about at once, so later calls stand for entries not yielded before.
+    pub const Iteration = union(enum) {
+        not_started,
+        /// next() was called once and returned this optional.
+        first: Gid,
+        /// next() was called again.
+        repeated,
+        /// The first next() returned null, so this path visited no entry.
+        skipped,
     };
 
     pub const Union = struct {
@@ -335,6 +349,7 @@ pub const Refinement = union(enum) {
         // would otherwise be shared between entities.
         const new_analyte = @field(src, @tagName(ref_tag)).analyte.copy(allocator) catch @panic("out of memory");
         @field(dst, @tagName(ref_tag)).analyte = new_analyte;
+        if (ref_tag == .@"struct") dst.@"struct".iteration = src.@"struct".iteration;
 
         // Recurse into each field
         const dst_fields = @field(dst, @tagName(ref_tag)).fields;
@@ -487,13 +502,11 @@ pub const Refinement = union(enum) {
                         new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_opt, src_list, dst_list, &copied_targets);
                     }
                 }
-                const new_analyte = try data.analyte.copy(allocator);
-                break :blk @unionInit(Refinement, @tagName(ref_tag), .{
-                    .analyte = new_analyte,
-                    .multiplicity = data.multiplicity,
-                    .fields = new_fields,
-                    .type_id = data.type_id,
-                });
+                var copied = data;
+                copied.gid = INVALID_GID;
+                copied.analyte = try data.analyte.copy(allocator);
+                copied.fields = new_fields;
+                break :blk @unionInit(Refinement, @tagName(ref_tag), copied);
             },
             .unimplemented => .{ .unimplemented = {} },
             .void => .{ .void = {} },
@@ -594,13 +607,11 @@ pub const Refinement = union(enum) {
                         new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_opt, src_list, dst_list, copied_targets);
                     }
                 }
-                const new_analyte = try data.analyte.copy(allocator);
-                break :blk try dst_list.appendEntity(@unionInit(Refinement, @tagName(ref_tag), .{
-                    .analyte = new_analyte,
-                    .multiplicity = data.multiplicity,
-                    .fields = new_fields,
-                    .type_id = data.type_id,
-                }));
+                var copied = data;
+                copied.gid = INVALID_GID;
+                copied.analyte = try data.analyte.copy(allocator);
+                copied.fields = new_fields;
+                break :blk try dst_list.appendEntity(@unionInit(Refinement, @tagName(ref_tag), copied));
             },
             .unimplemented => try dst_list.appendEntity(.{ .unimplemented = {} }),
             .void => try dst_list.appendEntity(.{ .void = {} }),
@@ -855,14 +866,11 @@ pub const Refinement = union(enum) {
         }
 
         // Deep copy analyte (handles variant_safety.active_metas slice duplication)
-        const new_analyte = try src_data.analyte.copy(allocator);
-
-        return dst_list.appendEntity(@unionInit(Refinement, @tagName(ref_tag), .{
-            .analyte = new_analyte,
-            .multiplicity = src_data.multiplicity,
-            .fields = new_fields,
-            .type_id = src_data.type_id,
-        }));
+        var copied = src_data;
+        copied.gid = INVALID_GID;
+        copied.analyte = try src_data.analyte.copy(allocator);
+        copied.fields = new_fields;
+        return dst_list.appendEntity(@unionInit(Refinement, @tagName(ref_tag), copied));
     }
 };
 
@@ -1154,13 +1162,11 @@ pub fn clone(self: *Refinements, allocator: Allocator) !Refinements {
                 const new_fields = try allocator.alloc(@TypeOf(data.fields[0]), data.fields.len);
                 @memcpy(new_fields, data.fields);
                 // Deep copy analyte (handles variant_safety.active_metas slice duplication)
-                const new_analyte = try data.analyte.copy(allocator);
-                try new.list.append(@unionInit(Refinement, @tagName(ref_tag), .{
-                    .analyte = new_analyte,
-                    .multiplicity = data.multiplicity,
-                    .fields = new_fields,
-                    .type_id = data.type_id,
-                }));
+                var copied = data;
+                copied.gid = INVALID_GID;
+                copied.analyte = try data.analyte.copy(allocator);
+                copied.fields = new_fields;
+                try new.list.append(@unionInit(Refinement, @tagName(ref_tag), copied));
             },
             .fnptr => |data| {
                 // Deep copy choices array
@@ -1343,6 +1349,7 @@ pub fn valueCopy(self: *Refinements, src_gid: Gid) error{OutOfMemory}!Gid {
                 .multiplicity = s.multiplicity,
                 .fields = new_fields,
                 .type_id = s.type_id,
+                .iteration = s.iteration,
             } });
         },
 
@@ -1505,7 +1512,11 @@ fn hashRefinement(ref: Refinement) u64 {
         .optional => |o| hashAnalyte(o.analyte, &hasher),
         .errorunion => |e| hashAnalyte(e.analyte, &hasher),
         .recursive => |r| hashAnalyte(r.analyte, &hasher),
-        .@"struct" => |s| hashAnalyte(s.analyte, &hasher),
+        .@"struct" => |s| {
+            hashAnalyte(s.analyte, &hasher);
+            // The optional held by .first is new on every pass, so hash only the tag.
+            hasher.update(&.{@intFromEnum(s.iteration)});
+        },
         .@"union" => |u| hashAnalyte(u.analyte, &hasher),
         .allocator => |a| hashAnalyte(a.analyte, &hasher),
         .hashmap => |h| {
@@ -1687,5 +1698,42 @@ test "hash distinguishes pointer unions with different candidate states" {
     } });
     const before = refinements.hash();
     refinements.at(union_gid).pointer_union.members[1].to = defined;
+    try std.testing.expect(before != refinements.hash());
+}
+
+test "copies of a struct keep whether an iterator yielded its entries" {
+    const allocator = std.testing.allocator;
+    var src = Refinements.init(allocator);
+    defer src.deinit();
+    const src_gid = try src.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 1, .iteration = .repeated } });
+    const same_table = try src.valueCopy(src_gid);
+    try std.testing.expect(src.at(same_table).@"struct".iteration == .repeated);
+
+    var cloned = try src.clone(allocator);
+    defer cloned.deinit();
+    try std.testing.expect(cloned.at(src_gid).@"struct".iteration == .repeated);
+
+    var dst = Refinements.init(allocator);
+    defer dst.deinit();
+    const copied = try Refinement.copyTo(src.at(src_gid).*, &src, &dst);
+    try std.testing.expect(dst.at(copied).@"struct".iteration == .repeated);
+    const preserved = try Refinement.copyValuePreservingPointerTargets(src_gid, &src, &dst);
+    try std.testing.expect(dst.at(preserved).@"struct".iteration == .repeated);
+
+    const slot = try dst.appendEntity(.void);
+    try Refinement.copyToSlot(slot, src.at(src_gid).*, &src, &dst);
+    try std.testing.expect(dst.at(slot).@"struct".iteration == .repeated);
+
+    const clobbered = try dst.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 1 } });
+    try Refinement.clobber_structured(dst.at(clobbered), &dst, src.at(src_gid).*, &src);
+    try std.testing.expect(dst.at(clobbered).@"struct".iteration == .repeated);
+}
+
+test "hash distinguishes an iterator that yielded its entries" {
+    var refinements = Refinements.init(std.testing.allocator);
+    defer refinements.deinit();
+    const gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 1 } });
+    const before = refinements.hash();
+    refinements.at(gid).@"struct".iteration = .repeated;
     try std.testing.expect(before != refinements.hash());
 }

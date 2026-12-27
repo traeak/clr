@@ -1156,6 +1156,7 @@ pub const MemorySafety = union(enum) {
         _ = index;
         const results = state.results;
         const refinements = state.refinements;
+        markSkippedHashMapIterator(state, params);
 
         // Only care about false branch (error path)
         if (params.branch) return;
@@ -1193,6 +1194,73 @@ pub const MemorySafety = union(enum) {
 
         // On error path, the allocation didn't happen - mark the payload as phantom.
         markPayloadErrorStub(refinements, payload_gid);
+    }
+
+    /// On the null path of a HashMap iterator's first next(), record that this path
+    /// visited none of the entries.
+    fn markSkippedHashMapIterator(state: State, params: tag.CondBr) void {
+        const condition_idx = params.condition_idx orelse return; // comptime condition
+        const cond_tag = state.results[condition_idx].inst_tag orelse return; // not a tracked check
+        const src: tag.Src, const null_branch: bool = switch (cond_tag) {
+            .is_non_null => |t| .{ t.src, false },
+            .is_null => |t| .{ t.src, true },
+            else => return,
+        };
+        if (params.branch != null_branch or src != .inst) return;
+        const optional_gid = state.results[src.inst].refinement.?;
+        for (state.refinements.list.items) |*ref| {
+            if (ref.* != .@"struct") continue;
+            const iteration = ref.@"struct".iteration;
+            if (iteration == .first and iteration.first == optional_gid) ref.@"struct".iteration = .skipped;
+        }
+    }
+
+    /// True if this path left a HashMap iterator loop without visiting any entry and
+    /// `gid` is held by an entry of that map. The entry exists, so next() cannot have
+    /// returned null first: the path says nothing about whether the loop freed `gid`.
+    fn heldBySkippedEntries(branch: State, gid: Gid) bool {
+        const refinements = branch.refinements;
+        var visited = std.AutoHashMap(Gid, void).init(branch.ctx.allocator);
+        defer visited.deinit();
+        for (refinements.list.items) |ref| {
+            if (ref != .@"struct" or ref.@"struct".iteration != .skipped) continue;
+            const fields = ref.@"struct".fields;
+            // FieldIterator points at the entries; Iterator points at the map.
+            const view_gid = switch (fields.len) {
+                3 => fields[2],
+                2 => fields[0],
+                else => std.debug.panic("hashmap iterator has {d} fields", .{fields.len}),
+            };
+            if (reachesGid(refinements, view_gid, gid, &visited)) return true;
+        }
+        return false;
+    }
+
+    fn reachesGid(refinements: *Refinements, from: Gid, target: Gid, visited: *std.AutoHashMap(Gid, void)) bool {
+        if (from == target) return true;
+        const entry = visited.getOrPut(from) catch @panic("out of memory");
+        if (entry.found_existing) return false;
+        return switch (refinements.at(from).*) {
+            .pointer => |p| reachesGid(refinements, p.info.to, target, visited),
+            .pointer_union => |p| for (p.members) |member| {
+                if (reachesGid(refinements, member.to, target, visited)) break true;
+            } else false,
+            .optional => |o| reachesGid(refinements, o.to, target, visited),
+            .errorunion => |e| reachesGid(refinements, e.to, target, visited),
+            .@"struct" => |s| for (s.fields) |field_gid| {
+                if (reachesGid(refinements, field_gid, target, visited)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                const field_gid = maybe_field orelse continue; // inactive variant
+                if (reachesGid(refinements, field_gid, target, visited)) break true;
+            } else false,
+            // Only the entries: the map's own storage is not visited by the loop.
+            .hashmap => |h| for (h.entries) |e| {
+                if (reachesGid(refinements, e.key, target, visited) or
+                    reachesGid(refinements, e.value, target, visited)) break true;
+            } else false,
+            .scalar, .allocator, .fnptr, .recursive, .void, .noreturn, .unimplemented => false,
+        };
     }
 
     /// Recursively mark a payload subtree with .error_stub.
@@ -2491,8 +2559,8 @@ pub const MemorySafety = union(enum) {
                     if (orig_alloc.freed == null) {
                         // Both loop and normal branch merges use the same logic:
                         // require ALL paths to free. For loops, we only receive br_states
-                        // (exit paths), so the semantics are the same as normal branches.
-                        _ = is_loop_merge;
+                        // (exit paths), so the semantics are the same as normal branches,
+                        // except for impossible exits from HashMap iterator loops.
                         var all_freed = true;
                         var first_freed: ?Free = null;
 
@@ -2520,7 +2588,7 @@ pub const MemorySafety = union(enum) {
                                 if (first_freed == null) {
                                     first_freed = freed;
                                 }
-                            } else {
+                            } else if (!is_loop_merge or !heldBySkippedEntries(branch, branch_gid)) {
                                 all_freed = false;
                             }
                         }
@@ -4194,11 +4262,85 @@ pub const MemorySafety = union(enum) {
         }
         // Composing entries can reallocate the table and invalidate the entry pointer.
         const entry_fields = entry.@"struct".fields;
+        const entries_yielded = iterator.@"struct".iteration != .not_started;
+        iterator.@"struct".iteration = if (entries_yielded) .repeated else .{ .first = result_gid };
+
+        var stand_ins = std.AutoHashMap(Gid, Gid).init(state.ctx.allocator);
+        defer stand_ins.deinit();
         if (composeHashMapEntries(state, map_gid, .key) catch @panic("out of memory")) |keys_gid| {
+            if (entries_yielded) replaceFreedTargets(state.refinements, keys_gid, &stand_ins) catch @panic("out of memory");
             paintPrivilegedHashMapView(state, entry_fields[0], map_gid, keys_gid);
         }
         if (composeHashMapEntries(state, map_gid, .value) catch @panic("out of memory")) |values_gid| {
+            if (entries_yielded) replaceFreedTargets(state.refinements, values_gid, &stand_ins) catch @panic("out of memory");
             paintPrivilegedHashMapView(state, entry_fields[1], map_gid, values_gid);
+        }
+    }
+
+    /// Make a value yielded by a HashMap iterator stand for an entry that was not
+    /// yielded before. An iterator visits each entry once, so memory the loop already
+    /// freed belongs to an earlier entry: point the value at an unfreed copy instead.
+    /// Targets that were not freed stay shared, so leaks are still found on them.
+    fn replaceFreedTargets(refinements: *Refinements, value_gid: Gid, stand_ins: *std.AutoHashMap(Gid, Gid)) error{OutOfMemory}!void {
+        switch (refinements.at(value_gid).*) {
+            .pointer => |p| {
+                const target = try unfreedTarget(refinements, p.info.to, stand_ins);
+                refinements.at(value_gid).pointer.info.to = target;
+            },
+            .pointer_union => |p| {
+                // The member slice is allocated separately, so it survives table growth.
+                for (p.members, 0..) |*member, i| {
+                    // Two entries holding the same pointer really do yield it twice.
+                    const shared = for (p.members, 0..) |other, j| {
+                        if (i != j and other.to == member.to) break true;
+                    } else false;
+                    if (!shared) member.to = try unfreedTarget(refinements, member.to, stand_ins);
+                }
+            },
+            .optional => |o| try replaceFreedTargets(refinements, o.to, stand_ins),
+            .errorunion => |e| try replaceFreedTargets(refinements, e.to, stand_ins),
+            .@"struct" => |s| for (s.fields) |field_gid| try replaceFreedTargets(refinements, field_gid, stand_ins),
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                const field_gid = maybe_field orelse continue; // inactive variant
+                try replaceFreedTargets(refinements, field_gid, stand_ins);
+            },
+            .scalar, .allocator, .fnptr, .hashmap, .recursive, .void, .noreturn, .unimplemented => {},
+        }
+    }
+
+    /// The target itself, or an unfreed copy of it when it was freed.
+    fn unfreedTarget(refinements: *Refinements, target_gid: Gid, stand_ins: *std.AutoHashMap(Gid, Gid)) error{OutOfMemory}!Gid {
+        if (stand_ins.get(target_gid)) |copy_gid| return copy_gid;
+        const ms = getMemorySafety(refinements.at(target_gid)) orelse return target_gid;
+        if (ms != .allocated or ms.allocated.freed == null) return target_gid;
+
+        const copy_gid = try refinements.valueCopy(target_gid);
+        // Recorded before following pointers, which may lead back here.
+        try stand_ins.put(target_gid, copy_gid);
+        clearFreedRecursive(refinements, copy_gid);
+        try replaceFreedTargets(refinements, copy_gid, stand_ins);
+        return copy_gid;
+    }
+
+    /// Counterpart of setFreedRecursive.
+    fn clearFreedRecursive(refinements: *Refinements, gid: Gid) void {
+        const ref = refinements.at(gid);
+        switch (ref.*) {
+            .void, .noreturn, .unimplemented => return,
+            else => {},
+        }
+        if (getAnalytePtr(ref).memory_safety) |*ms| {
+            if (ms.* == .allocated) ms.allocated.freed = null;
+        }
+        switch (ref.*) {
+            .@"struct" => |s| for (s.fields) |field_gid| clearFreedRecursive(refinements, field_gid),
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                const field_gid = maybe_field orelse continue; // inactive variant
+                clearFreedRecursive(refinements, field_gid);
+            },
+            .optional => |o| clearFreedRecursive(refinements, o.to),
+            .errorunion => |e| clearFreedRecursive(refinements, e.to),
+            else => {},
         }
     }
 
@@ -4229,16 +4371,30 @@ pub const MemorySafety = union(enum) {
         if (iterator.* != .@"struct" or iterator.@"struct".fields.len != 3) {
             @panic("hashmap FieldIterator.next self is not iterator struct");
         }
-        const values_pointer = state.refinements.at(iterator.@"struct".fields[2]);
-        if (values_pointer.* != .pointer) @panic("hashmap FieldIterator.next values field is not pointer");
-
+        const values_field = state.refinements.at(iterator.@"struct".fields[2]);
+        if (values_field.* != .pointer) @panic("hashmap FieldIterator.next values field is not pointer");
+        const values_pointer = values_field.pointer;
         const result_gid = requireResult(state, index, "hashmap FieldIterator.next");
+        const entries_yielded = iterator.@"struct".iteration != .not_started;
+        iterator.@"struct".iteration = if (entries_yielded) .repeated else .{ .first = result_gid };
+
+        // Growing the table invalidates pointers into it, so do this before taking more.
+        var values_gid = values_pointer.info.to;
+        if (entries_yielded) {
+            var stand_ins = std.AutoHashMap(Gid, Gid).init(state.ctx.allocator);
+            defer stand_ins.deinit();
+            const copy_gid = state.refinements.valueCopy(values_gid) catch @panic("out of memory");
+            replaceFreedTargets(state.refinements, copy_gid, &stand_ins) catch @panic("out of memory");
+            // Without freed targets the original slot still describes the entries.
+            if (stand_ins.count() > 0) values_gid = copy_gid;
+        }
+
         const result = state.refinements.at(result_gid);
         if (result.* != .optional) @panic("hashmap FieldIterator.next result is not optional");
         const result_pointer = state.refinements.at(result.optional.to);
         if (result_pointer.* != .pointer) @panic("hashmap FieldIterator.next payload is not pointer");
-        result_pointer.pointer.info.to = values_pointer.pointer.info.to;
-        result_pointer.pointer.analyte.memory_safety = values_pointer.pointer.analyte.memory_safety;
+        result_pointer.pointer.info.to = values_gid;
+        result_pointer.pointer.analyte.memory_safety = values_pointer.analyte.memory_safety;
     }
 
     fn handleHashMapDeallocate(state: State, args: []const tag.Src) void {

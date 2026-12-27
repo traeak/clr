@@ -1298,9 +1298,10 @@ fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid)
                 e.to = src_ref.errorunion.to;
             }
         },
-        .@"struct" => |dest_struct| {
+        .@"struct" => |*dest_struct| {
             if (src_ref.* == .@"struct") {
                 const src_struct = src_ref.@"struct";
+                dest_struct.iteration = src_struct.iteration;
                 for (dest_struct.fields, src_struct.fields) |dest_field_gid, src_field_gid| {
                     updateFieldReferences(refinements, dest_field_gid, src_field_gid);
                 }
@@ -1468,12 +1469,13 @@ pub const Store = struct {
                         e.to = try state.refinements.valueCopy(src.errorunion.to);
                     }
                 },
-                .@"struct" => |dest_struct| {
+                .@"struct" => |*dest_struct| {
                     // Storing struct into struct slot - update field .to references.
                     // For pointer/optional/errorunion fields, the destination
                     // should reference the same targets as the source.
                     if (src.* == .@"struct") {
                         const src_struct = src.@"struct";
+                        dest_struct.iteration = src_struct.iteration;
                         for (dest_struct.fields, src_struct.fields) |dest_field_gid, src_field_gid| {
                             updateFieldReferences(state.refinements, dest_field_gid, src_field_gid);
                         }
@@ -3861,6 +3863,18 @@ fn mergeRefinementRecursive(
             // Need separate array for struct fields since we recurse multiple times
             const field_gids = try allocator.alloc(?Gid, branches.len);
             defer allocator.free(field_gids);
+            // Paths that disagree on an iterator's progress leave it partly advanced.
+            var iteration: ?Refinements.Refinement.Iteration = null;
+            for (branches, branch_gids) |branch_opt, branch_gid_opt| {
+                const branch = branch_opt orelse continue; // unreachable branch
+                const branch_gid = branch_gid_opt orelse continue; // absent in this branch
+                const branch_ref = branch.refinements.at(branch_gid);
+                if (branch_ref.* != .@"struct") continue;
+                const branch_iteration = branch_ref.@"struct".iteration;
+                const agreed = iteration orelse branch_iteration;
+                iteration = if (std.meta.eql(agreed, branch_iteration)) agreed else .repeated;
+            }
+            if (iteration) |merged_iteration| refinements.at(orig_gid).@"struct".iteration = merged_iteration;
             for (s.fields, 0..) |field_idx, field_i| {
                 for (branches, branch_gids, 0..) |branch_opt, branch_gid_opt, i| {
                     const branch = branch_opt orelse {
@@ -4396,6 +4410,46 @@ test "cond_br merge retains every branch-added hashmap entry" {
         try std.testing.expectEqual(.scalar, std.meta.activeTag(refinements.at(entry.key).*));
         try std.testing.expectEqual(.scalar, std.meta.activeTag(refinements.at(entry.value).*));
     }
+}
+
+test "merge keeps that one branch advanced a hashmap iterator" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const iterator_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 1 } });
+
+    var true_refinements = try refinements.clone(allocator);
+    defer true_refinements.deinit();
+    var false_refinements = try refinements.clone(allocator);
+    defer false_refinements.deinit();
+    false_refinements.at(iterator_gid).@"struct".iteration = .repeated;
+
+    var results = [_]Inst{.{ .refinement = iterator_gid }};
+    var true_results = results;
+    var false_results = results;
+    const branches = [_]State{
+        testState(&ctx, &true_results, &true_refinements),
+        testState(&ctx, &false_results, &false_refinements),
+    };
+
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+    try std.testing.expect(refinements.at(iterator_gid).@"struct".iteration == .repeated);
+}
+
+test "storing a hashmap iterator replaces its progress" {
+    var refinements = Refinements.init(std.testing.allocator);
+    defer refinements.deinit();
+    const old = try refinements.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 1, .iteration = .repeated } });
+    const new = try refinements.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 1 } });
+
+    updateFieldReferences(&refinements, old, new);
+    try std.testing.expect(refinements.at(old).@"struct".iteration == .not_started);
 }
 
 test "switch_br merge retains every reachable hashmap entry" {
