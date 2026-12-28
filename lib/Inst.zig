@@ -1259,14 +1259,7 @@ pub fn onFinish(state: State) !void {
 fn localsAreStale(state: State) bool {
     const early_returns = state.early_returns orelse return false; // not tracked
     if (early_returns.items.len == 0) return false;
-    for (state.results) |inst| {
-        const inst_tag = inst.inst_tag orelse continue; // skipped instruction
-        switch (inst_tag) {
-            .ret_safe, .ret_load, .ret_ptr => return false,
-            else => {},
-        }
-    }
-    return true;
+    return !tag.hasFinalReturn(state.results);
 }
 
 /// Assert all refinements are valid (non-null for all results that have one).

@@ -3198,3 +3198,124 @@ test "free accepts an empty constant slice that was returned in an error union" 
     try freeInst(state, 3, 1);
     try std.testing.expectError(error.FreeGlobalMemory, freeInst(state, 4, 2));
 }
+
+const global_ip = 2000;
+
+fn storeGlobal(state: State, index: usize, src: tag.Src) !void {
+    try Inst.apply(state, index, .{ .store = .{ .ptr = .{ .interned = .{ .ip_idx = global_ip, .ty = .{ .pointer = .{ .to = &byte_slice } } } }, .src = src } });
+}
+
+fn storeLiteralInGlobal(state: State) !void {
+    try storeGlobal(state, 2, .{ .interned = .{ .ip_idx = 1000, .ty = byte_slice } });
+}
+
+fn storeAllocationInGlobal(state: State) !void {
+    state.results[6].refinement = try appendAllocatedSlice(state.ctx, state.refinements, state.results[0].refinement.?, 100);
+    try storeGlobal(state, 7, .{ .inst = 6 });
+}
+
+fn storeOtherAllocationInGlobal(state: State) !void {
+    state.results[8].refinement = try appendAllocatedSlice(state.ctx, state.refinements, state.results[0].refinement.?, 100);
+    try storeGlobal(state, 9, .{ .inst = 8 });
+}
+
+fn storeNothing(_: State) !void {}
+
+/// A global of type []u8 that starts as &.{}
+fn addGlobal(ctx: *Context, refinements: *Refinements) !void {
+    const slot_gid = try refinements.appendEntity(try tag.typeToRefinement(empty_byte_slice, refinements));
+    tag.splatInitGlobalTargets(refinements, slot_gid, empty_byte_slice);
+    const global_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = slot_gid } } });
+    tag.splatInitGlobal(refinements, global_gid, slot_gid, ctx, false, false, .{ .file = "test.zig", .line = 1, .column = 1 }, null);
+    try refinements.global_map.put(global_ip, global_gid);
+    refinements.global_cutoff = @intCast(refinements.list.items.len);
+}
+
+/// Frees the global after one of the functions ran.
+fn freeGlobalAfterBranches(comptime then_fn: fn (State) anyerror!void, comptime else_fn: fn (State) anyerror!void) !void {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    try addGlobal(&ctx, &refinements);
+
+    var results: [10]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try initSliceVariable(state);
+    try Inst.cond_br(state, 3, then_fn, else_fn);
+    try Inst.apply(state, 4, .{ .load = .{ .ptr = .{ .interned = .{ .ip_idx = global_ip, .ty = .{ .pointer = .{ .to = &byte_slice } } } } } });
+    try freeInst(state, 5, 4);
+}
+
+test "stores to a global in a branch survive the merge" {
+    try freeGlobalAfterBranches(storeNothing, storeNothing);
+    try std.testing.expectError(error.FreeGlobalMemory, freeGlobalAfterBranches(storeLiteralInGlobal, storeNothing));
+    try std.testing.expectError(error.FreeGlobalMemory, freeGlobalAfterBranches(storeNothing, storeLiteralInGlobal));
+}
+
+test "free accepts an allocation that branches stored in a global" {
+    try freeGlobalAfterBranches(storeAllocationInGlobal, storeNothing);
+    try freeGlobalAfterBranches(storeAllocationInGlobal, storeOtherAllocationInGlobal);
+}
+
+/// Like storeAllocationInGlobal, but the allocation gets the GID that the constant gets in storeLiteralInGlobal.
+fn storeAllocationAtLiteralGid(state: State) !void {
+    _ = try state.refinements.appendEntity(.{ .void = {} });
+    try storeAllocationInGlobal(state);
+}
+
+const error_or_void: tag.Type = .{ .errorunion = .{ .to = &.{ .void = {} } } };
+
+/// What a function leaves in the global if it returns from blocks after either of the stores.
+fn mergedGlobal(
+    comptime first_store: fn (State) anyerror!void,
+    first_is_error: bool,
+    comptime second_store: fn (State) anyerror!void,
+) !std.meta.Tag(Refinements.Refinement) {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    try addGlobal(&ctx, &refinements);
+    const return_gid = try refinements.appendEntity(try tag.typeToRefinement(error_or_void, &refinements));
+    tag.splatInitCallReturnSlot(&refinements, return_gid, &ctx);
+
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
+    defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
+    var results: [12]Inst = @splat(.{});
+    var state = testState(&ctx, &results, &refinements);
+    results[0].refinement = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    state.return_gid = return_gid;
+    state.early_returns = &early_returns;
+    state.base_gid = @intCast(refinements.list.items.len);
+
+    // Each path starts from the same table, as after a branch
+    var first_table = try refinements.clone(ctx.allocator);
+    defer first_table.deinit();
+    var first_results: [12]Inst = results;
+    var first_state = state;
+    first_state.refinements = &first_table;
+    first_state.results = &first_results;
+    var second_table = try refinements.clone(ctx.allocator);
+    defer second_table.deinit();
+    var second_results: [12]Inst = results;
+    var second_state = state;
+    second_state.refinements = &second_table;
+    second_state.results = &second_results;
+    const return_src: tag.Src = .{ .interned = .{ .ip_idx = 3000, .ty = error_or_void } };
+    try first_store(first_state);
+    try Inst.apply(first_state, 10, .{ .ret_safe = .{ .src = return_src, .is_error = first_is_error } });
+    try second_store(second_state);
+    try Inst.apply(second_state, 11, .{ .ret_safe = .{ .src = return_src } });
+    try Inst.mergeEarlyReturns(state);
+
+    const slot_gid = refinements.at(refinements.getGlobal(global_ip).?).pointer.info.to;
+    return std.meta.activeTag(refinements.at(slot_gid).*);
+}
+
+test "returning paths keep different targets of a global apart" {
+    try std.testing.expectEqual(.pointer_union, try mergedGlobal(storeLiteralInGlobal, false, storeAllocationAtLiteralGid));
+    try std.testing.expectEqual(.pointer_union, try mergedGlobal(storeAllocationAtLiteralGid, false, storeLiteralInGlobal));
+}
+
+test "a path that returns an error doesn't decide what a global holds after success" {
+    try std.testing.expectEqual(.pointer, try mergedGlobal(storeLiteralInGlobal, true, storeAllocationInGlobal));
+}

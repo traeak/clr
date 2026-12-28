@@ -141,9 +141,22 @@ Known gaps:
 - Slices are only known to be empty if they are a constant (`&.{}`) or derived from
   one. Other lengths are not tracked, so `free` of a constant that becomes empty by
   slicing (`"abc"[0..n]` with `n` zero at runtime) is reported.
-- Stores to a global in a branch are lost when the branches merge. A global that starts
-  as `&.{}` therefore still counts as empty after `if (c) global = "abc";`, and
-  `free(global)` is not reported.
+- A state that only one branch leaves behind can be missed after the merge: memory that
+  is allocated in one branch and never freed, and memory that is freed in one branch and
+  then again after it.
+
+### Early Returns And Globals
+
+- What a function did to globals before an early return is ignored if the function also
+  returns at its end. After `fn init() void { global = create() catch return; }`,
+  `global` counts as set. Functions that return only from nested blocks merge those
+  paths, without the ones that return an error if others succeed.
+- What a function did through a pointer argument is merged from all paths. After
+  `try init(&value)`, a value that is only left undefined on the error path is reported.
+- Which variant of a union in a global is active is not merged after branches, so a
+  change in a branch is missed. Checking the tag narrows the union in that branch, and a
+  merge can't tell that from a store. For a local union, it therefore reports an ambiguous
+  variant after a `switch` that has a case for another variant than the active one.
 
 ### File descriptors
 

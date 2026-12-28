@@ -1084,6 +1084,9 @@ pub const RetSafe = struct {
             },
             .interned => |interned| {
                 if (self.is_error) {
+                    // Like wrap_errunion_err. Other payloads are marked by the analyses.
+                    const payload_gid = cloned.at(return_gid).errorunion.to;
+                    if (cloned.at(payload_gid).* == .void) cloned.at(payload_gid).* = .unimplemented;
                     splatInitErrorReturn(cloned, return_gid);
                 } else
                 // Try to look up as tracked global first
@@ -3426,6 +3429,51 @@ pub fn splatMerge(
         );
     }
 
+    // Branches also store to globals, which no result slot has to refer to. Globals are created
+    // before any code runs, so they have the same GID in every branch.
+    //
+    // A function's own table already has what it leaves in globals if it gets to its end. Only a
+    // function that has no return there depends on the returning paths. A caller only relies on
+    // what those did if they succeeded, so paths that return an error don't count then, unless
+    // there are no others.
+    const merges_globals = merge_tag != .early_return or !hasFinalReturn(results);
+    const any_success = for (filtered) |branch_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        if (!returnsError(branch)) break true;
+    } else false;
+
+    // Unions are left out: a branch for a variant changes the active variant of the union that it
+    // checks, and the merge can't tell that from a store.
+    var globals = refinements.global_map.valueIterator();
+    while (globals.next()) |global_gid| {
+        if (!merges_globals) break;
+        var reachable = std.AutoHashMap(Gid, void).init(allocator);
+        defer reachable.deinit();
+        try Refinement.collectReachableGids(refinements.at(global_gid.*).*, refinements, &reachable);
+        var reachable_gids = reachable.keyIterator();
+        while (reachable_gids.next()) |gid| {
+            if (refinements.at(gid.*).* == .@"union") try merged.put(gid.*, {});
+        }
+        for (filtered, branch_gids) |branch_opt, *gid| {
+            gid.* = null;
+            const branch = branch_opt orelse continue; // unreachable branch
+            if (merge_tag == .early_return and any_success and returnsError(branch)) continue;
+            gid.* = global_gid.*;
+        }
+        try mergeRefinementRecursive(
+            merge_tag,
+            allocator,
+            ctx,
+            refinements,
+            global_gid.*,
+            filtered,
+            branch_gids,
+            &merged,
+            &copied_from_branch,
+            base_len,
+        );
+    }
+
     // Detect orphaned entities: created by branch but not reachable after merge
     // Skip orphan detection for early_return merges - those are handled by onFinish
     const branch_type = mergeToBranchType(merge_tag);
@@ -3478,6 +3526,37 @@ fn splatPayloadAbsent(refinements: *Refinements, gid: Gid) bool {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "payload_absent")) {
             if (Analysis.payload_absent(refinements, gid)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a function returns outside of blocks, so that its own table describes a path that exists
+/// at runtime. Otherwise it returned only from nested blocks, e.g. out of a while (true).
+pub fn hasFinalReturn(results: []const Inst) bool {
+    for (results) |inst| {
+        const inst_tag = inst.inst_tag orelse continue; // skipped instruction
+        switch (inst_tag) {
+            .ret_safe, .ret_load, .ret_ptr => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Whether a returning path is known to return an error.
+fn returnsError(branch: State) bool {
+    const return_ref = branch.refinements.at(branch.return_gid).*;
+    if (return_ref != .errorunion) return false;
+    const payload_gid = return_ref.errorunion.to;
+    switch (branch.refinements.at(payload_gid).*) {
+        .unimplemented => return true,
+        .void => return false,
+        else => {},
+    }
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "target_absent")) {
+            if (Analysis.target_absent(branch.refinements, payload_gid)) return true;
         }
     }
     return false;
@@ -3791,8 +3870,7 @@ fn mergeRefinementRecursive(
                 if (first_target) |target| {
                     // Entities that branches created can have the same GID and still differ
                     const is_shared = target == branch_ref.pointer.info.to and
-                        (target < base_len or merge_tag == .early_return or
-                            first_refinements.hasSameState(target, branch.refinements, target));
+                        (target < base_len or first_refinements.hasSameState(target, branch.refinements, target));
                     if (!is_shared) all_same = false;
                 } else {
                     first_target = branch_ref.pointer.info.to;

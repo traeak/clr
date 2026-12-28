@@ -1876,6 +1876,8 @@ pub const UndefinedSafety = union(enum) {
                 .column = loc.column,
             };
             setSafetyState(refinements, pointee_gid, .{ .undefined = .{ .meta = meta } });
+            // Nested pointers have nothing to point to yet, as in alloc
+            initPointerTargetsUndefined(refinements, pointee_gid, meta);
         } else {
             setDefinedRecursive(refinements, pointee_gid);
         }

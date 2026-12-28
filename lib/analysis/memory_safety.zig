@@ -5752,7 +5752,9 @@ pub const MemorySafety = union(enum) {
                 .stack => |s| {
                     if (s.root_gid != null) return reportFreeFieldPointerStack(ctx, s);
                 },
-                .interned => return reportFreeGlobalMemory(ctx),
+                // The pointer is a constant or is stored in a global. What a global points to can
+                // still be an allocation.
+                .interned => if (!isAllocatedMember(refinements, ptr_refinement.pointer.info)) return reportFreeGlobalMemory(ctx),
                 .error_stub => {
                     return error.InternedNoOp;
                 },

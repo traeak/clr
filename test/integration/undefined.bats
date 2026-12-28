@@ -523,3 +523,48 @@ load test_helper
     run compile_and_run "$TEST_CASES/undefined_safety/posix/io_read_defines_buffer.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no false positive for a global that every branch sets" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/branch_store_valid.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a global that a branch sets to undefined" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/branch_store_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of value that may be undefined in branch_store_undefined.main" ]]
+    [[ "$output" =~ "branch_store_undefined.zig:8:8)" ]]
+    [[ "$output" =~ "conditional branch has conflicting status" ]]
+    [[ "$output" =~ "value set to undefined in" ]]
+    [[ "$output" =~ "branch_store_undefined.zig:7:21)" ]]
+}
+
+@test "detects a global that a loop sets to undefined" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/loop_store_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of value that may be undefined in loop_store_undefined.main" ]]
+    [[ "$output" =~ "loop_store_undefined.zig:8:8)" ]]
+    [[ "$output" =~ "conditional branch has conflicting status" ]]
+    [[ "$output" =~ "value set to undefined in" ]]
+    [[ "$output" =~ "loop_store_undefined.zig:7:24)" ]]
+}
+
+@test "detects a global that an early return leaves undefined" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/early_return_store.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of value that may be undefined in early_return_store.main" ]]
+    [[ "$output" =~ "early_return_store.zig:18:8)" ]]
+    [[ "$output" =~ "conditional branch has conflicting status" ]]
+    [[ "$output" =~ "value set to undefined in" ]]
+    [[ "$output" =~ "early_return_store.zig:3:1)" ]]
+}
+
+@test "no false positive for a global that a fallible function sets on success" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/fallible_init_valid.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no false positive for a global that every successful return sets" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/early_return_store_valid.zig"
+    [ "$status" -eq 0 ]
+}

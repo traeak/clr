@@ -75,3 +75,8 @@ load test_helper
     run compile_and_run "$TEST_CASES/null_safety/optional_payload_ptr.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no false positive for unwrapping a global that every branch sets" {
+    run compile_and_run "$TEST_CASES/null_safety/globals/global_branch_store.zig"
+    [ "$status" -eq 0 ]
+}

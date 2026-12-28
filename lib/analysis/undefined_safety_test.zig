@@ -1639,3 +1639,20 @@ test "a slice that both branches break with still points to its elements after t
     const target_gid = refinements.at(results[0].refinement.?).pointer.info.to;
     try std.testing.expect(refinements.at(target_gid).* == .scalar);
 }
+
+test "init_global gives the target of an undefined pointer a state" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const target_gid = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target_gid } } });
+    const global_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = slot_gid } } });
+    @import("undefined_safety.zig").UndefinedSafety.init_global(&refinements, global_gid, slot_gid, &ctx, true, false, .{ .file = "test.zig", .line = 1, .column = 1 }, null);
+
+    try std.testing.expectEqual(.undefined, std.meta.activeTag(refinements.at(target_gid).scalar.analyte.undefined_safety.?));
+}

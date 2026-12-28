@@ -4,6 +4,27 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Stores to globals in branches
+
+**Date:** 2026-12-28
+
+- **Merges lost what a branch or loop stored in a global.** Merging started from the
+  instruction results, and none has to refer to a global. A global that every branch set
+  still counted as undefined or null, and one that a branch made undefined counted as
+  defined. `splatMerge` now also merges globals, except unions.
+  (`test/cases/undefined_safety/globals/branch_store_valid.zig`)
+- **The same for functions that return only from nested blocks.** Paths that return an
+  error are left out if others succeed. Different targets with the same GID were also
+  taken for one here, as in branches before. (`early_return_store_valid.zig`)
+- **An allocated slice in a global could not be freed.** `free` reported global memory
+  because the slice itself is stored in a global. It now looks at what the slice points to.
+  (`test/cases/allocator_safety/globals/global_slice_free_valid.zig`)
+- **A pointer global that starts undefined caused a panic** once something else was stored
+  in it, because its first target had no undefined state.
+  (`global_undefined_free_valid.zig`)
+
+---
+
 ## Fix: Freeing empty constant slices
 
 **Date:** 2026-12-28
