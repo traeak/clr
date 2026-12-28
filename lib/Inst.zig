@@ -378,8 +378,13 @@ pub fn cond_br(
     const saved_trace = ctx.captureTrace();
 
     // Execute both branches (they modify their cloned state)
-    try true_fn(true_state);
-    try false_fn(false_state);
+    const true_ran = try runBranch(true_fn, true_state);
+    const false_ran = try runBranch(false_fn, false_state);
+    if (!true_ran or !false_ran) {
+        ctx.restoreExecutionPoint(saved_meta, saved_trace);
+        if (!true_ran) try skipBranch(state, true_fn, true_state, false_state);
+        if (!false_ran) try skipBranch(state, false_fn, false_state, true_state);
+    }
 
     // Restore ctx.meta for the merge - errors should point to the cond_br location
     ctx.restoreExecutionPoint(saved_meta, saved_trace);
@@ -425,6 +430,85 @@ pub fn cond_br(
         try parent_modified.appendSlice(ctx.allocator, true_modified.items);
         try parent_modified.appendSlice(ctx.allocator, false_modified.items);
     }
+}
+
+/// Run a branch function. False if the branch can't run, e.g. because it needs the value of an
+/// optional that is known to be null. Branch functions apply `.cond_br` first, so nothing else ran.
+fn runBranch(comptime branch_fn: fn (State) anyerror!void, branch: State) !bool {
+    branch_fn(branch) catch |err| switch (err) {
+        error.BranchCannotRun => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// Exclude a branch that can't run from the merge.
+///
+/// If the other branch doesn't continue either, e.g. `orelse return` or `orelse continue`, the code
+/// after the branches never runs. It is still analyzed, and may use what this branch produces. The analyses then either
+/// report the problem or change `branch` so that it can run.
+fn skipBranch(state: State, comptime branch_fn: fn (State) anyerror!void, branch: State, other: State) !void {
+    const params = branch.results[0].inst_tag.?.cond_br; // the first thing a branch function applies
+    const other_fails = !other.branch_returns.?.* and endsInUnreachable(other.results);
+    const block_idx = enclosingBlock(state.results, params.condition_idx.?);
+    if (!other_fails and (continuesAfter(state, other, block_idx) or isWhileBody(state, block_idx))) {
+        branch.branch_returns.?.* = true;
+        return;
+    }
+
+    // Start over from the state before the branch
+    @memcpy(branch.results, state.results);
+    const restarted = try state.refinements.clone(state.ctx.allocator);
+    branch.refinements.deinit();
+    branch.refinements.* = restarted;
+    try tag.splatBranchCannotRun(branch, params, other_fails);
+    try branch_fn(branch);
+}
+
+/// Whether a path reached `unreachable` or a panic. A call that doesn't return, e.g.
+/// std.process.exit, is also followed by `.unreach`, but isn't an error.
+fn endsInUnreachable(results: []const Inst) bool {
+    for (results, 0..) |inst, i| {
+        const inst_tag = inst.inst_tag orelse continue; // a call, or not reached
+        if (inst_tag != .unreach) continue;
+        const previous = results[i - 1]; // .cond_br is at index 0
+        const is_call = previous.refinement != null and (previous.inst_tag == null or previous.inst_tag.? == .noop);
+        return !is_call;
+    }
+    return false;
+}
+
+/// The last block that started before the condition of a branch. That is the block around the branches,
+/// unless the condition contains blocks itself. Then no branch breaks from it.
+fn enclosingBlock(results: []const Inst, condition_idx: usize) ?usize {
+    var i = condition_idx;
+    while (i > 0) {
+        i -= 1;
+        const inst_tag = results[i].inst_tag orelse continue; // a call, or not reached
+        if (inst_tag == .block) return i;
+    }
+    return null;
+}
+
+/// Whether `branch` continues with the code after the block around it, with the block's value.
+/// False if only branches inside of it do.
+fn continuesAfter(state: State, branch: State, block_idx: ?usize) bool {
+    const block = block_idx orelse return false; // not in a block
+    for (state.results, branch.results) |before, after| {
+        const inst_tag = after.inst_tag orelse continue; // a call, or not reached
+        if (inst_tag != .br or inst_tag.br.block != block) continue;
+        const ran_before = before.inst_tag != null and before.inst_tag.? == .br;
+        if (!ran_before) return true;
+    }
+    return false;
+}
+
+/// Whether a block is the whole body of a `while` that checks an optional. Then only the `repeat`
+/// follows the branches, so nothing uses what a skipped body would produce.
+/// The loop's exit block, the loop and its body block have consecutive indices.
+fn isWhileBody(state: State, block_idx: ?usize) bool {
+    const frame = state.ctx.loop_stack.getLastOrNull() orelse return false; // not in a loop
+    return block_idx != null and block_idx.? == frame.block_idx + 2;
 }
 
 /// Parameters for remap_br - passed from codegen to set up both branches

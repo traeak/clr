@@ -163,6 +163,16 @@ Known gaps:
 - If a function returns only from nested blocks, the variant from before the call still
   counts as possible, even if every path replaces it.
 
+### Known Nulls
+
+- Code after `orelse return`, `orelse break` or `orelse continue` is analyzed even if the
+  optional is always null, so errors are reported in code that never runs.
+- If another thread, or a C function that wasn't passed a pointer to it, sets a null
+  optional such as a global, errors in the code for the non-null case are missed.
+- A null returned from a function that can also return an error is not known to be null.
+- Atomic operations make every optional pointer that was known to be null unknown, because
+  CLR doesn't see which one they write.
+
 ### File descriptors
 
 - The two descriptors that `pipe` returns are not tracked: they are elements of one

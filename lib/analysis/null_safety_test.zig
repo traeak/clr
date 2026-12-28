@@ -5,6 +5,8 @@ const Context = @import("../Context.zig");
 const State = @import("../lib.zig").State;
 const tag = @import("../tag.zig");
 const Gid = Refinements.Gid;
+const NullState = @import("null_safety.zig").NullSafety;
+const test_meta: @import("../core.zig").Meta = .{ .function = "test_func", .file = "test.zig", .line = 1 };
 
 var test_buf: [4096]u8 = undefined;
 var test_discarding = std.Io.Writer.Discarding.init(&test_buf);
@@ -596,4 +598,233 @@ test "br of an interned null marks the block result null" {
         .src = .{ .interned = .{ .ip_idx = 7, .ty = .{ .null = .{ .to = &.{ .scalar = .{} } } } } },
     } });
     try std.testing.expect(refinements.at(results[0].refinement.?).optional.analyte.null_safety.? == .null);
+}
+
+/// An optional whose payload is a defined scalar, in the given state.
+fn testOptional(refinements: *Refinements, null_safety: NullState) !Gid {
+    const payload = try refinements.appendEntity(.{ .scalar = .{} });
+    tag.splatInit(refinements, payload, null, .defined);
+    const gid = try refinements.appendEntity(.{ .optional = .{ .to = payload } });
+    tag.splatInit(refinements, gid, null, .defined);
+    refinements.at(gid).optional.analyte.null_safety = null_safety;
+    return gid;
+}
+
+fn testPointer(refinements: *Refinements, target: Gid) !Gid {
+    const gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+    refinements.at(gid).pointer.analyte.undefined_safety = .{ .defined = {} };
+    refinements.at(gid).pointer.analyte.memory_safety = .{ .interned = test_meta };
+    return gid;
+}
+
+fn nullState(refinements: *Refinements, gid: Gid) std.meta.Tag(NullState) {
+    return refinements.at(gid).optional.analyte.null_safety.?;
+}
+
+test "ret_safe of an interned null marks the return slot null" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const slot = try testOptional(&refinements, .{ .unknown = {} });
+    var results: [1]Inst = @splat(.{});
+    var state = testState(&ctx, &results, &refinements);
+    state.return_gid = slot;
+    const null_type: tag.Type = .{ .null = .{ .to = &.{ .scalar = .{} } } };
+    try Inst.apply(state, 0, .{ .ret_safe = .{ .src = .{ .interned = .{ .ip_idx = 1, .ty = null_type } } } });
+    try std.testing.expectEqual(.null, nullState(&refinements, slot));
+}
+
+test "store of a pointer leaves the optional it pointed to alone" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const old = try testOptional(&refinements, .{ .non_null = test_meta });
+    const new = try testOptional(&refinements, .{ .null = test_meta });
+    const slot = try testPointer(&refinements, old);
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = try testPointer(&refinements, slot);
+    results[1].refinement = try testPointer(&refinements, new);
+    try Inst.apply(testState(&ctx, &results, &refinements), 2, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .inst = 1 } } });
+    try std.testing.expectEqual(.non_null, nullState(&refinements, old));
+}
+
+test "store of a null optional makes the destination null" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const dest = try testOptional(&refinements, .{ .non_null = test_meta });
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = try testPointer(&refinements, dest);
+    results[1].refinement = try testOptional(&refinements, .{ .null = test_meta });
+    try Inst.apply(testState(&ctx, &results, &refinements), 2, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .inst = 1 } } });
+    try std.testing.expectEqual(.null, nullState(&refinements, dest));
+}
+
+test "load of an array element doesn't trust a null" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const field = try testOptional(&refinements, .{ .null = test_meta });
+    const fields = try std.testing.allocator.dupe(Gid, &.{field});
+    const element = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 0, .multiplicity = .region } });
+    refinements.at(element).@"struct".analyte.memory_safety = .{ .interned = test_meta };
+    var results: [4]Inst = @splat(.{});
+    results[0].refinement = try testPointer(&refinements, element);
+    results[1].refinement = try testPointer(&refinements, field);
+    const state = testState(&ctx, &results, &refinements);
+    try Inst.apply(state, 2, .{ .load = .{ .ptr = .{ .inst = 0 } } });
+    const loaded = refinements.at(results[2].refinement.?).@"struct".fields[0];
+    try std.testing.expectEqual(.unknown, nullState(&refinements, loaded));
+    try Inst.apply(state, 3, .{ .load = .{ .ptr = .{ .inst = 1 } } });
+    try std.testing.expectEqual(.unknown, nullState(&refinements, results[3].refinement.?));
+}
+
+test "load of a single null optional stays null" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const o = try testOptional(&refinements, .{ .null = test_meta });
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = try testPointer(&refinements, o);
+    try Inst.apply(testState(&ctx, &results, &refinements), 1, .{ .load = .{ .ptr = .{ .inst = 0 } } });
+    try std.testing.expectEqual(.null, nullState(&refinements, results[1].refinement.?));
+}
+
+test "store through a pointer union makes null targets unknown" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const a = try testOptional(&refinements, .{ .null = test_meta });
+    const b = try testOptional(&refinements, .{ .non_null = test_meta });
+    const members = try std.testing.allocator.dupe(Refinements.Refinement.PointerInfo, &.{ .{ .to = a }, .{ .to = b } });
+    var results: [4]Inst = @splat(.{});
+    results[0].refinement = try refinements.appendEntity(.{ .pointer_union = .{ .members = members } });
+    results[1].refinement = try testOptional(&refinements, .{ .non_null = test_meta });
+    const state = testState(&ctx, &results, &refinements);
+    try Inst.apply(state, 2, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .inst = 1 } } });
+    try std.testing.expectEqual(.unknown, nullState(&refinements, a));
+    try std.testing.expectEqual(.non_null, nullState(&refinements, b));
+    const null_type: tag.Type = .{ .null = .{ .to = &.{ .scalar = .{} } } };
+    try Inst.apply(state, 3, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = null_type } } } });
+    try std.testing.expectEqual(.unknown, nullState(&refinements, b));
+}
+
+test "atomic store makes null optional pointers unknown" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const scalar = try testOptional(&refinements, .{ .null = test_meta });
+    const target = refinements.at(scalar).optional.to;
+    const pointer = try refinements.appendEntity(.{ .optional = .{ .to = try testPointer(&refinements, target) } });
+    refinements.at(pointer).optional.analyte.null_safety = .{ .null = test_meta };
+    var results: [1]Inst = @splat(.{});
+    try Inst.apply(testState(&ctx, &results, &refinements), 0, .{ .atomic_store_seq_cst = .{} });
+    try std.testing.expectEqual(.unknown, nullState(&refinements, pointer));
+    // An optional that isn't a pointer can't be written atomically
+    try std.testing.expectEqual(.null, nullState(&refinements, scalar));
+}
+
+test "memcpy makes null destinations unknown" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const dest = try testOptional(&refinements, .{ .null = test_meta });
+    const src = try testOptional(&refinements, .{ .null = test_meta });
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = try testPointer(&refinements, dest);
+    results[1].refinement = try testPointer(&refinements, src);
+    try Inst.apply(testState(&ctx, &results, &refinements), 2, .{ .memcpy = .{ .dest = .{ .inst = 0 }, .src = .{ .inst = 1 } } });
+    try std.testing.expectEqual(.unknown, nullState(&refinements, dest));
+    try std.testing.expectEqual(.null, nullState(&refinements, src));
+}
+
+test "extern call makes reachable null optionals unknown" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const o = try testOptional(&refinements, .{ .null = test_meta });
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = try testPointer(&refinements, o);
+    const state = testState(&ctx, &results, &refinements);
+    const args = [_]tag.Src{.{ .inst = 0 }};
+    _ = try NullState.call(state, 1, .{ .void = {} }, &args, "some.function");
+    try std.testing.expectEqual(.null, nullState(&refinements, o));
+    _ = try NullState.call(state, 1, .{ .void = {} }, &args, "(extern)fill");
+    try std.testing.expectEqual(.unknown, nullState(&refinements, o));
+}
+
+test "merge of a null with a branch that holds the value itself isn't null" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const null_gid = try testOptional(&refinements, .{ .null = test_meta });
+    const value_gid = refinements.at(null_gid).optional.to;
+    const merged = try testOptional(&refinements, .{ .unknown = {} });
+    var results: [1]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try NullState.merge(&ctx, .cond_br, &refinements, merged, &.{ state, state }, &.{ null_gid, value_gid });
+    try std.testing.expectEqual(.unknown, nullState(&refinements, merged));
+}
+
+const known_null_branches = struct {
+    var needs_value_runs: usize = 0;
+
+    fn needsValue(state: State) anyerror!void {
+        try Inst.apply(state, 0, .{ .cond_br = .{ .branch = true, .condition_idx = 8 } });
+        needs_value_runs += 1;
+        try Inst.apply(state, 4, .{ .optional_payload = .{ .src = .{ .inst = 7 } } });
+    }
+    fn continues(state: State) anyerror!void {
+        try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = 8 } });
+        try br(state, 6);
+    }
+    fn jumpsToOuterBlock(state: State) anyerror!void {
+        try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = 8 } });
+        try br(state, 1);
+    }
+    fn br(state: State, block: usize) !void {
+        try Inst.apply(state, 5, .{ .br = .{ .block = block, .src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .void = {} } } } } });
+    }
+    fn returns(state: State) anyerror!void {
+        try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = 8 } });
+        state.branch_returns.?.* = true;
+    }
+    fn fails(state: State) anyerror!void {
+        try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = 8 } });
+        try Inst.apply(state, 5, .{ .unreach = .{} });
+    }
+
+    fn run(comptime otherwise: fn (State) anyerror!void) !void {
+        var ctx, var refinements = initTest();
+        defer ctx.deinit();
+        defer refinements.deinit();
+        needs_value_runs = 0;
+        var results: [9]Inst = @splat(.{});
+        const state = testState(&ctx, &results, &refinements);
+        try Inst.apply(state, 1, .{ .block = .{ .ty = .{ .void = {} } } });
+        try Inst.apply(state, 6, .{ .block = .{ .ty = .{ .void = {} } } });
+        results[7].refinement = try testOptional(&refinements, .{ .null = test_meta });
+        try Inst.apply(state, 8, .{ .is_non_null = .{ .src = .{ .inst = 7 } } });
+        tag.splatInit(&refinements, results[8].refinement.?, null, .defined);
+        try Inst.cond_br(state, 5, needsValue, otherwise);
+    }
+};
+
+test "a branch that needs the value of a known null isn't run" {
+    try known_null_branches.run(known_null_branches.continues);
+    try std.testing.expectEqual(0, known_null_branches.needs_value_runs);
+}
+
+test "code after a known null that returns is analyzed as if the value existed" {
+    try known_null_branches.run(known_null_branches.returns);
+    try std.testing.expectEqual(1, known_null_branches.needs_value_runs);
+}
+
+test "code after a known null that jumps past it is analyzed as if the value existed" {
+    try known_null_branches.run(known_null_branches.jumpsToOuterBlock);
+    try std.testing.expectEqual(1, known_null_branches.needs_value_runs);
+}
+
+test "a known null that reaches unreachable is reported" {
+    try std.testing.expectError(error.NullUnwrap, known_null_branches.run(known_null_branches.fails));
 }

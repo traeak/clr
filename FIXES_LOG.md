@@ -4,6 +4,25 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Known nulls
+
+**Date:** 2026-12-28
+
+- **Branches that needed the value of a known null were analyzed.** `if (f()) |x|`, where
+  `f` returns null, and `while (list) |node|` over an empty list reported errors in code
+  that never runs. `Inst.cond_br` now leaves such a branch out, like one that returned.
+  If the other branch reaches `unreachable`, the null is reported.
+  (`allocator_safety/loops/optional_iterator_empty.zig`, `null_safety/known_null/`)
+- **A returned or copied null wasn't recorded.** `return null` made the result unknown, and
+  `a = b` made `a` non-null even if `b` was null.
+- **Optionals counted as null when they weren't.** That was only a wrong error before, but
+  would now hide errors. A null loaded from an array element, or through a pointer that can
+  have several targets, is unknown. So are nulls that an atomic operation, `@memcpy`,
+  `@memset`, `@memmove` or a C function may have replaced. Changing where a pointer points
+  no longer changes the state of its old target.
+
+---
+
 ## Fix: Union variants after branches
 
 **Date:** 2026-12-28

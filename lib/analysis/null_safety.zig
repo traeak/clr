@@ -103,46 +103,70 @@ pub const NullSafety = union(enum) {
         result_ref.optional.analyte.null_safety = .{ .non_null = state.ctx.meta };
     }
 
-    /// cond_br is emitted at branch start - look up the source optional directly
-    /// from the condition instruction's tag and update null_safety based on the branch.
-    pub fn cond_br(state: State, index: usize, params: tag.CondBr) !void {
-        _ = index;
-        const results = state.results;
-        const refinements = state.refinements;
-        const ctx = state.ctx;
+    const CheckedOptional = struct { inst: usize, is_non_null_check: bool };
 
-        const condition_idx = params.condition_idx orelse return;
-        const cond_inst = results[condition_idx];
-        const cond_tag = cond_inst.inst_tag orelse return;
+    /// The instruction holding the optional that a branch condition checks for null.
+    /// Null if the condition isn't a null check of a tracked optional.
+    fn checkedOptional(state: State, params: tag.CondBr) ?CheckedOptional {
+        const condition_idx = params.condition_idx orelse return null; // comptime condition
+        const cond_tag = state.results[condition_idx].inst_tag orelse return null; // result of a call
 
         // Get source optional and whether this is is_non_null (vs is_null)
         const src: tag.Src, const is_non_null_check: bool = switch (cond_tag) {
             .is_non_null => |t| .{ t.src, true },
             .is_null => |t| .{ t.src, false },
-            else => return, // Not a null check
+            else => return null, // Not a null check
         };
-
-        // Get the optional being checked
         const opt_inst = switch (src) {
             .inst => |i| i,
-            else => return, // Comptime - no tracking needed
+            else => return null, // Comptime - no tracking needed
         };
-        const opt_gid = results[opt_inst].refinement orelse
-            std.debug.panic("null_safety.cond_br: optional instruction {d} has no refinement", .{opt_inst});
-        const opt_ref = refinements.at(opt_gid);
-        if (opt_ref.* != .optional) return;
+        const opt_gid = state.results[opt_inst].refinement orelse
+            std.debug.panic("null_safety: checked optional instruction {d} has no refinement", .{opt_inst});
+        if (state.refinements.at(opt_gid).* != .optional) return null; // not tracked as an optional
+        return .{ .inst = opt_inst, .is_non_null_check = is_non_null_check };
+    }
 
-        // Only narrow if state is unchecked (null) or .unknown - don't overwrite known state
-        const ns = opt_ref.optional.analyte.null_safety;
-        if (ns != null and ns.? != .unknown) {
-            try narrowStructFieldValOrigin(state, opt_inst, ns.?);
-            return;
-        }
+    /// Called by Inst.cond_br when cond_br returned error.BranchCannotRun and the other
+    /// branch doesn't continue either, so nothing after the check runs.
+    /// If the other branch reaches `unreachable` or a panic, that is an unwrap of null.
+    /// Otherwise it just goes elsewhere, e.g. `orelse return`. The code after it is still analyzed
+    /// and needs a value, so forget the null. The branch then continues with a value.
+    pub fn branch_cannot_run(state: State, params: tag.CondBr, other_branch_fails: bool) !void {
+        const checked = checkedOptional(state, params).?; // only null checks get here
+        const inst = state.results[checked.inst];
+        const analyte = &state.refinements.at(inst.refinement.?).optional.analyte;
+        if (other_branch_fails) return analyte.null_safety.?.reportNullUnwrap(state.ctx, inst.name_id);
+        analyte.null_safety = .{ .unknown = {} };
+    }
+
+    /// cond_br is emitted at branch start - look up the source optional directly
+    /// from the condition instruction's tag and update null_safety based on the branch.
+    ///
+    /// Returns error.BranchCannotRun, before changing anything, if the branch needs
+    /// the value of an optional that is known to be null. Inst.cond_br handles it.
+    pub fn cond_br(state: State, index: usize, params: tag.CondBr) !void {
+        const refinements = state.refinements;
+        const ctx = state.ctx;
+
+        const checked = checkedOptional(state, params) orelse return; // not a null check
+        const opt_inst = checked.inst;
+        const opt_ref = refinements.at(state.results[opt_inst].refinement.?);
 
         // Determine if this is the non-null branch
         // is_non_null + true branch = non_null, is_non_null + false branch = null
         // is_null + true branch = null, is_null + false branch = non_null
-        const is_non_null_branch = is_non_null_check == params.branch;
+        const is_non_null_branch = checked.is_non_null_check == params.branch;
+
+        // Only narrow if state is unchecked (null) or .unknown - don't overwrite known state
+        const ns = opt_ref.optional.analyte.null_safety;
+        if (ns != null and ns.? != .unknown) {
+            // Branch functions apply cond_br at index 0. The safety check of `.?` applies it at
+            // its own index, and has no branch to skip: optional_payload reports the known null.
+            if (index == 0 and is_non_null_branch and ns.? == .null) return error.BranchCannotRun;
+            try narrowStructFieldValOrigin(state, opt_inst, ns.?);
+            return;
+        }
 
         if (is_non_null_branch) {
             opt_ref.optional.analyte.null_safety = .{ .non_null = ctx.meta };
@@ -382,6 +406,11 @@ pub const NullSafety = union(enum) {
             .fnptr => return, // function pointers - no null tracking
         };
         const ptr_ref = refinements.at(ptr_idx);
+        if (ptr_ref.* == .pointer_union) {
+            const stores_null = params.src == .interned and params.src.interned.ty == .null;
+            for (ptr_ref.pointer_union.members) |member| storeAmbiguous(refinements, member.to, stores_null);
+            return;
+        }
         if (ptr_ref.* != .pointer) return;
 
         const pointee_idx = ptr_ref.pointer.info.to;
@@ -389,12 +418,22 @@ pub const NullSafety = union(enum) {
 
         switch (params.src) {
             .interned => |interned| {
+                // A pointer to a tracked global is about to replace the pointer in the slot. What the
+                // slot pointed to is separate memory. (For other constants the slot already has a new target.)
+                const is_global = refinements.getGlobal(interned.ip_idx) != null;
+                if (is_global and (pointee.* == .pointer or pointee.* == .pointer_union)) return;
                 applyInternedNullSafety(refinements, pointee_idx, interned.ty, ctx.meta);
             },
             .inst => |src_inst| {
                 const src_gid = results[src_inst].refinement orelse return;
                 if (pointee.* == .optional) {
-                    pointee.optional.analyte.null_safety = .{ .non_null = ctx.meta };
+                    // A null that the source is known to hold stays null, from where it was set
+                    const src = refinements.at(src_gid);
+                    const src_state = if (src.* == .optional) src.optional.analyte.null_safety else null;
+                    pointee.optional.analyte.null_safety = if (src_state != null and src_state.? == .null)
+                        src_state
+                    else
+                        .{ .non_null = ctx.meta };
                 } else {
                     copyNullSafetyRecursive(refinements, pointee_idx, src_gid);
                 }
@@ -407,6 +446,14 @@ pub const NullSafety = union(enum) {
         }
     }
 
+    /// Only one member of a pointer union receives the store, so no member is known to be null
+    /// afterwards, and none is known to hold a value after storing null.
+    fn storeAmbiguous(refinements: *Refinements, gid: Gid, stores_null: bool) void {
+        forgetNulls(refinements, gid);
+        const ref = refinements.at(gid);
+        if (stores_null and ref.* == .optional) ref.optional.analyte.null_safety = .{ .unknown = {} };
+    }
+
     fn copyNullSafetyRecursive(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
         const dst = refinements.at(dst_gid);
         const src = refinements.at(src_gid);
@@ -416,12 +463,9 @@ pub const NullSafety = union(enum) {
                 dst.optional.analyte.null_safety = src.optional.analyte.null_safety;
                 copyNullSafetyRecursive(refinements, dst_optional.to, src.optional.to);
             },
-            .pointer => |dst_pointer| {
-                if (src.* == .pointer) {
-                    copyNullSafetyRecursive(refinements, dst_pointer.info.to, src.pointer.info.to);
-                }
-            },
-            .pointer_union => {},
+            // The target is separate memory: the slot is about to point elsewhere,
+            // and what it pointed to doesn't change.
+            .pointer, .pointer_union => {},
             .errorunion => |dst_errorunion| {
                 if (src.* == .errorunion) {
                     copyNullSafetyRecursive(refinements, dst_errorunion.to, src.errorunion.to);
@@ -461,7 +505,8 @@ pub const NullSafety = union(enum) {
                     dst_ref.optional.analyte.null_safety = .{ .non_null = meta };
                     applyInternedNullSafety(refinements, o.to, src_ty, meta);
                 },
-                else => {},
+                // e.g. undefined: whatever was there, it isn't known to be null anymore
+                else => forgetNulls(refinements, dst_gid),
             },
             .pointer => |p| switch (src_ty) {
                 .pointer => |child_ty| applyInternedNullSafety(refinements, p.info.to, child_ty.to.*, meta),
@@ -584,6 +629,157 @@ pub const NullSafety = union(enum) {
         }
     }
 
+    // =========================================================================
+    // Known null
+    //
+    // A branch that needs the value of a known-null optional isn't analyzed, so a
+    // state of `.null` that is out of date hides errors. Everything that can write
+    // an optional without going through `store` must forget it.
+    // =========================================================================
+
+    /// Make every known-null optional in this memory unknown. What it points to is separate memory.
+    fn forgetNulls(refinements: *Refinements, gid: Gid) void {
+        const ref = refinements.at(gid);
+        switch (ref.*) {
+            .optional => |*o| {
+                if (o.analyte.null_safety) |ns| {
+                    if (ns == .null) o.analyte.null_safety = .{ .unknown = {} };
+                }
+                forgetNulls(refinements, o.to);
+            },
+            .errorunion => |e| forgetNulls(refinements, e.to),
+            .@"struct" => |s| for (s.fields) |field| forgetNulls(refinements, field),
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                forgetNulls(refinements, maybe_field orelse continue); // inactive variant
+            },
+            .scalar, .pointer, .pointer_union, .allocator, .hashmap, .fnptr, .recursive, .void, .noreturn, .unimplemented => {},
+        }
+    }
+
+    fn holdsNull(refinements: *Refinements, gid: Gid) bool {
+        return switch (refinements.at(gid).*) {
+            .optional => |o| (o.analyte.null_safety != null and o.analyte.null_safety.? == .null) or holdsNull(refinements, o.to),
+            .errorunion => |e| holdsNull(refinements, e.to),
+            .@"struct" => |s| for (s.fields) |field| {
+                if (holdsNull(refinements, field)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                if (holdsNull(refinements, maybe_field orelse continue)) break true; // skips inactive variants
+            } else false,
+            .scalar, .pointer, .pointer_union, .allocator, .hashmap, .fnptr, .recursive, .void, .noreturn, .unimplemented => false,
+        };
+    }
+
+    /// Whether this memory is part of an array element. All elements share one refinement.
+    fn isInRegion(refinements: *Refinements, gid: Gid) bool {
+        if (refinements.at(gid).getMultiplicity() == .region) return true;
+        for (refinements.list.items, 0..) |ref, container| {
+            const contains = switch (ref) {
+                .optional => |o| o.to == gid,
+                .errorunion => |e| e.to == gid,
+                .@"struct" => |s| std.mem.indexOfScalar(Gid, s.fields, gid) != null,
+                .@"union" => |u| std.mem.indexOfScalar(?Gid, u.fields, gid) != null,
+                else => false,
+            };
+            if (contains and isInRegion(refinements, @intCast(container))) return true;
+        }
+        return false;
+    }
+
+    /// The state of an array element is that of the last one written, and a load through a
+    /// pointer union copies only its first target. A null from there says nothing about
+    /// the value that was loaded.
+    pub fn load(state: State, index: usize, params: tag.Load) !void {
+        const refinements = state.refinements;
+        const result_gid = state.results[index].refinement orelse return; // loads through function pointers have no result
+        if (!holdsNull(refinements, result_gid)) return;
+        const ptr_gid = switch (params.ptr) {
+            .inst => |inst| state.results[inst].refinement.?,
+            .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse return, // a constant doesn't change
+            .fnptr => return, // no result
+        };
+        const is_ambiguous = switch (refinements.at(ptr_gid).*) {
+            .pointer => |p| isInRegion(refinements, p.info.to),
+            .pointer_union => |p| p.members.len > 1 or isInRegion(refinements, p.members[0].to),
+            else => |t| std.debug.panic("null_safety.load: expected pointer, got {s}", .{@tagName(t)}),
+        };
+        if (is_ambiguous) forgetNulls(refinements, result_gid);
+    }
+
+    fn elementValue(state: State, index: usize, params: tag.ArrayElemVal) !void {
+        _ = params;
+        forgetNulls(state.refinements, state.results[index].refinement.?);
+    }
+    pub const array_elem_val = elementValue;
+
+    /// The copied values aren't tracked per destination.
+    pub fn memcpy(state: State, index: usize, params: tag.Memcpy) !void {
+        _ = index;
+        forgetTargetNulls(state, params.dest);
+    }
+
+    pub fn memmove(state: State, index: usize, params: tag.Memmove) !void {
+        _ = index;
+        forgetTargetNulls(state, params.dest);
+    }
+
+    pub fn memset(state: State, index: usize, params: tag.Memset) !void {
+        _ = index;
+        forgetTargetNulls(state, params.dest);
+    }
+
+    fn forgetTargetNulls(state: State, ptr: tag.Src) void {
+        const ptr_gid = switch (ptr) {
+            .inst => |inst| state.results[inst].refinement.?,
+            .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse return, // not tracked
+            .fnptr => return, // functions aren't written
+        };
+        switch (state.refinements.at(ptr_gid).*) {
+            .pointer => |p| forgetNulls(state.refinements, p.info.to),
+            .pointer_union => |p| for (p.members) |member| forgetNulls(state.refinements, member.to),
+            else => {}, // an array that isn't accessed through a pointer
+        }
+    }
+
+    /// Codegen doesn't say what an atomic operation writes. The only optionals it can write are pointers.
+    pub fn atomic_write(state: State) void {
+        for (state.refinements.list.items) |*ref| {
+            if (ref.* != .optional) continue;
+            const ns = ref.optional.analyte.null_safety orelse continue; // not initialized yet
+            if (ns != .null) continue;
+            switch (state.refinements.at(ref.optional.to).*) {
+                .scalar, .@"struct", .@"union", .optional, .errorunion, .void => {},
+                else => ref.optional.analyte.null_safety = .{ .unknown = {} },
+            }
+        }
+    }
+
+    /// CLR doesn't see what a C function does with the memory it can reach.
+    fn forgetReachableNulls(refinements: *Refinements, gid: Gid, visited: *std.AutoHashMap(Gid, void)) !void {
+        if ((try visited.getOrPut(gid)).found_existing) return;
+        switch (refinements.at(gid).*) {
+            .optional => |*o| {
+                if (o.analyte.null_safety) |ns| {
+                    if (ns == .null) o.analyte.null_safety = .{ .unknown = {} };
+                }
+                try forgetReachableNulls(refinements, o.to, visited);
+            },
+            .pointer => |p| try forgetReachableNulls(refinements, p.info.to, visited),
+            .pointer_union => |p| for (p.members) |member| try forgetReachableNulls(refinements, member.to, visited),
+            .errorunion => |e| try forgetReachableNulls(refinements, e.to, visited),
+            .@"struct" => |s| for (s.fields) |field| try forgetReachableNulls(refinements, field, visited),
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                try forgetReachableNulls(refinements, maybe_field orelse continue, visited); // inactive variant
+            },
+            .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .noreturn, .unimplemented => {},
+        }
+    }
+
+    /// A returned constant is as null or non-null as it is in the source.
+    pub fn init_interned_return(refinements: *Refinements, gid: Gid, ty: tag.Type, ctx: *Context) void {
+        applyInternedNullSafety(refinements, gid, ty, ctx.meta);
+    }
+
     /// A known-null optional holds no payload, so whatever its payload slot
     /// contains must not take part in a merge.
     pub fn payload_absent(refinements: *Refinements, gid: Gid) bool {
@@ -603,7 +799,6 @@ pub const NullSafety = union(enum) {
         branches: []const ?State,
         branch_gids: []const ?Gid,
     ) !void {
-        _ = ctx;
         _ = merge_tag;
         const orig_ref = refinements.at(orig_gid);
 
@@ -617,9 +812,11 @@ pub const NullSafety = union(enum) {
             const branch = branch_opt orelse continue;
             const branch_gid = branch_gid_opt orelse continue;
             const branch_ref = branch.refinements.at(branch_gid);
-            if (branch_ref.* != .optional) continue;
-
-            const branch_ns = branch_ref.optional.analyte.null_safety orelse continue;
+            // A branch can hold the value itself, e.g. a returned function pointer
+            const branch_ns: NullSafety = if (branch_ref.* == .optional)
+                branch_ref.optional.analyte.null_safety orelse continue // not initialized
+            else
+                .{ .non_null = ctx.meta };
             if (result) |current| {
                 result = mergeNullStates(current, branch_ns);
             } else {
@@ -685,6 +882,19 @@ pub const NullSafety = union(enum) {
         fqn: []const u8,
     ) anyerror!bool {
         _ = return_type;
+
+        if (gates.isExtern(fqn)) {
+            var visited = std.AutoHashMap(Gid, void).init(state.ctx.allocator);
+            defer visited.deinit();
+            for (args) |arg| {
+                const gid = switch (arg) {
+                    .inst => |inst| state.results[inst].refinement.?,
+                    .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse continue, // a constant
+                    .fnptr => continue, // functions aren't written
+                };
+                try forgetReachableNulls(state.refinements, gid, &visited);
+            }
+        }
 
         if (gates.isHashMapGetIndex(fqn)) {
             const result_gid = state.results[index].refinement orelse return true;

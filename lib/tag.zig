@@ -1115,6 +1115,7 @@ pub const RetSafe = struct {
                         cloned.freeValue(cloned.at(return_gid));
                         cloned.at(return_gid).* = ref;
                         splatInitInternedValue(cloned, return_gid, interned.ty);
+                        splatInitInternedReturn(cloned, return_gid, interned.ty, state.ctx);
                     }
                 }
             },
@@ -1944,9 +1945,10 @@ pub const CondBr = struct {
     /// Used by variant_safety to know which variant is active in the true branch.
     union_tag: ?UnionTagCheck = null,
 
+    /// `index` is 0 at the start of a branch function. The safety check of `.?` has no
+    /// branch functions and applies this at its own index.
     pub fn apply(self: @This(), state: State, index: usize) !void {
-        _ = index;
-        try splat(.cond_br, state, 0, self);
+        try splat(.cond_br, state, index, self);
     }
 };
 
@@ -2100,6 +2102,18 @@ pub const Void = struct {
     pub fn apply(self: @This(), state: State, index: usize) !void {
         _ = self;
         _ = try Inst.clobberInst(state.refinements, state.results, index, .void);
+    }
+};
+
+/// Atomic operation that writes memory. The payload doesn't say which, so
+/// analyses can only drop what they know about memory it may have written.
+pub const AtomicWrite = struct {
+    pub fn apply(self: @This(), state: State, index: usize) !void {
+        _ = self;
+        _ = try Inst.clobberInst(state.refinements, state.results, index, .void);
+        inline for (Analyte.analyses) |Analysis| {
+            if (@hasDecl(Analysis, "atomic_write")) Analysis.atomic_write(state);
+        }
     }
 };
 
@@ -2731,10 +2745,10 @@ pub const AnyTag = union(enum) {
     ret: Void, // Plain return
     trap: Void, // Unreachable trap
     breakpoint: Void, // Debug breakpoint
-    atomic_store_unordered: Void,
-    atomic_store_monotonic: Void,
-    atomic_store_release: Void,
-    atomic_store_seq_cst: Void,
+    atomic_store_unordered: AtomicWrite,
+    atomic_store_monotonic: AtomicWrite,
+    atomic_store_release: AtomicWrite,
+    atomic_store_seq_cst: AtomicWrite,
     memset: Memset, // Memory set - marks dest as defined
     memset_safe: Memset, // Same as memset with safety checks
     memmove: Memmove, // Memory move - propagates undefined from src to dest
@@ -2758,9 +2772,9 @@ pub const AnyTag = union(enum) {
 
     // Atomic operations
     atomic_load: Void,
-    atomic_rmw: Void,
-    cmpxchg_weak: Void,
-    cmpxchg_strong: Void,
+    atomic_rmw: AtomicWrite,
+    cmpxchg_weak: AtomicWrite,
+    cmpxchg_strong: AtomicWrite,
 
     // Shuffle operations
     shuffle_one: Void,
@@ -2929,6 +2943,21 @@ pub fn splatInitInternedValue(refinements: *Refinements, gid: Gid, ty: Type) voi
 pub fn splatInitGlobalTargets(refinements: *Refinements, gid: Gid, ty: Type) void {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "init_interned_targets")) Analysis.init_interned_targets(refinements, gid, ty);
+    }
+}
+
+/// Called after `splatInitInternedValue` for a constant that a function returns.
+fn splatInitInternedReturn(refinements: *Refinements, gid: Gid, ty: Type, ctx: *Context) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "init_interned_return")) Analysis.init_interned_return(refinements, gid, ty, ctx);
+    }
+}
+
+/// Called by Inst.cond_br for a branch that can't run (error.BranchCannotRun), when the other
+/// branch doesn't continue either. Without an error, the branch runs from `state`.
+pub fn splatBranchCannotRun(state: State, params: CondBr, other_branch_fails: bool) !void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "branch_cannot_run")) try Analysis.branch_cannot_run(state, params, other_branch_fails);
     }
 }
 

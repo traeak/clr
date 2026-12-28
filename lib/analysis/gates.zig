@@ -250,6 +250,11 @@ pub fn isArenaAllocator(fqn: []const u8) bool {
 // std.os.linux, or std.c in programs that link libc, whose functions are named "(extern)<name>".
 // =========================================================================
 
+/// Whether `fqn` is a C function, whose code CLR doesn't see.
+pub fn isExtern(fqn: []const u8) bool {
+    return std.mem.startsWith(u8, fqn, "(extern)");
+}
+
 /// Whether `fqn` is a syscall that returns a plain integer instead of an error union.
 pub fn isRawSyscall(fqn: []const u8) bool {
     return std.mem.startsWith(u8, fqn, "os.linux.") or std.mem.startsWith(u8, fqn, "(extern)");
