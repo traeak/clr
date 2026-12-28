@@ -3315,7 +3315,7 @@ pub fn splatMerge(
                             const pre_copy_len = refinements.list.items.len;
 
                             const copied_gid = if (Refinement.pointerTargetsExistInDestination(new_gid, branch.refinements, base_len))
-                                try Refinement.copyValuePreservingPointerTargets(new_gid, branch.refinements, refinements)
+                                try Refinement.copyValuePreservingPointerTargets(new_gid, branch.refinements, refinements, base_len)
                             else
                                 try Refinement.copyTo(
                                     src_ref,
@@ -3623,7 +3623,9 @@ fn mergeCandidates(
             var member = candidate;
             if (candidate.to >= base_len) {
                 // Created inside the branch, so it needs a counterpart here.
-                member.to = try Refinement.copyValuePreservingPointerTargets(candidate.to, branch.refinements, refinements);
+                // Candidates from early returns can point to what the callee made, which is newer than base_len.
+                const shared_len: Gid = if (only_preserved) @intCast(refinements.list.items.len) else base_len;
+                member.to = try Refinement.copyValuePreservingPointerTargets(candidate.to, branch.refinements, refinements, shared_len);
             }
             // Targets that predate the branches can be candidates of several of them.
             const known = for (members.items) |existing| {
@@ -3746,7 +3748,9 @@ fn mergeRefinementRecursive(
                     const source = first_branch.refinements.at(target).*;
                     try copied_from_branch.put(target, {});
                     try Refinement.collectReachableGids(source, first_branch.refinements, copied_from_branch);
-                    break :blk try Refinement.copyValuePreservingPointerTargets(target, first_branch.refinements, refinements);
+                    // Early returns can point to what the callee made, which is newer than base_len
+                    const shared_len: Gid = if (merge_tag == .early_return) @intCast(refinements.list.items.len) else base_len;
+                    break :blk try Refinement.copyValuePreservingPointerTargets(target, first_branch.refinements, refinements, shared_len);
                 };
                 refinements.at(orig_gid).pointer.info.to = copied_target;
                 return;
@@ -3844,7 +3848,7 @@ fn mergeRefinementRecursive(
                 try copied_from_branch.put(branch_inner, {});
                 try Refinement.collectReachableGids(src_ref, branch_ref, copied_from_branch);
                 const copied_gid = if (merge_tag == .early_return)
-                    try Refinement.copyValuePreservingPointerTargets(branch_inner, branch_ref, refinements)
+                    try Refinement.copyValuePreservingPointerTargets(branch_inner, branch_ref, refinements, @intCast(refinements.list.items.len))
                 else
                     try Refinement.copyTo(src_ref, branch_ref, refinements);
                 // Re-fetch the refinement after copyTo (may have reallocated)
@@ -3871,7 +3875,7 @@ fn mergeRefinementRecursive(
                 const src_ref = chosen.refinements.at(chosen.gid).*;
                 try copied_from_branch.put(chosen.gid, {});
                 try Refinement.collectReachableGids(src_ref, chosen.refinements, copied_from_branch);
-                const copied_gid = try Refinement.copyValuePreservingPointerTargets(chosen.gid, chosen.refinements, refinements);
+                const copied_gid = try Refinement.copyValuePreservingPointerTargets(chosen.gid, chosen.refinements, refinements, @intCast(refinements.list.items.len));
                 switch (refinements.at(orig_gid).*) {
                     .optional => |*o| o.to = copied_gid,
                     .errorunion => |*e| e.to = copied_gid,

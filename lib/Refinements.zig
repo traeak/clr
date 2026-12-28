@@ -387,7 +387,7 @@ pub const Refinement = union(enum) {
             .scalar => try dst_list.appendEntity(src),
             .allocator => try dst_list.appendEntity(src),
             .hashmap => |h| blk: {
-                const metadata_gid = try copyValuePreservingPointerTargets(h.metadata_gid, src_list, dst_list);
+                const metadata_gid = try copyValuePreservingPointerTargets(h.metadata_gid, src_list, dst_list, @intCast(dst_list.list.items.len));
                 const entries = try copyHashMapEntries(h.entries, src_list, dst_list);
                 var copied = h;
                 copied.analyte = try h.analyte.copy(dst_list.list.allocator);
@@ -426,6 +426,7 @@ pub const Refinement = union(enum) {
     /// This is intended for fixed slots like return_gid where the top-level GID must remain stable.
     pub fn copyToSlot(dst_gid: Gid, src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements) !void {
         const allocator = dst_list.list.allocator;
+        const shared_len: Gid = @intCast(dst_list.list.items.len);
         var copied_targets = std.AutoHashMap(Gid, Gid).init(allocator);
         defer copied_targets.deinit();
 
@@ -439,7 +440,7 @@ pub const Refinement = union(enum) {
             .scalar => src,
             .allocator => src,
             .hashmap => |h| blk: {
-                const metadata_gid = try copyValuePreservingPointerTargets(h.metadata_gid, src_list, dst_list);
+                const metadata_gid = try copyValuePreservingPointerTargets(h.metadata_gid, src_list, dst_list, @intCast(dst_list.list.items.len));
                 const entries = try copyHashMapEntries(h.entries, src_list, dst_list);
                 var copied = h;
                 copied.analyte = try h.analyte.copy(allocator);
@@ -461,7 +462,7 @@ pub const Refinement = union(enum) {
                 const copied_to = if (p.info.to < dst_list.list.items.len)
                     p.info.to
                 else
-                    try copyValuePreservingPointerTargetsMapped(p.info.to, src_list, dst_list, &copied_targets);
+                    try copyValuePreservingPointerTargetsMapped(p.info.to, src_list, dst_list, shared_len, &copied_targets);
                 const new_analyte = try p.analyte.copy(allocator);
                 var new_data = p;
                 new_data.analyte = new_analyte;
@@ -469,7 +470,7 @@ pub const Refinement = union(enum) {
                 break :blk .{ .pointer = new_data };
             },
             .pointer_union => |p| blk: {
-                const members = try copyPointerUnionMembers(p.members, src_list, dst_list, &copied_targets);
+                const members = try copyPointerUnionMembers(p.members, src_list, dst_list, shared_len, &copied_targets);
                 break :blk .{ .pointer_union = .{
                     .analyte = try p.analyte.copy(allocator),
                     .members = members,
@@ -479,7 +480,7 @@ pub const Refinement = union(enum) {
                 const copied_to = if (ref_tag == .recursive)
                     data.to
                 else
-                    try copyValuePreservingPointerTargetsMapped(data.to, src_list, dst_list, &copied_targets);
+                    try copyValuePreservingPointerTargetsMapped(data.to, src_list, dst_list, shared_len, &copied_targets);
                 if (copied_to >= dst_list.list.items.len) {
                     std.debug.panic("copyToSlot copied cross-table pointer target gid={d} missing from destination table", .{copied_to});
                 }
@@ -494,12 +495,12 @@ pub const Refinement = union(enum) {
                 for (data.fields, 0..) |field_opt, i| {
                     if (ref_tag == .@"union") {
                         if (field_opt) |field_gid| {
-                            new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_gid, src_list, dst_list, &copied_targets);
+                            new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_gid, src_list, dst_list, shared_len, &copied_targets);
                         } else {
                             new_fields[i] = null;
                         }
                     } else {
-                        new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_opt, src_list, dst_list, &copied_targets);
+                        new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_opt, src_list, dst_list, shared_len, &copied_targets);
                     }
                 }
                 var copied = data;
@@ -523,13 +524,16 @@ pub const Refinement = union(enum) {
         }
     }
 
-    pub fn copyValuePreservingPointerTargets(src_gid: Gid, noalias src_list: *Refinements, noalias dst_list: *Refinements) !Gid {
+    /// Copy a value to another table. What it points to is only copied if the tables don't share it:
+    /// `shared_len` is the length that both had when one was cloned from the other, so that a GID below
+    /// it is the same entity in both.
+    pub fn copyValuePreservingPointerTargets(src_gid: Gid, noalias src_list: *Refinements, noalias dst_list: *Refinements, shared_len: Gid) !Gid {
         var copied_targets = std.AutoHashMap(Gid, Gid).init(dst_list.list.allocator);
         defer copied_targets.deinit();
-        return copyValuePreservingPointerTargetsMapped(src_gid, src_list, dst_list, &copied_targets);
+        return copyValuePreservingPointerTargetsMapped(src_gid, src_list, dst_list, shared_len, &copied_targets);
     }
 
-    fn copyValuePreservingPointerTargetsMapped(src_gid: Gid, noalias src_list: *Refinements, noalias dst_list: *Refinements, copied_targets: *std.AutoHashMap(Gid, Gid)) !Gid {
+    fn copyValuePreservingPointerTargetsMapped(src_gid: Gid, noalias src_list: *Refinements, noalias dst_list: *Refinements, shared_len: Gid, copied_targets: *std.AutoHashMap(Gid, Gid)) !Gid {
         if (copied_targets.get(src_gid)) |copied_gid| return copied_gid;
 
         const src = src_list.at(src_gid).*;
@@ -539,8 +543,8 @@ pub const Refinement = union(enum) {
             .scalar => try dst_list.appendEntity(src),
             .allocator => try dst_list.appendEntity(src),
             .hashmap => |h| blk: {
-                const metadata_gid = try copyValuePreservingPointerTargetsMapped(h.metadata_gid, src_list, dst_list, copied_targets);
-                const entries = try copyHashMapEntriesMapped(h.entries, src_list, dst_list, copied_targets);
+                const metadata_gid = try copyValuePreservingPointerTargetsMapped(h.metadata_gid, src_list, dst_list, shared_len, copied_targets);
+                const entries = try copyHashMapEntriesMapped(h.entries, src_list, dst_list, shared_len, copied_targets);
                 var copied = h;
                 copied.analyte = try h.analyte.copy(allocator);
                 copied.metadata_gid = metadata_gid;
@@ -558,10 +562,10 @@ pub const Refinement = union(enum) {
                 } });
             },
             .pointer => |p| blk: {
-                const copied_to = if (p.info.to < dst_list.list.items.len)
+                const copied_to = if (p.info.to < shared_len)
                     p.info.to
                 else
-                    try copyValuePreservingPointerTargetsMapped(p.info.to, src_list, dst_list, copied_targets);
+                    try copyValuePreservingPointerTargetsMapped(p.info.to, src_list, dst_list, shared_len, copied_targets);
                 const new_analyte = try p.analyte.copy(allocator);
                 break :blk try dst_list.appendEntity(.{ .pointer = .{
                     .analyte = new_analyte,
@@ -574,7 +578,7 @@ pub const Refinement = union(enum) {
                 } });
             },
             .pointer_union => |p| blk: {
-                const members = try copyPointerUnionMembers(p.members, src_list, dst_list, copied_targets);
+                const members = try copyPointerUnionMembers(p.members, src_list, dst_list, shared_len, copied_targets);
                 break :blk try dst_list.appendEntity(.{ .pointer_union = .{
                     .analyte = try p.analyte.copy(allocator),
                     .members = members,
@@ -584,7 +588,7 @@ pub const Refinement = union(enum) {
                 const copied_to = if (ref_tag == .recursive)
                     data.to
                 else
-                    try copyValuePreservingPointerTargetsMapped(data.to, src_list, dst_list, copied_targets);
+                    try copyValuePreservingPointerTargetsMapped(data.to, src_list, dst_list, shared_len, copied_targets);
                 if (copied_to >= dst_list.list.items.len) {
                     std.debug.panic("copyToSlot copied cross-table target gid={d} missing from destination table", .{copied_to});
                 }
@@ -599,12 +603,12 @@ pub const Refinement = union(enum) {
                 for (data.fields, 0..) |field_opt, i| {
                     if (ref_tag == .@"union") {
                         if (field_opt) |field_gid| {
-                            new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_gid, src_list, dst_list, copied_targets);
+                            new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_gid, src_list, dst_list, shared_len, copied_targets);
                         } else {
                             new_fields[i] = null;
                         }
                     } else {
-                        new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_opt, src_list, dst_list, copied_targets);
+                        new_fields[i] = try copyValuePreservingPointerTargetsMapped(field_opt, src_list, dst_list, shared_len, copied_targets);
                     }
                 }
                 var copied = data;
@@ -689,7 +693,7 @@ pub const Refinement = union(enum) {
         const allocator = dst_list.list.allocator;
         var copied_targets = std.AutoHashMap(Gid, Gid).init(allocator);
         defer copied_targets.deinit();
-        const members = try copyPointerUnionMembers(src.pointer_union.members, src_list, dst_list, &copied_targets);
+        const members = try copyPointerUnionMembers(src.pointer_union.members, src_list, dst_list, @intCast(dst_list.list.items.len), &copied_targets);
         return dst_list.appendEntity(.{ .pointer_union = .{
             .analyte = try src.pointer_union.analyte.copy(allocator),
             .members = members,
@@ -700,6 +704,7 @@ pub const Refinement = union(enum) {
         members: []const PointerInfo,
         noalias src_list: *Refinements,
         noalias dst_list: *Refinements,
+        shared_len: Gid,
         copied_targets: *std.AutoHashMap(Gid, Gid),
     ) error{OutOfMemory}![]PointerInfo {
         const allocator = dst_list.list.allocator;
@@ -708,10 +713,10 @@ pub const Refinement = union(enum) {
 
         for (members, 0..) |member, i| {
             copied_members[i] = member;
-            copied_members[i].to = if (member.to < dst_list.list.items.len)
+            copied_members[i].to = if (member.to < shared_len)
                 member.to
             else
-                try copyValuePreservingPointerTargetsMapped(member.to, src_list, dst_list, copied_targets);
+                try copyValuePreservingPointerTargetsMapped(member.to, src_list, dst_list, shared_len, copied_targets);
         }
         return copied_members;
     }
@@ -723,21 +728,22 @@ pub const Refinement = union(enum) {
     ) error{OutOfMemory}![]HashMapRef.Entry {
         var copied_targets = std.AutoHashMap(Gid, Gid).init(dst_list.list.allocator);
         defer copied_targets.deinit();
-        return copyHashMapEntriesMapped(entries, src_list, dst_list, &copied_targets);
+        return copyHashMapEntriesMapped(entries, src_list, dst_list, @intCast(dst_list.list.items.len), &copied_targets);
     }
 
     fn copyHashMapEntriesMapped(
         entries: []const HashMapRef.Entry,
         noalias src_list: *Refinements,
         noalias dst_list: *Refinements,
+        shared_len: Gid,
         copied_targets: *std.AutoHashMap(Gid, Gid),
     ) error{OutOfMemory}![]HashMapRef.Entry {
         const copied_entries = try dst_list.list.allocator.alloc(HashMapRef.Entry, entries.len);
         errdefer dst_list.list.allocator.free(copied_entries);
         for (entries, 0..) |entry, i| {
             copied_entries[i] = .{
-                .key = try copyValuePreservingPointerTargetsMapped(entry.key, src_list, dst_list, copied_targets),
-                .value = try copyValuePreservingPointerTargetsMapped(entry.value, src_list, dst_list, copied_targets),
+                .key = try copyValuePreservingPointerTargetsMapped(entry.key, src_list, dst_list, shared_len, copied_targets),
+                .value = try copyValuePreservingPointerTargetsMapped(entry.value, src_list, dst_list, shared_len, copied_targets),
             };
         }
         return copied_entries;
@@ -1544,6 +1550,28 @@ fn hashAnalyte(analyte: Analyte, hasher: *std.hash.Wyhash) void {
     analyte.hash(hasher);
 }
 
+test "copyValuePreservingPointerTargets doesn't take an unrelated entity for the pointer target" {
+    const allocator = std.testing.allocator;
+    var dst = Refinements.init(allocator);
+    defer dst.deinit();
+    const shared_gid = try dst.appendEntity(.{ .scalar = .{} });
+    const shared_len: Gid = @intCast(dst.list.items.len);
+    var src = try dst.clone(allocator);
+    defer src.deinit();
+
+    // The same GID names a different entity in each table
+    _ = try dst.appendEntity(.{ .void = {} });
+    const target_gid = try src.appendEntity(.{ .scalar = .{ .multiplicity = .region } });
+    const ptr_gid = try src.appendEntity(.{ .pointer = .{ .info = .{ .to = target_gid } } });
+    const shared_ptr_gid = try src.appendEntity(.{ .pointer = .{ .info = .{ .to = shared_gid } } });
+
+    const copied_gid = try Refinement.copyValuePreservingPointerTargets(ptr_gid, &src, &dst, shared_len);
+    try std.testing.expect(dst.at(dst.at(copied_gid).pointer.info.to).* == .scalar);
+
+    const copied_shared_gid = try Refinement.copyValuePreservingPointerTargets(shared_ptr_gid, &src, &dst, shared_len);
+    try std.testing.expectEqual(shared_gid, dst.at(copied_shared_gid).pointer.info.to);
+}
+
 test "copyValuePreservingPointerTargets imports missing pointer target" {
     const allocator = std.testing.allocator;
     var src = Refinements.init(allocator);
@@ -1561,7 +1589,7 @@ test "copyValuePreservingPointerTargets imports missing pointer target" {
         .to = branch_ptr_gid,
     } });
 
-    const copied_optional_gid = try Refinement.copyValuePreservingPointerTargets(branch_optional_gid, &src, &dst);
+    const copied_optional_gid = try Refinement.copyValuePreservingPointerTargets(branch_optional_gid, &src, &dst, 0);
     const copied_optional = dst.at(copied_optional_gid);
     try std.testing.expect(copied_optional.* == .optional);
     const copied_ptr_gid = copied_optional.optional.to;
@@ -1721,7 +1749,7 @@ test "copies of a struct keep whether an iterator yielded its entries" {
     defer dst.deinit();
     const copied = try Refinement.copyTo(src.at(src_gid).*, &src, &dst);
     try std.testing.expect(dst.at(copied).@"struct".iteration == .repeated);
-    const preserved = try Refinement.copyValuePreservingPointerTargets(src_gid, &src, &dst);
+    const preserved = try Refinement.copyValuePreservingPointerTargets(src_gid, &src, &dst, 0);
     try std.testing.expect(dst.at(preserved).@"struct".iteration == .repeated);
 
     const slot = try dst.appendEntity(.void);
