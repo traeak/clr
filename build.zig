@@ -5,7 +5,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // Get the zig compiler dependency and its exposed compiler_api module
-    const zig_dep = b.dependency("zig_compiler", .{});
+    // The plugin shares types with the compiler that loads it, so both must be built in the same mode.
+    const zig_dep = b.dependency("zig_compiler", .{ .target = target, .optimize = optimize });
     const compiler_mod = zig_dep.module("compiler_api");
 
     // Build clr as a shared library that can be dynamically loaded by the zig compiler
@@ -40,6 +41,9 @@ pub fn build(b: *std.Build) void {
         }),
         .zig_lib_dir = b.path("zig/lib"),
     });
+
+    // Lets a test check that every AIR tag is translated to a tag the runtime library implements.
+    lib_tests.root_module.addAnonymousImport("lib_tag_source", .{ .root_source_file = b.path("lib/tag.zig") });
 
     const run_lib_tests = b.addRunArtifact(lib_tests);
     const test_step = b.step("test", "Run unit tests");

@@ -442,3 +442,79 @@ test "aggregate_init incorporates variant_safety state from source elements" {
     try std.testing.expect(vs.active_metas[0] != null); // variant 0 active
     try std.testing.expect(vs.active_metas[1] == null); // variant 1 not active
 }
+
+test "narrowing a whole undefined union leaves the field undefined until it is stored" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    ctx.meta = .{ .function = "test_func", .file = "test.zig", .line = 7, .column = 5 };
+
+    const union_ty: tag.Type = .{ .@"union" = &.{ .type_id = 1, .variants = &.{ .{ .scalar = .{} }, .{ .scalar = .{} } } } };
+    var results: [6]Inst = @splat(.{});
+    const state = fullTestState(&ctx, &results, &refinements);
+
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = union_ty } });
+    try Inst.apply(state, 1, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .undefined = .{ .to = &union_ty } } } } } });
+    ctx.meta.line = 9;
+    try Inst.apply(state, 2, .{ .load = .{ .ptr = .{ .inst = 0 } } });
+    try Inst.apply(state, 5, .{ .cond_br = .{
+        .branch = true,
+        .condition_idx = 3,
+        .union_tag = .{ .union_inst = 2, .field_index = 0, .field_type = .{ .scalar = .{} } },
+    } });
+    try Inst.apply(state, 3, .{ .struct_field_ptr = .{ .base = .{ .inst = 0 }, .field_index = 0, .ty = .{ .pointer = .{ .to = &.{ .scalar = .{} } } } } });
+    try std.testing.expectError(error.UseBeforeAssign, Inst.apply(state, 4, .{ .load = .{ .ptr = .{ .inst = 3 } } }));
+
+    // The location is where the union was set to undefined
+    const field_gid = refinements.at(results[3].refinement.?).pointer.info.to;
+    try std.testing.expectEqual(@as(u32, 7), refinements.at(field_gid).scalar.analyte.undefined_safety.?.undefined.meta.line);
+
+    try Inst.apply(state, 1, .{ .store = .{ .ptr = .{ .inst = 3 }, .src = .{ .interned = .{ .ip_idx = 2, .ty = .{ .scalar = .{} } } } } });
+    try Inst.apply(state, 4, .{ .load = .{ .ptr = .{ .inst = 3 } } });
+}
+
+test "store of a union value copies its active variant and fields" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    ctx.meta = .{ .function = "test_func", .file = "test.zig", .line = 1, .column = 1 };
+
+    const union_ty: tag.Type = .{ .@"union" = &.{ .type_id = 1, .variants = &.{ .{ .pointer = .{ .to = &.{ .scalar = .{} } } }, .{ .scalar = .{} } } } };
+    var results: [5]Inst = @splat(.{});
+    const state = fullTestState(&ctx, &results, &refinements);
+
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 1, .{ .union_init = .{ .field_index = 0, .init = .{ .inst = 0 }, .ty = union_ty, .type_id = 1 } });
+    try Inst.apply(state, 2, .{ .alloc = .{ .ty = union_ty } });
+    try Inst.apply(state, 3, .{ .store = .{ .ptr = .{ .inst = 2 }, .src = .{ .inst = 1 } } });
+
+    const target_gid = refinements.at(results[0].refinement.?).pointer.info.to;
+    const dest = refinements.at(refinements.at(results[2].refinement.?).pointer.info.to).@"union";
+    try std.testing.expect(dest.analyte.variant_safety.?.active_metas[0] != null);
+    try std.testing.expect(dest.analyte.variant_safety.?.active_metas[1] == null);
+    try std.testing.expectEqual(target_gid, refinements.at(dest.fields[0].?).pointer.info.to);
+    try std.testing.expect(dest.fields[1] == null);
+}
+
+test "a field of a global union that was never assigned is undefined, not inactive" {
+    var ctx, var no_globals = initTest();
+    defer ctx.deinit();
+    defer no_globals.deinit();
+    const union_type: tag.Type = .{ .@"union" = &.{ .type_id = 1, .variants = &.{ .{ .scalar = .{} }, .{ .scalar = .{} } } } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .undefined = .{ .to = &union_type } }, .loc = .{ .line = 7 } },
+    };
+    var refinements = Refinements.initWithGlobals(std.testing.allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+
+    var results: [1]Inst = @splat(.{});
+    const state = fullTestState(&ctx, &results, &refinements);
+    try Inst.apply(state, 0, .{ .struct_field_ptr = .{
+        .base = .{ .interned = .{ .ip_idx = 1, .ty = .{ .pointer = .{ .to = &union_type } } } },
+        .field_index = 0,
+        .ty = .{ .pointer = .{ .to = &.{ .scalar = .{} } } },
+    } });
+
+    const field = refinements.at(refinements.at(results[0].refinement.?).pointer.info.to);
+    try std.testing.expectEqual(7, field.scalar.analyte.undefined_safety.?.undefined.meta.line);
+}

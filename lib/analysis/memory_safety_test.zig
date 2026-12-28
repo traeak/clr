@@ -406,7 +406,7 @@ test "call intercepts HashMap Metadata mutator" {
         0,
         .{ .void = {} },
         &.{},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).Metadata.fill",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).Metadata.fill",
     );
 
     try std.testing.expect(intercepted);
@@ -458,7 +458,7 @@ test "call intercepts HashMap keys accessor with metadata-backed pointer view" {
         1,
         .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } },
         &.{.{ .inst = 0 }},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).keys",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).keys",
     );
 
     try std.testing.expect(intercepted);
@@ -487,7 +487,7 @@ test "call intercepts HashMap keys accessor with metadata-backed pointer view" {
         1,
         .{ .@"struct" = &.{ .type_id = 300, .fields = &.{} } },
         &.{.{ .inst = 0 }},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).valueIterator",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).valueIterator",
     );
 
     try std.testing.expect(iterator_intercepted);
@@ -511,7 +511,7 @@ test "call intercepts HashMap capacity-assume mutator" {
         0,
         .{ .void = {} },
         &.{},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).putAssumeCapacityNoClobberContext",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).putAssumeCapacityNoClobberContext",
     );
 
     try std.testing.expect(intercepted);
@@ -604,7 +604,7 @@ test "privileged HashMap iterator preserves map and entry slot identity" {
         2,
         entry_type,
         &.{.{ .inst = 1 }},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).Iterator.next",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).Iterator.next",
     ));
     const entry = refinements.at(refinements.at(entry_gid).optional.to).@"struct";
     const returned_key_gid = refinements.at(entry.fields[0]).pointer.info.to;
@@ -788,7 +788,7 @@ test "call intercepts HashMap deallocate and frees metadata allocation" {
         1,
         .{ .void = {} },
         &.{ .{ .inst = 0 }, .{ .inst = 0 } },
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).deallocate",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).deallocate",
     );
 
     try std.testing.expect(intercepted);
@@ -2837,7 +2837,7 @@ fn iterateFreeing(comptime entry_iterator: bool, freed_before: bool, targets: []
     var results: [4]Inst = @splat(.{});
     results[0].refinement = map_gid;
     const state = testState(&ctx, &results, &refinements);
-    const prefix = "hash_map.HashMapUnmanaged(u8,*u8,hash_map.AutoContext(u8),80).";
+    const prefix = "hash_map.Custom(u8,*u8,hash_map.AutoContext(u8),80).";
     try Inst.call(state, 1, null, iterator_type, &.{.{ .inst = 0 }}, prefix ++ if (entry_iterator) "iterator" else "valueIterator");
 
     var freed_targets: [2]usize = .{ 0, 0 };
@@ -2962,4 +2962,81 @@ test "null result of the first hashmap next marks the iterator as skipped" {
         try MemorySafety.cond_br(testState(&ctx, &results, &refinements), 0, .{ .branch = case.branch, .condition_idx = 1 });
         try std.testing.expectEqual(case.expected, std.meta.activeTag(refinements.at(iterator_gid).@"struct".iteration));
     }
+}
+
+fn expectInternedElements(_: *Context, refinements: *Refinements, return_gid: Gid, args: []const Gid) anyerror!Gid {
+    const elements = refinements.at(refinements.at(args[0]).pointer.info.to);
+    try std.testing.expect(elements.scalar.analyte.memory_safety.? == .interned);
+    return return_gid;
+}
+
+test "the elements of a constant slice that is passed to a function are interned" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [1]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try Inst.call(state, 0, expectInternedElements, .{ .scalar = .{} }, &.{
+        .{ .interned = .{ .ip_idx = 1, .ty = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } } } },
+    }, "test.readsSlice");
+}
+
+test "the elements of a constant slice that a function returns are interned" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [1]Inst = @splat(.{});
+    var state = testState(&ctx, &results, &refinements);
+    const slice_type: tag.Type = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } };
+    state.return_gid = try refinements.appendEntity(try tag.typeToRefinement(slice_type, &refinements));
+    tag.splatInitCallReturnSlot(&refinements, state.return_gid, &ctx);
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
+    defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
+    state.early_returns = &early_returns;
+
+    try Inst.apply(state, 0, .{ .ret_safe = .{ .src = .{ .interned = .{ .ip_idx = 1, .ty = slice_type } } } });
+
+    const returned = early_returns.items[0].refinements;
+    const elements = returned.at(returned.at(state.return_gid).pointer.info.to);
+    try std.testing.expect(elements.scalar.analyte.memory_safety.? == .interned);
+}
+
+test "slices nested in a constant point to interned elements" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const slice: tag.Type = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } };
+    const types = [_]tag.Type{
+        .{ .pointer = .{ .to = &slice } },
+        .{ .optional = .{ .to = &slice } },
+        .{ .@"struct" = &.{ .type_id = 1, .fields = &.{slice} } },
+    };
+    for (types) |ty| {
+        const gid = try refinements.appendEntity(try tag.typeToRefinement(ty, &refinements));
+        tag.splatInitInternedValue(&refinements, gid, ty);
+        const slice_gid = switch (refinements.at(gid).*) {
+            .pointer => |p| p.info.to,
+            .optional => |o| o.to,
+            .@"struct" => |s| s.fields[0],
+            else => unreachable, // only the types above
+        };
+        const elements = refinements.at(refinements.at(slice_gid).pointer.info.to);
+        try std.testing.expect(elements.scalar.analyte.memory_safety.? == .interned);
+    }
+}
+
+test "the payload that a constant null doesn't have stays unassigned" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const ty: tag.Type = .{ .null = .{ .to = &.{ .pointer = .{ .to = &.{ .scalar = .{} } } } } };
+    const gid = try refinements.appendEntity(try tag.typeToRefinement(ty, &refinements));
+    tag.splatInitInternedValue(&refinements, gid, ty);
+
+    const payload = refinements.at(refinements.at(gid).optional.to);
+    try std.testing.expect(refinements.at(payload.pointer.info.to).scalar.analyte.memory_safety.? == .placeholder);
 }

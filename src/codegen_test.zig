@@ -55,8 +55,11 @@ const dummy_ip: *const InternPool = @ptrFromInt(0x1000);
 
 const clr = @import("clr.zig");
 
+/// Placeholder for tests that don't look at the instruction's type.
+const no_type: @FieldType(@FieldType(Data, "ty_op"), "ty") = .{ .ip_index = .none };
+
 // Empty field map for tests that don't need field mappings
-var empty_field_map = clr.FieldHashMap{};
+var empty_field_map: clr.FieldHashMap = .empty;
 
 /// Create a test FnInfo with default/test values
 fn testFnInfo(
@@ -98,7 +101,7 @@ test "instLine for dbg_stmt" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const datum: Data = .{ .dbg_stmt = .{ .line = 10, .column = 5 } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
@@ -114,9 +117,9 @@ test "instLine for arg" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
-    const datum: Data = .{ .arg = .{ .ty = .none, .zir_param_index = 0 } };
+    const datum: Data = .{ .arg = .{ .ty = no_type, .zir_param_index = 0 } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{"test_param"});
     const result = codegen._instLine(&info, .arg, datum, 0, null);
 
@@ -135,7 +138,7 @@ test "instLine for arg with sequential zir_param_index uses arg counter" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const param_names = &[_][]const u8{ "a", "b", "c" };
     var arg_counter: u32 = 0;
@@ -143,17 +146,17 @@ test "instLine for arg with sequential zir_param_index uses arg counter" {
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, param_names);
 
     // First arg: zir_param_index=0, should become args[0]
-    const datum0: Data = .{ .arg = .{ .ty = .none, .zir_param_index = 0 } };
+    const datum0: Data = .{ .arg = .{ .ty = no_type, .zir_param_index = 0 } };
     const result0 = codegen._instLine(&info, .arg, datum0, 0, &arg_counter);
     try std.testing.expect(std.mem.startsWith(u8, result0, "    try Inst.apply(state, 0, .{ .arg = .{ .value = args[0], .name_id = "));
 
     // Second arg: zir_param_index=1, should become args[1]
-    const datum1: Data = .{ .arg = .{ .ty = .none, .zir_param_index = 1 } };
+    const datum1: Data = .{ .arg = .{ .ty = no_type, .zir_param_index = 1 } };
     const result1 = codegen._instLine(&info, .arg, datum1, 1, &arg_counter);
     try std.testing.expect(std.mem.startsWith(u8, result1, "    try Inst.apply(state, 1, .{ .arg = .{ .value = args[1], .name_id = "));
 
     // Third arg: zir_param_index=2, should become args[2]
-    const datum2: Data = .{ .arg = .{ .ty = .none, .zir_param_index = 2 } };
+    const datum2: Data = .{ .arg = .{ .ty = no_type, .zir_param_index = 2 } };
     const result2 = codegen._instLine(&info, .arg, datum2, 2, &arg_counter);
     try std.testing.expect(std.mem.startsWith(u8, result2, "    try Inst.apply(state, 2, .{ .arg = .{ .value = args[2], .name_id = "));
 
@@ -175,7 +178,7 @@ test "instLine for arg with non-sequential zir_param_index uses sequential arg c
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     // Simulate 3 runtime args with zir_param_index 0, 2, 3 (gap at 1 = comptime param)
     const param_names = &[_][]const u8{ "self", "comptime_skip", "byte_count", "return_address" };
@@ -184,17 +187,17 @@ test "instLine for arg with non-sequential zir_param_index uses sequential arg c
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, param_names);
 
     // First arg: zir_param_index=0, should become args[0]
-    const datum0: Data = .{ .arg = .{ .ty = .none, .zir_param_index = 0 } };
+    const datum0: Data = .{ .arg = .{ .ty = no_type, .zir_param_index = 0 } };
     const result0 = codegen._instLine(&info, .arg, datum0, 0, &arg_counter);
     try std.testing.expect(std.mem.startsWith(u8, result0, "    try Inst.apply(state, 0, .{ .arg = .{ .value = args[0], .name_id = "));
 
     // Second arg: zir_param_index=2 (skipped 1), should become args[1]
-    const datum1: Data = .{ .arg = .{ .ty = .none, .zir_param_index = 2 } };
+    const datum1: Data = .{ .arg = .{ .ty = no_type, .zir_param_index = 2 } };
     const result1 = codegen._instLine(&info, .arg, datum1, 1, &arg_counter);
     try std.testing.expect(std.mem.startsWith(u8, result1, "    try Inst.apply(state, 1, .{ .arg = .{ .value = args[1], .name_id = "));
 
     // Third arg: zir_param_index=3, should become args[2]
-    const datum2: Data = .{ .arg = .{ .ty = .none, .zir_param_index = 3 } };
+    const datum2: Data = .{ .arg = .{ .ty = no_type, .zir_param_index = 3 } };
     const result2 = codegen._instLine(&info, .arg, datum2, 2, &arg_counter);
     try std.testing.expect(std.mem.startsWith(u8, result2, "    try Inst.apply(state, 2, .{ .arg = .{ .value = args[2], .name_id = "));
 
@@ -214,7 +217,7 @@ test "instLine for ret_safe with source" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 5) | (1 << 31));
@@ -232,7 +235,7 @@ test "instLine for alloc" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     // alloc uses datum.ty which is a pointer type - use well-known manyptr_u8_type
     const datum: Data = .{ .ty = .{ .ip_index = .manyptr_u8_type } };
@@ -249,7 +252,7 @@ test "instLine for store" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const ptr_ref: Ref = @enumFromInt(@as(u32, 3) | (1 << 31));
@@ -268,11 +271,11 @@ test "instLine for load" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 5) | (1 << 31));
-    const datum: Data = .{ .ty_op = .{ .ty = .u8_type, .operand = operand_ref } };
+    const datum: Data = .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = operand_ref } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .load, datum, 0, null);
 
@@ -286,7 +289,7 @@ test "generateFunction produces complete function" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const tags: []const Tag = &.{ .alloc, .dbg_stmt, .load, .ret_safe };
@@ -295,7 +298,7 @@ test "generateFunction produces complete function" {
     const data: []const Data = &.{
         .{ .ty = .{ .ip_index = .manyptr_u8_type } }, // alloc needs pointer type
         .{ .dbg_stmt = .{ .line = 1, .column = 3 } },
-        .{ .ty_op = .{ .ty = .u8_type, .operand = load_ref } },
+        .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = load_ref } },
         .{ .un_op = ret_ref },
     };
     // extra array format: extra[0] = block_index, extra[block_index] = body_len,
@@ -405,7 +408,7 @@ test "emitGetName generates switch for name mappings" {
     initTestAllocator();
     defer deinitTestAllocator();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     name_map.put(clr_allocator.allocator(), 1, "foo") catch unreachable;
 
     const result = codegen.emitGetName(&name_map);
@@ -426,7 +429,7 @@ test "emitGetName generates default function for empty map" {
     initTestAllocator();
     defer deinitTestAllocator();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     const result = codegen.emitGetName(&name_map);
 
     const expected =
@@ -444,7 +447,7 @@ test "emitGetFieldId generates array lookup for field mappings" {
     initTestAllocator();
     defer deinitTestAllocator();
 
-    var field_map = clr.FieldHashMap{};
+    var field_map: clr.FieldHashMap = .empty;
     // Type 100 has fields 0 -> name 5, 1 -> name 6
     field_map.put(clr_allocator.allocator(), .{ .type_id = 100, .field_index = 0 }, 5) catch unreachable;
     field_map.put(clr_allocator.allocator(), .{ .type_id = 100, .field_index = 1 }, 6) catch unreachable;
@@ -468,7 +471,7 @@ test "emitGetFieldId generates default function for empty map" {
     initTestAllocator();
     defer deinitTestAllocator();
 
-    var field_map = clr.FieldHashMap{};
+    var field_map: clr.FieldHashMap = .empty;
     const result = codegen.emitGetFieldId(&field_map);
 
     const expected =
@@ -516,10 +519,10 @@ test "isAllocatorDestroyFqn matches Allocator.destroy patterns" {
 }
 
 test "isHashMapHeaderFqn matches HashMapUnmanaged.header patterns" {
-    try std.testing.expect(codegen.isHashMapHeaderFqn("hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).header"));
-    try std.testing.expect(codegen.isHashMapHeaderFqn("std.hash_map.HashMapUnmanaged([]const u8,u32,hash_map.StringContext,80).header"));
-    try std.testing.expect(!codegen.isHashMapHeaderFqn("hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).capacity"));
-    try std.testing.expect(!codegen.isHashMapHeaderFqn("my.HashMapUnmanaged(u32,u32).header"));
+    try std.testing.expect(codegen.isHashMapHeaderFqn("hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).header"));
+    try std.testing.expect(codegen.isHashMapHeaderFqn("std.hash_map.Custom([]const u8,u32,hash_map.StringContext,80).header"));
+    try std.testing.expect(!codegen.isHashMapHeaderFqn("hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).capacity"));
+    try std.testing.expect(!codegen.isHashMapHeaderFqn("array_hash_map.Custom(u32,u32,array_hash_map.AutoContext(u32),false).header"));
 }
 
 test "instLine for br with block and operand" {
@@ -529,7 +532,7 @@ test "instLine for br with block and operand" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     // br: block_inst = 3, operand = inst 8
     // Ref encoding: high bit set = instruction index, lower 31 bits = index
@@ -548,20 +551,20 @@ test "instLine for br with block and operand" {
 // TransferOp Tests (bitcast, unwrap_errunion_payload, optional_payload)
 // =============================================================================
 
-test "instLine for bitcast" {
+test "instLine for bit_cast" {
     initTestAllocator();
     defer deinitTestAllocator();
 
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 7) | (1 << 31));
-    const datum: Data = .{ .ty_op = .{ .ty = .none, .operand = operand_ref } };
+    const datum: Data = .{ .ty_op = .{ .ty = no_type, .operand = operand_ref } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
-    const result = codegen._instLine(&info, .bitcast, datum, 0, null);
+    const result = codegen._instLine(&info, .bit_cast, datum, 0, null);
 
     try std.testing.expectEqualStrings("    try Inst.apply(state, 0, .{ .bitcast = .{ .src = .{ .inst = 7 }, .ty = .{ .scalar = .{} } } });\n", result);
 }
@@ -573,11 +576,11 @@ test "instLine for unwrap_errunion_payload" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 4) | (1 << 31));
-    const datum: Data = .{ .ty_op = .{ .ty = .none, .operand = operand_ref } };
+    const datum: Data = .{ .ty_op = .{ .ty = no_type, .operand = operand_ref } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .unwrap_errunion_payload, datum, 5, null);
 
@@ -591,11 +594,11 @@ test "instLine for optional_payload" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 3) | (1 << 31));
-    const datum: Data = .{ .ty_op = .{ .ty = .none, .operand = operand_ref } };
+    const datum: Data = .{ .ty_op = .{ .ty = no_type, .operand = operand_ref } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .optional_payload, datum, 6, null);
 
@@ -612,7 +615,7 @@ fn makeExtraWithString(comptime s: []const u8) []const u32 {
     const word_count = (len_with_null + 3) / 4;
     // Use comptime to create a static array
     const result = comptime blk: {
-        var arr: [word_count]u32 = [_]u32{0} ** word_count;
+        var arr: [word_count]u32 = @splat(0);
         const bytes: [*]u8 = @ptrCast(&arr);
         @memcpy(bytes[0..s.len], s);
         // bytes[s.len] is already 0 from zero-init
@@ -628,7 +631,7 @@ test "instLine for dbg_var_ptr" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 2) | (1 << 31));
@@ -650,7 +653,7 @@ test "instLine for dbg_var_val emits noop" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 5) | (1 << 31));
@@ -671,7 +674,7 @@ test "instLine for dbg_arg_inline" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 1) | (1 << 31));
@@ -700,7 +703,7 @@ test "instLine for unreach" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const datum: Data = .{ .no_op = {} };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
@@ -716,7 +719,7 @@ test "instLine for bit_and (BinOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const datum: Data = .{ .bin_op = .{ .lhs = .none, .rhs = .none } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
@@ -732,7 +735,7 @@ test "instLine for cmp_eq (BinOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const datum: Data = .{ .bin_op = .{ .lhs = .none, .rhs = .none } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
@@ -748,7 +751,7 @@ test "instLine for cmp_gt (BinOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const datum: Data = .{ .bin_op = .{ .lhs = .none, .rhs = .none } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
@@ -764,7 +767,7 @@ test "instLine for cmp_lte (BinOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const datum: Data = .{ .bin_op = .{ .lhs = .none, .rhs = .none } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
@@ -780,9 +783,9 @@ test "instLine for ctz (UnOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
-    const datum: Data = .{ .ty_op = .{ .ty = .none, .operand = .none } };
+    const datum: Data = .{ .ty_op = .{ .ty = no_type, .operand = .none } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .ctz, datum, 2, null);
 
@@ -796,7 +799,7 @@ test "instLine for sub (BinOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const datum: Data = .{ .bin_op = .{ .lhs = .none, .rhs = .none } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
@@ -812,7 +815,7 @@ test "instLine for is_non_err" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 5) | (1 << 31));
@@ -830,9 +833,9 @@ test "instLine for unwrap_errunion_err (UnOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
-    const datum: Data = .{ .ty_op = .{ .ty = .none, .operand = .none } };
+    const datum: Data = .{ .ty_op = .{ .ty = no_type, .operand = .none } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .unwrap_errunion_err, datum, 8, null);
 
@@ -846,7 +849,7 @@ test "instLine for add_with_overflow (OverflowOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     // OverflowOp uses ty_pl where payload points to Bin in extra (lhs, rhs refs)
     // Create refs for lhs (inst 3) and rhs (inst 4)
@@ -855,7 +858,7 @@ test "instLine for add_with_overflow (OverflowOp)" {
     const rhs_ref: Ref = @enumFromInt(@as(u32, 4) | (1 << 31)); // inst 4
     const extra: []const u32 = &.{ @intFromEnum(lhs_ref), @intFromEnum(rhs_ref) };
 
-    const datum: Data = .{ .ty_pl = .{ .ty = .none, .payload = 0 } };
+    const datum: Data = .{ .ty_pl = .{ .ty = no_type, .payload = 0 } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, extra, &.{});
     const result = codegen._instLine(&info, .add_with_overflow, datum, 9, null);
 
@@ -869,7 +872,7 @@ test "instLine for sub_with_overflow (OverflowOp)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     // OverflowOp uses ty_pl where payload points to Bin in extra (lhs, rhs refs)
     const Ref = Air.Inst.Ref;
@@ -877,7 +880,7 @@ test "instLine for sub_with_overflow (OverflowOp)" {
     const rhs_ref: Ref = @enumFromInt(@as(u32, 6) | (1 << 31)); // inst 6
     const extra: []const u32 = &.{ @intFromEnum(lhs_ref), @intFromEnum(rhs_ref) };
 
-    const datum: Data = .{ .ty_pl = .{ .ty = .none, .payload = 0 } };
+    const datum: Data = .{ .ty_pl = .{ .ty = no_type, .payload = 0 } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, extra, &.{});
     const result = codegen._instLine(&info, .sub_with_overflow, datum, 10, null);
 
@@ -895,7 +898,7 @@ test "instLine for is_non_null" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 4) | (1 << 31));
@@ -913,7 +916,7 @@ test "instLine for is_null" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 3) | (1 << 31));
@@ -935,7 +938,7 @@ test "instLine for ret_load" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const ptr_ref: Ref = @enumFromInt(@as(u32, 0) | (1 << 31));
@@ -957,13 +960,13 @@ test "instLine for struct_field_ptr_index_0" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const base_ref: Ref = @enumFromInt(@as(u32, 2) | (1 << 31));
     // struct_field_ptr uses ty_op: ty is result type (pointer to field), operand is base
     // Use .u8_type for a valid type reference
-    const datum: Data = .{ .ty_op = .{ .ty = .u8_type, .operand = base_ref } };
+    const datum: Data = .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = base_ref } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .struct_field_ptr_index_0, datum, 3, null);
 
@@ -977,12 +980,12 @@ test "instLine for struct_field_ptr_index_1" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const base_ref: Ref = @enumFromInt(@as(u32, 1) | (1 << 31));
     // Use .u8_type for a valid type reference
-    const datum: Data = .{ .ty_op = .{ .ty = .u8_type, .operand = base_ref } };
+    const datum: Data = .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = base_ref } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .struct_field_ptr_index_1, datum, 4, null);
 
@@ -996,11 +999,11 @@ test "instLine for get_union_tag" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const operand_ref: Ref = @enumFromInt(@as(u32, 5) | (1 << 31));
-    const datum: Data = .{ .ty_op = .{ .ty = .none, .operand = operand_ref } };
+    const datum: Data = .{ .ty_op = .{ .ty = no_type, .operand = operand_ref } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .get_union_tag, datum, 6, null);
 
@@ -1014,10 +1017,10 @@ test "instLine for block" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     // block uses ty_pl: ty is the block's result type
-    const datum: Data = .{ .ty_pl = .{ .ty = .void_type, .payload = 0 } };
+    const datum: Data = .{ .ty_pl = .{ .ty = .fromInterned(.void_type), .payload = 0 } };
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .block, datum, 2, null);
 
@@ -1031,7 +1034,7 @@ test "instLine for store (same as store)" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
     const ptr_ref: Ref = @enumFromInt(@as(u32, 1) | (1 << 31));
@@ -1071,7 +1074,7 @@ test "generateFunction with simple cond_br block" {
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     const Ref = Air.Inst.Ref;
 
@@ -1098,13 +1101,13 @@ test "generateFunction with simple cond_br block" {
     const data: []const Data = &.{
         .{ .ty = .{ .ip_index = .manyptr_u8_type } }, // 0: alloc
         .{ .bin_op = .{ .lhs = ref_0, .rhs = .undef } }, // 1: store undef to x
-        .{ .ty_pl = .{ .ty = .none, .payload = 7 } }, // 2: block (payload=7 points to block body in extra)
-        .{ .ty_op = .{ .ty = .u8_type, .operand = .none } }, // 3: load condition
+        .{ .ty_pl = .{ .ty = no_type, .payload = 7 } }, // 2: block (payload=7 points to block body in extra)
+        .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = .none } }, // 3: load condition
         .{ .bin_op = .{ .lhs = ref_0, .rhs = ref_3 } }, // 4: store to x (then)
         .{ .br = .{ .block_inst = @enumFromInt(2), .operand = .none } }, // 5: br block
         .{ .br = .{ .block_inst = @enumFromInt(2), .operand = .none } }, // 6: br block
         .{ .pl_op = .{ .operand = ref_3, .payload = 10 } }, // 7: cond_br (payload=10 points to extra[10])
-        .{ .ty_op = .{ .ty = .u8_type, .operand = ref_0 } }, // 8: load x
+        .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = ref_0 } }, // 8: load x
         .{ .un_op = ref_8 }, // 9: ret_safe
     };
 
@@ -1175,7 +1178,7 @@ test "generateFunction with simple cond_br block" {
         \\    const state = State{ .ctx = ctx, .results = results, .refinements = refinements, .return_gid = return_gid, .base_gid = base_gid, .early_returns = &early_returns };
         \\
         \\    try Inst.apply(state, 0, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
-        \\    try Inst.apply(state, 1, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .interned = .{ .ip_idx = 104, .ty = .{ .undefined = .{ .to = &.{ .scalar = .{} } } } } } } });
+        \\    try Inst.apply(state, 1, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .interned = .{ .ip_idx = 108, .ty = .{ .undefined = .{ .to = &.{ .scalar = .{} } } } } } } });
         \\    try Inst.apply(state, 2, .{ .block = .{ .ty = .{ .void = {} } } });
         \\    try Inst.apply(state, 3, .{ .load = .{ .ptr = .{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} } } } } });
         \\    try Inst.apply(state, 4, .{ .noop = .{} });
@@ -1222,4 +1225,150 @@ test "formatHashMapType generates privileged type string" {
         ".{ .hashmap = .{ .type_id = 12345 } }",
         codegen.formatHashMapType(arena.allocator(), 12345),
     );
+}
+
+// =============================================================================
+// Zig 0.17 tags - each one is translated to a tag that lib/tag.zig implements
+// =============================================================================
+
+fn expectInstLine(tag: Tag, datum: Data, extra: []const u32, expected: []const u8) !void {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, extra, &.{});
+    try std.testing.expectEqualStrings(expected, codegen._instLine(&info, tag, datum, 0, null));
+}
+
+fn instRef(index: u32) Air.Inst.Ref {
+    return @enumFromInt(index | (1 << 31));
+}
+
+test "every cast that replaced bitcast is emitted as bitcast" {
+    const casts = [_]Tag{
+        .bit_cast,       .bit_cast_safe,  .ptr_cast,        .ptr_from_int,    .int_from_ptr, .error_cast,
+        .error_from_int, .int_from_error, .union_from_enum, .array_to_vector,
+    };
+    for (casts) |cast| {
+        try expectInstLine(
+            cast,
+            .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = instRef(7) } },
+            &.{},
+            "    try Inst.apply(state, 0, .{ .bitcast = .{ .src = .{ .inst = 7 }, .ty = .{ .scalar = .{} } } });\n",
+        );
+    }
+}
+
+test "int_cast is emitted as intcast" {
+    const datum: Data = .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = instRef(7) } };
+    try expectInstLine(.int_cast, datum, &.{}, "    try Inst.apply(state, 0, .{ .intcast = .{} });\n");
+    try expectInstLine(.int_cast_safe, datum, &.{}, "    try Inst.apply(state, 0, .{ .intcast_safe = .{ .src = .{ .inst = 7 } } });\n");
+}
+
+test "div_ceil is emitted as div" {
+    const datum: Data = .{ .bin_op = .{ .lhs = instRef(1), .rhs = instRef(2) } };
+    const expected = "    try Inst.apply(state, 0, .{ .div = .{ .lhs = .{ .inst = 1 }, .rhs = .{ .inst = 2 } } });\n";
+    try expectInstLine(.div_ceil, datum, &.{}, expected);
+    try expectInstLine(.div_ceil_optimized, datum, &.{}, expected);
+}
+
+test "cmp_lte_errors_len compares its only operand with a defined value" {
+    try expectInstLine(
+        .cmp_lte_errors_len,
+        .{ .un_op = instRef(3) },
+        &.{},
+        "    try Inst.apply(state, 0, .{ .cmp_lte = .{ .lhs = .{ .inst = 3 }, .rhs = .{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} } } } } });\n",
+    );
+}
+
+test "legalized vector element access" {
+    try expectInstLine(
+        .legalize_vec_elem_val,
+        .{ .bin_op = .{ .lhs = instRef(1), .rhs = instRef(2) } },
+        &.{},
+        "    try Inst.apply(state, 0, .{ .array_elem_val = .{ .base = .{ .inst = 1 } } });\n",
+    );
+    try expectInstLine(
+        .legalize_vec_store_elem,
+        .{ .pl_op = .{ .operand = instRef(1), .payload = 0 } },
+        &.{ @intFromEnum(instRef(2)), @intFromEnum(instRef(3)) },
+        "    try Inst.apply(state, 0, .{ .vector_store_elem = .{} });\n",
+    );
+}
+
+test "every AIR tag is implemented by lib/tag.zig or is known to be unsupported" {
+    const lib_tags = @embedFile("lib_tag_source");
+    for (std.enums.values(Tag)) |tag| {
+        switch (tag) {
+            // Handled outside of altName.
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => continue,
+            // Only for SPIR-V, or for soft-float legalizations that the AIR backend doesn't enable.
+            // The analyzer doesn't compile if one is ever emitted.
+            .spirv_runtime_array_len, .legalize_compiler_rt_call => continue,
+            else => {},
+        }
+        var buffer: [128]u8 = undefined;
+        const field = try std.fmt.bufPrint(&buffer, "\n    {s}: ", .{codegen.altName(tag)});
+        if (std.mem.indexOf(u8, lib_tags, field) == null) {
+            std.debug.print("lib/tag.zig has no tag for AIR '{s}'\n", .{@tagName(tag)});
+            return error.UnmappedTag;
+        }
+    }
+}
+
+test "stripAnonSuffix removes the suffix Zig adds to generic instances" {
+    try std.testing.expectEqualStrings("mem.eql", codegen.stripAnonSuffix("mem.eql__func_4163"));
+    try std.testing.expectEqualStrings("mem.eql", codegen.stripAnonSuffix("mem.eql"));
+}
+
+test "a reference to a deferred type can be used as the element of a region" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+
+    try std.testing.expectEqualStrings("type_12_region", codegen.typeStringWithRegionMultiplicity(arena.allocator(), "type_12"));
+}
+
+test "isHashMapFqn matches the map itself, not types that belong to it or mention it" {
+    const map = "hash_map.HashMap(u8,*u8,hash_map.AutoContext(u8),80)";
+    try std.testing.expect(codegen.isHashMapFqn(map));
+    try std.testing.expect(codegen.isHashMapFqn("hash_map.HashMap([]const u8," ++ map ++ ",hash_map.StringContext,80)"));
+    try std.testing.expect(!codegen.isHashMapFqn(map ++ ".KV"));
+    try std.testing.expect(!codegen.isHashMapFqn(map ++ ".Wrapper(u8)"));
+    try std.testing.expect(!codegen.isHashMapFqn("array_list.Aligned(" ++ map ++ ",null)"));
+    try std.testing.expect(!codegen.isHashMapFqn("hash_map.Custom(u8,*u8,hash_map.AutoContext(u8),80)"));
+}
+
+test "the initial value of a global is kept whether it is reported before or after its first use" {
+    initTestAllocator();
+    defer clr_allocator.deinit();
+
+    const pointer_ip_idx = 100;
+    const nav_idx = 5;
+    const from_nav: clr.GlobalInfo = .{
+        .ip_idx = undefined, // not known to updateNav
+        .type_str = "from nav",
+        .children = .{ .union_field = .{ .active_field_index = 1, .num_fields = 3, .field_value_ip_idx = null } },
+    };
+
+    for ([_]bool{ true, false }) |nav_first| {
+        clr.resetGlobals();
+        defer clr.resetGlobals();
+        if (nav_first) clr.registerNavGlobal(nav_idx, from_nav);
+        _ = clr.registerGlobalWithNav(pointer_ip_idx, nav_idx, "from function", null, .{ .scalar = {} });
+        if (!nav_first) clr.registerNavGlobal(nav_idx, from_nav);
+        clr.applyNavGlobals();
+
+        try std.testing.expectEqual(1, clr.getGlobalsCount());
+        var globals = clr.getGlobalsIterator();
+        const global = globals.next().?;
+        try std.testing.expectEqual(pointer_ip_idx, global.ip_idx);
+        try std.testing.expectEqualStrings("from nav", global.type_str);
+        try std.testing.expectEqual(1, global.children.union_field.active_field_index.?);
+    }
 }

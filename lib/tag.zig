@@ -401,7 +401,7 @@ pub const Br = struct {
                     // Not tracked - comptime constant. Create refinement with .interned memory_safety.
                     const ref = try typeToRefinement(interned.ty, state.refinements);
                     const gid = try state.refinements.appendEntity(ref);
-                    splatInitInterned(state.refinements, gid);
+                    splatInitInternedValue(state.refinements, gid, interned.ty);
                     state.results[self.block].refinement = gid;
                 }
             },
@@ -622,7 +622,7 @@ pub const Load = struct {
                 const ptr_ref = try typeToRefinement(interned.ty, state.refinements);
                 const ptr_gid_temp = try state.refinements.appendEntity(ptr_ref);
                 // Initialize as interned - comptime constants have interned memory_safety
-                splatInitInterned(state.refinements, ptr_gid_temp);
+                splatInitInternedValue(state.refinements, ptr_gid_temp, interned.ty);
                 // Now follow the pointer to get the pointee (same as tracked case)
                 const pointee_gid = state.refinements.at(ptr_gid_temp).pointer.info.to;
                 const new_gid = try state.refinements.valueCopy(pointee_gid);
@@ -1107,7 +1107,7 @@ pub const RetSafe = struct {
                         const ref = try typeToRefinement(interned.ty, cloned);
                         cloned.freeValue(cloned.at(return_gid));
                         cloned.at(return_gid).* = ref;
-                        splatInitInterned(cloned, return_gid);
+                        splatInitInternedValue(cloned, return_gid, interned.ty);
                     }
                 }
             },
@@ -1485,6 +1485,17 @@ pub const Store = struct {
                         }
                     }
                 },
+                .@"union" => {
+                    // Storing a union value replaces the fields of the destination. Which one is
+                    // active is copied by variant_safety.
+                    if (src.* == .@"union") {
+                        const src_fields = src.@"union".fields;
+                        for (src_fields, 0..) |src_field, i| {
+                            const field_gid = if (src_field) |gid| try state.refinements.valueCopy(gid) else null;
+                            state.refinements.at(pointee_gid).@"union".fields[i] = field_gid;
+                        }
+                    }
+                },
                 else => {},
             }
         }
@@ -1511,7 +1522,7 @@ fn prepareInternedUnionStore(state: State, pointee_gid: Gid, src: Src) !void {
 
     const field_ref = try typeToRefinement(union_type.variants[field_index], state.refinements);
     const field_gid = try state.refinements.appendEntity(field_ref);
-    splatInitInterned(state.refinements, field_gid);
+    splatInitInternedValue(state.refinements, field_gid, union_type.variants[field_index]);
     state.refinements.at(pointee_gid).@"union".fields[field_index] = field_gid;
 }
 
@@ -1581,7 +1592,7 @@ pub const WrapErrunionPayload = struct {
                     // Not tracked - create from type with interned memory_safety
                     const ref = try typeToRefinement(interned.ty, state.refinements);
                     const gid = try state.refinements.appendEntity(ref);
-                    splatInitInterned(state.refinements, gid);
+                    splatInitInternedValue(state.refinements, gid, interned.ty);
                     break :blk gid;
                 }
             },
@@ -1633,7 +1644,7 @@ pub const WrapOptional = struct {
                     // Not tracked - create from type with interned memory_safety
                     const ref = try typeToRefinement(interned.ty, state.refinements);
                     const gid = try state.refinements.appendEntity(ref);
-                    splatInitInterned(state.refinements, gid);
+                    splatInitInternedValue(state.refinements, gid, interned.ty);
                     break :blk gid;
                 }
             },
@@ -2223,7 +2234,7 @@ pub const UnionInit = struct {
                             // Not tracked - comptime value, create entity from type
                             const field_ref = try typeToRefinement(interned.ty, state.refinements);
                             const new_gid = try state.refinements.appendEntity(field_ref);
-                            splatInitInterned(state.refinements, new_gid);
+                            splatInitInternedValue(state.refinements, new_gid, interned.ty);
                             fields[i] = new_gid;
                         }
                     },
@@ -2279,7 +2290,7 @@ pub const ArrayElemVal = struct {
                 const element_gid = try state.refinements.appendEntity(element_ref);
                 state.refinements.at(element_gid).setMultiplicity(.single);
                 // Comptime values have interned memory_safety
-                splatInitInterned(state.refinements, element_gid);
+                splatInitInternedValue(state.refinements, element_gid, element_type);
                 state.results[index].refinement = element_gid;
                 try splat(.array_elem_val, state, index, self);
                 return;
@@ -2850,6 +2861,17 @@ pub fn splatInitInterned(refinements: *Refinements, gid: Gid) void {
     splatInit(refinements, gid, null, .defined);
 }
 
+/// Initialize a new entity that was created from `ty`, the type of a constant that isn't a tracked global.
+/// Unlike `splatInitInterned`, this knows which parts have a value, so it also covers what they point to.
+pub fn splatInitInternedValue(refinements: *Refinements, gid: Gid, ty: Type) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "init_interned_targets")) {
+            Analysis.init_interned_targets(refinements, gid, ty);
+        }
+    }
+    splatInitInterned(refinements, gid);
+}
+
 fn splatInitErrorReturn(refinements: *Refinements, gid: Gid) void {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "init_error_return")) {
@@ -3292,7 +3314,7 @@ pub fn splatMerge(
                             // Track destination GIDs for nested merge propagation
                             const pre_copy_len = refinements.list.items.len;
 
-                            const copied_gid = if (Refinement.pointerTargetsExistInDestination(new_gid, branch.refinements, refinements))
+                            const copied_gid = if (Refinement.pointerTargetsExistInDestination(new_gid, branch.refinements, base_len))
                                 try Refinement.copyValuePreservingPointerTargets(new_gid, branch.refinements, refinements)
                             else
                                 try Refinement.copyTo(
@@ -3838,7 +3860,9 @@ fn mergeRefinementRecursive(
                     const branch = branch_opt orelse continue;
                     const gid = gid_opt orelse continue;
                     if (gid == data.to) continue;
-                    if (!Refinement.pointerTargetsExistInDestination(gid, branch.refinements, refinements)) continue;
+                    // The payload can hold allocations that the callee made, which are newer than base_len
+                    const parent_len: Gid = @intCast(refinements.list.items.len);
+                    if (!Refinement.pointerTargetsExistInDestination(gid, branch.refinements, parent_len)) continue;
                     if (!splatPreserveEarlyReturnPayload(branch.refinements, gid)) continue;
                     selected = .{ .gid = gid, .refinements = branch.refinements };
                     break;

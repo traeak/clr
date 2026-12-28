@@ -68,7 +68,7 @@ fn srcSliceToGidSlice(state: State, args: []const tag.Src) ![]const Gid {
                 // Mark as global (interned/comptime values point to const memory)
                 const ref = try tag.typeToRefinement(interned.ty, state.refinements);
                 const gid = try state.refinements.appendEntity(ref);
-                tag.splatInitInterned(state.refinements, gid);
+                tag.splatInitInternedValue(state.refinements, gid, interned.ty);
                 break :blk gid;
             },
             .fnptr => |choices| blk: {
@@ -95,7 +95,7 @@ fn srcToGid(state: State, src: tag.Src) !Gid {
             }
             const ref = try tag.typeToRefinement(interned.ty, state.refinements);
             const gid = try state.refinements.appendEntity(ref);
-            tag.splatInitInterned(state.refinements, gid);
+            tag.splatInitInternedValue(state.refinements, gid, interned.ty);
             break :blk gid;
         },
         .fnptr => |choices| blk: {

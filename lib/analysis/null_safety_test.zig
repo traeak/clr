@@ -477,7 +477,7 @@ test "call intercepts HashMapUnmanaged.getIndex with unknown optional result" {
         0,
         .{ .optional = .{ .to = &.{ .scalar = .{} } } },
         &.{},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).getIndex",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).getIndex",
     );
 
     try std.testing.expect(intercepted);
@@ -501,7 +501,7 @@ test "call intercepts HashMap capacity-assume lookup helper" {
         0,
         .{ .void = {} },
         &.{},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).getOrPutAssumeCapacityAdapted",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).getOrPutAssumeCapacityAdapted",
     );
 
     try std.testing.expect(intercepted);

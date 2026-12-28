@@ -117,19 +117,24 @@ fn arenaFree(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
 // Main arena instance
 var main_arena: Arena = undefined;
 
-// Simple spinlock protecting main_arena access (codegen runs in parallel threads)
-// Using raw atomic instead of std.Thread.Mutex to avoid DLL relocation issues
-var arena_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+/// Simple spinlock (codegen runs in parallel threads).
+/// Using raw atomic instead of std.Io.Mutex, which needs the compiler's `Io`.
+pub const SpinLock = struct {
+    state: std.atomic.Value(u32) = .init(0),
 
-fn spinLock() void {
-    while (arena_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
+    pub fn lock(self: *SpinLock) void {
+        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
     }
-}
 
-fn spinUnlock() void {
-    arena_lock.store(0, .release);
-}
+    pub fn unlock(self: *SpinLock) void {
+        self.state.store(0, .release);
+    }
+};
+
+// Protects main_arena access
+var arena_lock: SpinLock = .{};
 
 /// Initialize the allocator with a vtable from the host process.
 /// Must be called before using allocator().
@@ -153,6 +158,10 @@ pub fn init(avt: *const AllocatorVTable) void {
     };
 
     main_arena = Arena.init();
+
+    // Zero-initialized globals are not reliable either: when the compiler isn't linked with libc,
+    // std's plugin loader leaves whatever bytes follow in the file where .bss should be zeroed.
+    arena_lock = .{};
 }
 
 pub fn deinit() void {
@@ -164,26 +173,26 @@ pub fn deinit() void {
 var locking_vtable: std.mem.Allocator.VTable = undefined;
 
 fn lockingAlloc(ptr: *anyopaque, len: usize, ptr_align: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-    spinLock();
-    defer spinUnlock();
+    arena_lock.lock();
+    defer arena_lock.unlock();
     return arenaAlloc(ptr, len, ptr_align, ret_addr);
 }
 
 fn lockingResize(ptr: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-    spinLock();
-    defer spinUnlock();
+    arena_lock.lock();
+    defer arena_lock.unlock();
     return arenaResize(ptr, buf, buf_align, new_len, ret_addr);
 }
 
 fn lockingRemap(ptr: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-    spinLock();
-    defer spinUnlock();
+    arena_lock.lock();
+    defer arena_lock.unlock();
     return arenaRemap(ptr, buf, buf_align, new_len, ret_addr);
 }
 
 fn lockingFree(ptr: *anyopaque, buf: []u8, buf_align: std.mem.Alignment, ret_addr: usize) void {
-    spinLock();
-    defer spinUnlock();
+    arena_lock.lock();
+    defer arena_lock.unlock();
     arenaFree(ptr, buf, buf_align, ret_addr);
 }
 
@@ -216,4 +225,31 @@ pub fn allocPrint(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anyt
         }
     }
     @panic("allocPrint: output exceeds 1MB");
+}
+
+test "init resets state that the plugin loader leaves uninitialized" {
+    const Fns = struct {
+        fn alloc(_: ?[*]u8, _: usize, _: usize, _: usize) callconv(.c) ?[*]u8 {
+            return null;
+        }
+        fn resize(_: ?[*]u8, _: ?[*]u8, _: usize, _: usize, _: usize, _: usize) callconv(.c) bool {
+            return false;
+        }
+        fn remap(_: ?[*]u8, _: ?[*]u8, _: usize, _: usize, _: usize, _: usize) callconv(.c) ?[*]u8 {
+            return null;
+        }
+        fn free(_: ?[*]u8, _: ?[*]u8, _: usize, _: usize, _: usize) callconv(.c) void {}
+    };
+    // Other tests share this allocator, so put it back afterwards.
+    const saved_avt = stored_avt;
+    const saved_arena = main_arena;
+    defer {
+        stored_avt = saved_avt;
+        main_arena = saved_arena;
+        arena_lock = .{};
+    }
+
+    arena_lock.state.store(0xaaaaaaaa, .release);
+    init(&.{ .alloc = Fns.alloc, .resize = Fns.resize, .remap = Fns.remap, .free = Fns.free });
+    try std.testing.expectEqual(0, arena_lock.state.load(.acquire));
 }

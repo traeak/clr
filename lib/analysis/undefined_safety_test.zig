@@ -113,7 +113,7 @@ test "call intercepts HashMap Metadata predicate and marks result defined" {
         0,
         .{ .scalar = .{} },
         &.{},
-        "hash_map.HashMapUnmanaged(u32,u32,hash_map.AutoContext(u32),80).Metadata.isUsed",
+        "hash_map.Custom(u32,u32,hash_map.AutoContext(u32),80).Metadata.isUsed",
     );
 
     try std.testing.expect(intercepted);
@@ -1541,4 +1541,22 @@ test "memcpy from a pointer union propagates its least defined candidate" {
     // Copying undefined bytes is legal; reading them afterwards is not.
     try Inst.apply(state, 2, .{ .memcpy = .{ .dest = .{ .inst = 1 }, .src = .{ .inst = 0 } } });
     try std.testing.expect(refinements.at(dest_gid).scalar.analyte.undefined_safety.? == .undefined);
+}
+
+fn breakWithSlice(state: State) anyerror!void {
+    try Inst.apply(state, 1, .{ .br = .{ .block = 0, .src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } } } } } });
+}
+
+test "a slice that both branches break with still points to its elements after the merge" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [4]Inst = @splat(.{});
+    const state = fullTestState(&ctx, &results, &refinements);
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } } } });
+    try Inst.cond_br(state, 2, breakWithSlice, breakWithSlice);
+
+    const target_gid = refinements.at(results[0].refinement.?).pointer.info.to;
+    try std.testing.expect(refinements.at(target_gid).* == .scalar);
 }

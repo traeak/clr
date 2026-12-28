@@ -310,3 +310,8 @@ load test_helper
     run compile_and_run "$TEST_CASES/misc/undefined_aggregate_memory_init.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no false positive for slices nested in constants" {
+    run compile_and_run "$TEST_CASES/misc/constant_nested_slices.zig"
+    [ "$status" -eq 0 ]
+}

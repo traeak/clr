@@ -3879,6 +3879,29 @@ pub const MemorySafety = union(enum) {
     /// IMPORTANT: Only paints if target doesn't already have memory_safety set.
     /// This prevents overwriting caller-owned entities when store aliases a pointer
     /// to point at an existing entity with valid memory_safety.
+    /// What a constant points to is constant too, at every level. Marks those targets before `init`,
+    /// which would take them for targets of unassigned pointers. `ty` is the type that the entity was
+    /// created from.
+    pub fn init_interned_targets(refinements: *Refinements, gid: Gid, ty: tag.Type) void {
+        switch (ty) {
+            .pointer => |pointer| {
+                const target_gid = refinements.at(gid).pointer.info.to;
+                paintSpatialMemory(refinements, target_gid, .{ .interned = comptime_interned_meta });
+                init_interned_targets(refinements, target_gid, pointer.to.*);
+            },
+            .optional => |optional| init_interned_targets(refinements, refinements.at(gid).optional.to, optional.to.*),
+            .@"struct" => |struct_type| for (refinements.at(gid).@"struct".fields, struct_type.fields) |field_gid, field_type| {
+                init_interned_targets(refinements, field_gid, field_type);
+            },
+            // There is no payload or value that points to something
+            .null, .undefined => {},
+            // The type doesn't say whether the constant is an error, which has no payload
+            .errorunion => {},
+            // A new union has no active field yet, and the others don't point to anything
+            .@"union", .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .unimplemented => {},
+        }
+    }
+
     pub fn initPointerTargetsPlaceholder(refinements: *Refinements, gid: Gid) void {
         const ref = refinements.at(gid);
         switch (ref.*) {
@@ -4522,7 +4545,7 @@ pub const MemorySafety = union(enum) {
         return switch (src) {
             .interned => |interned| blk: {
                 const gid = try state.refinements.appendEntity(try tag.typeToRefinement(interned.ty, state.refinements));
-                tag.splatInitInterned(state.refinements, gid);
+                tag.splatInitInternedValue(state.refinements, gid, interned.ty);
                 break :blk gid;
             },
             .fnptr => null,
@@ -4571,7 +4594,7 @@ pub const MemorySafety = union(enum) {
             .void, .noreturn, .unimplemented => {},
             inline else => |*data| data.gid = slot_gid,
         }
-        tag.splatInitInterned(state.refinements, slot_gid);
+        tag.splatInitInternedValue(state.refinements, slot_gid, interned.ty);
     }
 
     fn installHashMapSlot(refinements: *Refinements, slot_gid: Gid, source_gid: Gid) void {

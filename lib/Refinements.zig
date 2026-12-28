@@ -621,38 +621,40 @@ pub const Refinement = union(enum) {
         return copied_gid;
     }
 
-    pub fn pointerTargetsExistInDestination(src_gid: Gid, src_list: *Refinements, dst_list: *Refinements) bool {
+    /// `shared_len` is the length that both tables had when one was cloned from the other. A GID below
+    /// it is the same entity in both. After that, each table has added entities of its own.
+    pub fn pointerTargetsExistInDestination(src_gid: Gid, src_list: *Refinements, shared_len: Gid) bool {
         if (src_gid >= src_list.list.items.len) return false;
         const src = src_list.at(src_gid);
         return switch (src.*) {
-            .pointer => |p| p.info.to < dst_list.list.items.len,
+            .pointer => |p| p.info.to < shared_len,
             .pointer_union => |p| blk: {
                 for (p.members) |member| {
-                    if (member.to >= dst_list.list.items.len) break :blk false;
+                    if (member.to >= shared_len) break :blk false;
                 }
                 break :blk true;
             },
-            .optional => |o| pointerTargetsExistInDestination(o.to, src_list, dst_list),
-            .errorunion => |e| pointerTargetsExistInDestination(e.to, src_list, dst_list),
-            .recursive => |r| r.to == 0 or r.to < dst_list.list.items.len,
+            .optional => |o| pointerTargetsExistInDestination(o.to, src_list, shared_len),
+            .errorunion => |e| pointerTargetsExistInDestination(e.to, src_list, shared_len),
+            .recursive => |r| r.to == 0 or r.to < shared_len,
             .@"struct" => |s| blk: {
                 for (s.fields) |field_gid| {
-                    if (!pointerTargetsExistInDestination(field_gid, src_list, dst_list)) break :blk false;
+                    if (!pointerTargetsExistInDestination(field_gid, src_list, shared_len)) break :blk false;
                 }
                 break :blk true;
             },
             .@"union" => |u| blk: {
                 for (u.fields) |maybe_field_gid| {
                     const field_gid = maybe_field_gid orelse continue;
-                    if (!pointerTargetsExistInDestination(field_gid, src_list, dst_list)) break :blk false;
+                    if (!pointerTargetsExistInDestination(field_gid, src_list, shared_len)) break :blk false;
                 }
                 break :blk true;
             },
             .hashmap => |h| blk: {
-                if (!pointerTargetsExistInDestination(h.metadata_gid, src_list, dst_list)) break :blk false;
+                if (!pointerTargetsExistInDestination(h.metadata_gid, src_list, shared_len)) break :blk false;
                 for (h.entries) |entry| {
-                    if (!pointerTargetsExistInDestination(entry.key, src_list, dst_list) or
-                        !pointerTargetsExistInDestination(entry.value, src_list, dst_list)) break :blk false;
+                    if (!pointerTargetsExistInDestination(entry.key, src_list, shared_len) or
+                        !pointerTargetsExistInDestination(entry.value, src_list, shared_len)) break :blk false;
                 }
                 break :blk true;
             },
@@ -989,8 +991,10 @@ fn createGlobalEntity(
                     // Get the pointee from the field pointer
                     field_gids[field_idx] = self.at(field_ptr_gid).pointer.info.to;
                 } else {
-                    // Field not linked - create fresh scalar from type
-                    field_gids[field_idx] = self.appendEntity(.{ .scalar = .{} }) catch @panic("appendEntity failed");
+                    // Field not linked - create it from its type
+                    const struct_ty = comptime if (def.ty == .undefined) def.ty.undefined.to.* else def.ty;
+                    const field_ref = tag.typeToRefinement(struct_ty.@"struct".fields[field_idx], self) catch @panic("typeToRefinement failed for struct field");
+                    field_gids[field_idx] = self.appendEntity(field_ref) catch @panic("appendEntity failed");
                 }
             }
 
@@ -1736,4 +1740,29 @@ test "hash distinguishes an iterator that yielded its entries" {
     const before = refinements.hash();
     refinements.at(gid).@"struct".iteration = .repeated;
     try std.testing.expect(before != refinements.hash());
+}
+
+test "struct global keeps the types of fields that no pointer refers to" {
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = @import("Context.zig").init(std.testing.allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    const global_defs = [_]GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .scalar = .{} }, .loc = .{}, .children = .{ .scalar = {} } },
+        .{
+            .ip_idx = 2,
+            .ty = .{ .@"struct" = &.{ .type_id = 9, .fields = &.{ .{ .scalar = .{} }, .{ .pointer = .{ .to = &.{ .scalar = .{} } } } } } },
+            .type_id = 9,
+            .loc = .{},
+            .children = .{ .struct_fields = &.{ 1, null } },
+        },
+    };
+    var refinements = Refinements.initWithGlobals(std.testing.allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+
+    const struct_gid = refinements.at(refinements.getGlobal(2).?).pointer.info.to;
+    const fields = refinements.at(struct_gid).@"struct".fields;
+    try std.testing.expect(refinements.at(fields[0]).* == .scalar);
+    try std.testing.expect(refinements.at(fields[1]).* == .pointer);
 }

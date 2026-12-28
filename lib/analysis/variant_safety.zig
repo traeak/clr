@@ -7,6 +7,7 @@ const tag = @import("../tag.zig");
 const core = @import("../core.zig");
 const Meta = core.Meta;
 const State = @import("../lib.zig").State;
+const UndefinedSafety = @import("undefined_safety.zig").UndefinedSafety;
 
 /// Validate that variant_safety state is consistent with the refinement.
 /// - MUST EXIST: .union
@@ -205,7 +206,12 @@ pub const VariantSafety = struct {
             .interned => |interned| interned.active_union_field,
             else => null,
         };
-        if (!is_undef and active_union_field == null) return;
+        const src_gid: ?Gid = switch (params.src) {
+            .inst => |src| state.results[src].refinement orelse
+                std.debug.panic("variant_safety.store: source instruction {d} has no refinement", .{src}),
+            .interned, .fnptr => null,
+        };
+        if (!is_undef and active_union_field == null and src_gid == null) return;
 
         const ptr_gid: Gid = switch (params.ptr) {
             .inst => |ptr| state.results[ptr].refinement orelse
@@ -238,6 +244,15 @@ pub const VariantSafety = struct {
             vs.active_metas[field_index] = state.ctx.meta;
             vs.undefined_meta = null;
             vs.name_when_set = null;
+        } else if (src_gid) |gid| {
+            // The destination has the same active variant as the value that is stored
+            const src_ref = state.refinements.at(gid);
+            if (src_ref.* != .@"union") return;
+            const src_vs = src_ref.@"union".analyte.variant_safety orelse
+                std.debug.panic("variant_safety.store: source union has no variant_safety", .{});
+            @memcpy(vs.active_metas, src_vs.active_metas);
+            vs.undefined_meta = src_vs.undefined_meta;
+            vs.name_when_set = src_vs.name_when_set;
         }
     }
 
@@ -269,8 +284,29 @@ pub const VariantSafety = struct {
 
         // Only check variant access for unions
         if (refinements.at(container_idx).* == .@"union") {
+            activateUndefinedVariant(refinements, container_idx, params.field_index, ctx);
             try checkVariantAccess(refinements.at(container_idx).@"union", params.field_index, ctx);
         }
+    }
+
+    /// No variant of a union that was set to undefined is inactive, but each one is undefined until
+    /// something is stored in it. Leaves other unions unchanged. The tag handler has created the field.
+    fn activateUndefinedVariant(refinements: *Refinements, union_gid: Gid, field_index: usize, ctx: *Context) void {
+        const u = &refinements.at(union_gid).@"union";
+        const vs = &(u.analyte.variant_safety orelse
+            std.debug.panic("variant_safety.activateUndefinedVariant: union has no variant_safety", .{}));
+        const undefined_meta = vs.undefined_meta orelse return; // the union has a value
+        for (vs.active_metas) |meta| {
+            if (meta != null) return; // a variant was set since
+        }
+        vs.active_metas[field_index] = undefined_meta;
+        vs.undefined_meta = null;
+        vs.name_when_set = null;
+
+        const saved_meta = ctx.meta;
+        defer ctx.meta = saved_meta;
+        ctx.meta = undefined_meta;
+        UndefinedSafety.init(refinements, u.fields[field_index].?, ctx, .undefined);
     }
 
     /// Handle cond_br - when a tag check validates, update variant_safety to reflect
@@ -325,7 +361,7 @@ pub const VariantSafety = struct {
 
         if (!has_known_active and vs.undefined_meta == null) {
             // No known active variant - use the cond_br check to establish it.
-            try ensureVariantField(refinements, union_eidx, field_index, union_check.field_type, ctx);
+            try ensureVariantField(refinements, union_eidx, field_index, union_check.field_type, .defined, ctx);
 
             // Re-fetch union and update local copy's variant_safety
             const u_ref = &refinements.at(union_eidx).@"union";
@@ -365,7 +401,14 @@ pub const VariantSafety = struct {
             std.debug.panic("variant_safety.cond_br: source field index {d} out of bounds ({d})", .{ field_index, source_u.fields.len });
         }
 
-        try ensureVariantField(refinements, source_pointee_gid, field_index, union_check.field_type, ctx);
+        // A field of a union that was set to undefined is undefined until something is stored in it.
+        // Report the location where that happened, not this check.
+        const undefined_meta: ?Meta = if (source_u.analyte.variant_safety) |source_vs| source_vs.undefined_meta else null;
+        const saved_meta = ctx.meta;
+        if (undefined_meta) |meta| ctx.meta = meta;
+        const init_state: tag.InitState = if (undefined_meta == null) .defined else .undefined;
+        try ensureVariantField(refinements, source_pointee_gid, field_index, union_check.field_type, init_state, ctx);
+        ctx.meta = saved_meta;
 
         // Re-fetch union and clear all active variants, set only this one
         const source_u_ref = &refinements.at(source_pointee_gid).@"union";
@@ -441,7 +484,7 @@ pub const VariantSafety = struct {
             std.debug.panic("variant_safety.updateVariantForUnion: field index {d} out of bounds ({d})", .{ field_index, vs.active_metas.len });
         }
 
-        try ensureVariantField(refinements, union_gid, field_index, field_type, ctx);
+        try ensureVariantField(refinements, union_gid, field_index, field_type, .defined, ctx);
 
         // Re-fetch union and update variant_safety
         const u_ref = &refinements.at(union_gid).@"union";
@@ -460,7 +503,8 @@ pub const VariantSafety = struct {
     /// Ensure the narrowed union variant has a field entity with the real payload
     /// structure and initialized analytes. Silent scalar fallback corrupts analyzer
     /// invariants, so missing type metadata is a codegen bug.
-    fn ensureVariantField(refinements: *Refinements, union_gid: Gid, field_index: usize, field_type: ?tag.Type, ctx: *Context) !void {
+    /// `init_state` is the state of the field if it doesn't exist yet.
+    fn ensureVariantField(refinements: *Refinements, union_gid: Gid, field_index: usize, field_type: ?tag.Type, init_state: tag.InitState, ctx: *Context) !void {
         const u = refinements.at(union_gid).@"union";
         if (field_index >= u.fields.len) {
             std.debug.panic("variant_safety.ensureVariantField: field index {d} out of bounds ({d})", .{ field_index, u.fields.len });
@@ -472,7 +516,7 @@ pub const VariantSafety = struct {
 
         const field_ref = try tag.typeToRefinement(ty, refinements);
         const new_gid = try refinements.appendEntity(field_ref);
-        tag.splatInit(refinements, new_gid, ctx, .defined);
+        tag.splatInit(refinements, new_gid, ctx, init_state);
         refinements.at(union_gid).@"union".fields[field_index] = new_gid;
     }
 

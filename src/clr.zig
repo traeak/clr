@@ -126,9 +126,62 @@ var global_registry: std.AutoHashMapUnmanaged(u32, GlobalInfo) = .empty;
 /// Maps nav_idx to ip_idx for looking up parent struct globals from field pointers.
 var nav_to_ip: std.AutoHashMapUnmanaged(u32, u32) = .empty;
 
+/// What updateNav reported about each global, by nav index. Functions refer to a global by the
+/// InternPool index of a pointer to it, which isn't known here, so applyNavGlobals joins the two.
+var nav_globals: std.AutoHashMapUnmanaged(u32, GlobalInfo) = .empty;
+
+/// Maps the ip_idx of each pointer that refers to a whole global to the nav_idx of that global.
+var ip_to_nav: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+
+/// Functions are generated on several threads, in any order relative to updateNav. Protects the
+/// tables above. Flush runs after all of them, so it doesn't need the lock.
+var globals_lock: clr_allocator.SpinLock = .{};
+
+/// Forget all globals.
+pub fn resetGlobals() void {
+    global_registry = .empty;
+    nav_to_ip = .empty;
+    nav_globals = .empty;
+    ip_to_nav = .empty;
+    globals_lock = .{};
+}
+
+/// Record what updateNav knows about a global, such as its initial value.
+pub fn registerNavGlobal(nav_idx: u32, info: GlobalInfo) void {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    nav_globals.put(clr_allocator.allocator(), nav_idx, info) catch @panic("out of memory");
+}
+
+/// Complete the globals that functions refer to with what updateNav reported about them.
+/// A global that no function refers to is left out: nothing in the analyzer could look it up.
+pub fn applyNavGlobals() void {
+    var it = ip_to_nav.iterator();
+    while (it.next()) |entry| {
+        // Only user globals are reported, but functions also refer to allocators in the standard library
+        const from_nav = nav_globals.get(entry.value_ptr.*) orelse continue;
+        const ip_idx = entry.key_ptr.*;
+        var global = from_nav;
+        global.ip_idx = ip_idx;
+        if (from_nav.children != .union_field) {
+            // Keep the fields and pointer targets that were found in functions
+            if (global_registry.get(ip_idx)) |existing| {
+                if (existing.children != .scalar) global.children = existing.children;
+            }
+        }
+        global_registry.put(clr_allocator.allocator(), ip_idx, global) catch @panic("out of memory");
+    }
+}
+
 /// Register a global variable. Returns the ip_idx for reference.
 /// type_id is required for struct/union globals (used for field name lookup).
 pub fn registerGlobal(ip_idx: u32, type_str: []const u8, type_id: ?u32, children: ChildInfo) u32 {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    return registerGlobalLocked(ip_idx, type_str, type_id, children);
+}
+
+fn registerGlobalLocked(ip_idx: u32, type_str: []const u8, type_id: ?u32, children: ChildInfo) u32 {
     if (global_registry.get(ip_idx) == null) {
         global_registry.put(clr_allocator.allocator(), ip_idx, .{
             .ip_idx = ip_idx,
@@ -142,22 +195,34 @@ pub fn registerGlobal(ip_idx: u32, type_str: []const u8, type_id: ?u32, children
 
 /// Register a global with nav→ip mapping for parent struct lookup.
 pub fn registerGlobalWithNav(ip_idx: u32, nav_idx: u32, type_str: []const u8, type_id: ?u32, children: ChildInfo) u32 {
-    nav_to_ip.put(clr_allocator.allocator(), nav_idx, ip_idx) catch {};
-    return registerGlobal(ip_idx, type_str, type_id, children);
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    putNavAlias(ip_idx, nav_idx);
+    return registerGlobalLocked(ip_idx, type_str, type_id, children);
 }
 
 /// Remember which InternPool pointer value codegen emitted for a nav global.
-/// updateNav later uses this to write accurate global metadata under the same
+/// applyNavGlobals uses this to write accurate global metadata under the same
 /// ip_idx that generated load/store instructions reference.
 pub fn registerGlobalNavAlias(ip_idx: u32, nav_idx: u32) void {
-    nav_to_ip.put(clr_allocator.allocator(), nav_idx, ip_idx) catch {};
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    putNavAlias(ip_idx, nav_idx);
+}
+
+fn putNavAlias(ip_idx: u32, nav_idx: u32) void {
+    nav_to_ip.put(clr_allocator.allocator(), nav_idx, ip_idx) catch @panic("out of memory");
+    ip_to_nav.put(clr_allocator.allocator(), ip_idx, nav_idx) catch @panic("out of memory");
 }
 
 /// Register a struct field pointer and update the parent struct's struct_fields.
 /// nav_idx is the nav of the parent struct, field_index is which field, field_ip_idx is this field pointer's IP index.
 pub fn registerFieldPointer(nav_idx: u32, field_index: usize, num_fields: usize, field_ip_idx: u32, field_type_str: []const u8) void {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+
     // Register the field pointer itself (no type_id needed for field pointers)
-    _ = registerGlobal(field_ip_idx, field_type_str, null, .{ .scalar = {} });
+    _ = registerGlobalLocked(field_ip_idx, field_type_str, null, .{ .scalar = {} });
 
     // Find the parent struct by nav_idx
     const parent_ip_idx = nav_to_ip.get(nav_idx) orelse return;
@@ -196,6 +261,8 @@ pub fn getGlobalsCount() usize {
 /// Note: IP indices are pointers; we extract nav from base_addr to get location.
 pub fn updateGlobalLocations(zcu: *Zcu) void {
     const ip = &zcu.intern_pool;
+    globals_lock.lock();
+    defer globals_lock.unlock();
     var it = global_registry.iterator();
     while (it.next()) |entry| {
         // Skip if already has location
@@ -232,7 +299,8 @@ pub fn updateGlobalLocations(zcu: *Zcu) void {
 export fn init(avt: *const clr_allocator.AllocatorVTable) ?*const u8 {
     clr_allocator.init(avt);
     mir_list = .empty;
-    global_registry = .empty;
+    resetGlobals();
+    clr_codegen.init();
     vtable = .{
         .deinit = null,
         .mir_deinit = mirDeinit,
@@ -244,7 +312,6 @@ export fn init(avt: *const clr_allocator.AllocatorVTable) ?*const u8 {
             .updateLineNumber = updateLineNumber,
             .flush = flush,
             .updateExports = updateExports,
-            .deleteExport = deleteExport,
         },
     };
     return @ptrCast(&vtable);
@@ -275,7 +342,7 @@ fn extractParamNames(_: *const Zcu, ip: *const InternPool, func: InternPool.Key.
     return names;
 }
 
-fn generate(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, _: c_anyopaque_const_t, func_index: u32, air_ptr: c_anyopaque_const_t, _: c_anyopaque_const_t) callconv(.c) c_anyopaque_const_t {
+fn generate(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, func_index: u32, air_ptr: c_anyopaque_const_t, _: c_anyopaque_const_t) callconv(.c) c_anyopaque_const_t {
     const pt: *const Zcu.PerThread = @ptrCast(@alignCast(pt_ptr));
     const func_air: *const Air = @ptrCast(@alignCast(air_ptr));
 
@@ -337,13 +404,13 @@ fn generate(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, _: c_anyopaque_const_
     defer arena.deinit();
 
     // Create per-function name map (no global state - avoids race conditions)
-    var name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 
     // Create per-function field map for {type_id, field_index} -> name_id
-    var field_map = FieldHashMap{};
+    var field_map: FieldHashMap = .empty;
 
     // Create per-function call targets list (accumulated during generation)
-    var call_targets_list = std.ArrayListUnmanaged(CallTarget){};
+    var call_targets_list: std.ArrayListUnmanaged(CallTarget) = .empty;
 
     // Create FnInfo struct to pass to generateFunction
     var info = FnInfo{
@@ -437,14 +504,12 @@ fn updateNav(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, nav_index_raw: u32) 
     const nav_index: InternPool.Nav.Index = @enumFromInt(nav_index_raw);
     const nav = ip.getNav(nav_index);
 
-    // Only process fully resolved navs
-    const resolved = switch (nav.status) {
-        .fully_resolved => |r| r,
-        else => return,
-    };
+    // Only process navs whose value is resolved, not just their type
+    const resolved = nav.resolved orelse return;
+    if (resolved.value == .none) return;
 
     // Skip functions - we only want global variables
-    const type_tag = ip.zigTypeTag(ip.typeOf(resolved.val));
+    const type_tag = ip.zigTypeTag(resolved.type);
     if (type_tag == .@"fn") return;
 
     // Get root module name to filter user code from stdlib
@@ -454,26 +519,19 @@ fn updateNav(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, nav_index_raw: u32) 
     // Skip non-user globals (stdlib, compiler_rt, etc)
     if (!std.mem.startsWith(u8, fqn, root_name)) return;
 
-    // Note: Don't skip if already registered - updateNav has accurate type info
-    // (including null/undefined status) that codegen may not have had access to.
-
     // Create arena for type string generation
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
     // Get the type of this global
-    const nav_type = nav.typeOf(ip);
+    const nav_type = resolved.type;
 
-    // Get the actual init value - for variables, we need to look inside
-    const val_key = ip.indexToKey(resolved.val);
-    const init_val: InternPool.Index = switch (val_key) {
-        .variable => |v| v.init,
-        else => resolved.val,
-    };
+    // For a variable, the resolved value is its initializer
+    const init_val = resolved.value;
 
     // Check if value is undefined or null
-    const init_key = if (init_val != .none) ip.indexToKey(init_val) else val_key;
-    const is_undefined = (init_key == .undef) or (init_val == .none);
+    const init_key = ip.indexToKey(init_val);
+    const is_undefined = init_key == .undef;
     const is_null = switch (init_key) {
         .opt => |opt| opt.val == .none,
         else => false,
@@ -546,19 +604,6 @@ fn updateNav(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, nav_index_raw: u32) 
         }
     }
 
-    // Register the global, using detected children (or preserving existing struct_fields/indirect)
-    // Look up the actual IP index if it was already registered by codegen
-    const actual_ip_idx = nav_to_ip.get(nav_index_raw) orelse nav_index_raw;
-
-    const final_children = blk: {
-        // If we detected union_field, use them
-        if (children == .union_field) break :blk children;
-        // Otherwise preserve existing struct_fields/indirect if already set
-        if (global_registry.get(actual_ip_idx)) |existing| {
-            if (existing.children != .scalar) break :blk existing.children;
-        }
-        break :blk children;
-    };
     // Extract type_id for struct/union types
     const type_id: ?u32 = blk: {
         const type_key = ip.indexToKey(nav_type);
@@ -568,22 +613,56 @@ fn updateNav(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, nav_index_raw: u32) 
         break :blk null;
     };
 
-    global_registry.put(clr_allocator.allocator(), actual_ip_idx, .{
-        .ip_idx = actual_ip_idx,
+    registerNavGlobal(nav_index_raw, .{
+        .ip_idx = undefined, // set by applyNavGlobals
         .type_str = final_type_str,
         .type_id = type_id,
         .loc = .{ .file = file_path, .line = line, .column = column },
-        .children = final_children,
-    }) catch {};
+        .children = children,
+    });
 }
 
-fn updateLineNumber(_: c_anyopaque_t, _: c_anyopaque_const_t, _: u32) callconv(.c) void {}
+fn updateLineNumber(_: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: u32) callconv(.c) void {}
+
+/// Writes the output file with direct system calls. `std.Io` can't be used here: its functions are
+/// called through a table that belongs to the compiler, and Zig's calling convention is only
+/// guaranteed to match when both were built by the same backend.
+const OutputFile = struct {
+    handle: std.os.linux.fd_t,
+    pos: u64 = 0,
+
+    fn writeAll(self: *OutputFile, bytes: []const u8) void {
+        const linux = std.os.linux;
+        var rest = bytes;
+        while (rest.len > 0) {
+            const rc = linux.pwrite(self.handle, rest.ptr, rest.len, @intCast(self.pos));
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) @panic("unable to write the analyzer: no progress");
+                    self.pos += rc;
+                    rest = rest[rc..];
+                },
+                .INTR => {},
+                else => @panic("unable to write the analyzer"),
+            }
+        }
+    }
+
+    /// Drop whatever a previous, longer output left behind.
+    fn finish(self: *OutputFile) void {
+        const linux = std.os.linux;
+        while (true) switch (linux.errno(linux.ftruncate(self.handle, @intCast(self.pos)))) {
+            .SUCCESS => return,
+            .INTR => {},
+            else => @panic("unable to truncate the analyzer"),
+        };
+    }
+};
 
 fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_const_t) callconv(.c) void {
     const lf: *link.File = @ptrCast(@alignCast(lf_ptr));
-    const file = lf.file orelse return;
-
-    file.seekTo(0) catch return;
+    const lf_file = lf.file orelse return;
+    var file: OutputFile = .{ .handle = lf_file.handle };
 
     // Find entrypoint first
     var entrypoint_index: ?u32 = null;
@@ -597,13 +676,13 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     }
 
     // Tree shake to find reachable functions
-    const reachable = if (entrypoint_index) |idx|
+    const reachable: tree_shaker.FuncSet = if (entrypoint_index) |idx|
         tree_shaker.shake(mir_list.items, idx)
     else
-        tree_shaker.FuncSet{};
+        .empty;
 
     // Combine name_mappings from reachable functions into one map
-    var combined_name_map = std.AutoHashMapUnmanaged(u32, []const u8){};
+    var combined_name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     for (mir_list.items) |mir| {
         if (!reachable.contains(mir.func_index)) continue;
         for (mir.name_mappings) |mapping| {
@@ -612,7 +691,7 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     }
 
     // Combine field_mappings from reachable functions into one map
-    var combined_field_map = FieldHashMap{};
+    var combined_field_map: FieldHashMap = .empty;
     for (mir_list.items) |mir| {
         if (!reachable.contains(mir.func_index)) continue;
         for (mir.field_mappings) |mapping| {
@@ -623,8 +702,8 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     // Write all reachable function stubs
     for (mir_list.items) |mir| {
         if (!reachable.contains(mir.func_index)) continue;
-        file.writeAll(mir.text) catch return;
-        file.writeAll("\n") catch return;
+        file.writeAll(mir.text);
+        file.writeAll("\n");
     }
 
     // Generate stubs for missing call targets
@@ -633,27 +712,30 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     while (it.next()) |entry| {
         const target = entry.value_ptr.*;
         const stub = clr_codegen.generateStub(entry.key_ptr.*, target.arity, target.fqn);
-        file.writeAll(stub) catch return;
-        file.writeAll("\n") catch return;
+        file.writeAll(stub);
+        file.writeAll("\n");
     }
+
+    // Define the types whose fields weren't known yet when the functions were generated
+    const zcu = lf.comp.zcu orelse @panic("no Zig code to analyze");
+    file.writeAll(clr_codegen.emitDeferredTypes(&combined_name_map, &combined_field_map, &zcu.intern_pool));
 
     // Emit getName function with combined mappings from reachable functions
     const getName_text = clr_codegen.emitGetName(&combined_name_map);
-    file.writeAll(getName_text) catch return;
+    file.writeAll(getName_text);
 
     // Emit getFieldId function with combined field mappings from reachable functions
     const getFieldId_text = clr_codegen.emitGetFieldId(&combined_field_map);
-    file.writeAll(getFieldId_text) catch return;
+    file.writeAll(getFieldId_text);
 
     // Write epilogue (imports and main function)
     if (entrypoint_index) |idx| {
+        applyNavGlobals();
         const entry_text = clr_codegen.epilogue(idx, entrypoint_return_type);
-        file.writeAll(entry_text) catch return;
+        file.writeAll(entry_text);
     }
 
-    file.setEndPos(file.getPos() catch return) catch return;
+    file.finish();
 }
 
-fn updateExports(_: c_anyopaque_t, _: c_anyopaque_const_t, _: c_anyopaque_const_t, _: c_anyopaque_const_t, _: usize) callconv(.c) void {}
-
-fn deleteExport(_: c_anyopaque_t, _: c_anyopaque_const_t, _: u32) callconv(.c) void {}
+fn updateExports(_: c_anyopaque_t, _: c_anyopaque_const_t, _: c_anyopaque_const_t, _: usize) callconv(.c) void {}

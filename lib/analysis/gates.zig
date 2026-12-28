@@ -79,17 +79,22 @@ pub fn isProcessArgsNext(fqn: []const u8) bool {
         std.mem.eql(u8, fqn, "process.ArgIteratorWindows.next");
 }
 
+/// Match the declarations of std.hash_map.HashMapUnmanaged, which is an alias of `Custom`.
+/// Anchored at the start, because std.array_hash_map has a `Custom` too.
+fn isUnmanagedHashMap(fqn: []const u8) bool {
+    return std.mem.startsWith(u8, fqn, "hash_map.Custom(") or
+        std.mem.startsWith(u8, fqn, "std.hash_map.Custom(");
+}
+
 /// Match std.hash_map.HashMapUnmanaged.getIndex.
 pub fn isHashMapGetIndex(fqn: []const u8) bool {
-    return (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null) and
+    return isUnmanagedHashMap(fqn) and
         std.mem.endsWith(u8, fqn, ".getIndex");
 }
 
 /// Match std.hash_map.HashMapUnmanaged.keys/values pointer accessors.
 pub fn isHashMapKeysOrValues(fqn: []const u8) bool {
-    return (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null) and
+    return isUnmanagedHashMap(fqn) and
         (std.mem.endsWith(u8, fqn, ".keys") or std.mem.endsWith(u8, fqn, ".values"));
 }
 
@@ -97,36 +102,31 @@ pub fn isHashMapKeysOrValues(fqn: []const u8) bool {
 pub fn isHashMapValueIterator(fqn: []const u8) bool {
     const is_hashmap = std.mem.indexOf(u8, fqn, "hash_map.HashMap(") != null or
         std.mem.indexOf(u8, fqn, "std.hash_map.HashMap(") != null or
-        std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null;
+        isUnmanagedHashMap(fqn);
     return is_hashmap and std.mem.endsWith(u8, fqn, ".valueIterator");
 }
 
 pub fn isHashMapIterator(fqn: []const u8) bool {
     const is_hashmap = std.mem.indexOf(u8, fqn, "hash_map.HashMap(") != null or
         std.mem.indexOf(u8, fqn, "std.hash_map.HashMap(") != null or
-        std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null;
+        isUnmanagedHashMap(fqn);
     return is_hashmap and std.mem.endsWith(u8, fqn, ".iterator");
 }
 
 pub fn isHashMapIteratorNext(fqn: []const u8) bool {
-    return (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null) and
+    return isUnmanagedHashMap(fqn) and
         std.mem.indexOf(u8, fqn, ".Iterator.next") != null;
 }
 
 pub fn isHashMapFieldIteratorNext(fqn: []const u8) bool {
-    return (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null) and
+    return isUnmanagedHashMap(fqn) and
         std.mem.indexOf(u8, fqn, ".FieldIterator(") != null and
         std.mem.endsWith(u8, fqn, ".next");
 }
 
 /// Match std.hash_map.HashMapUnmanaged.Metadata predicate helpers.
 pub fn isHashMapMetadataPredicate(fqn: []const u8) bool {
-    if (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") == null and
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") == null) return false;
+    if (!isUnmanagedHashMap(fqn)) return false;
     if (std.mem.indexOf(u8, fqn, ".Metadata.") == null) return false;
     return std.mem.endsWith(u8, fqn, ".isUsed") or
         std.mem.endsWith(u8, fqn, ".isFree") or
@@ -135,8 +135,7 @@ pub fn isHashMapMetadataPredicate(fqn: []const u8) bool {
 
 /// Match std.hash_map.HashMapUnmanaged.Metadata mutating helpers.
 pub fn isHashMapMetadataMutator(fqn: []const u8) bool {
-    if (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") == null and
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") == null) return false;
+    if (!isUnmanagedHashMap(fqn)) return false;
     if (std.mem.indexOf(u8, fqn, ".Metadata.") == null) return false;
     return std.mem.endsWith(u8, fqn, ".fill") or
         std.mem.endsWith(u8, fqn, ".remove");
@@ -145,8 +144,7 @@ pub fn isHashMapMetadataMutator(fqn: []const u8) bool {
 /// Match std.hash_map.HashMapUnmanaged mutators whose bodies rely on internal
 /// storage invariants that ordinary AIR does not expose cleanly.
 pub fn isHashMapStorageMutator(fqn: []const u8) bool {
-    const is_unmanaged = std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null;
+    const is_unmanaged = isUnmanagedHashMap(fqn);
     const is_managed = std.mem.indexOf(u8, fqn, "hash_map.HashMap(") != null or
         std.mem.indexOf(u8, fqn, "std.hash_map.HashMap(") != null;
     if (!is_unmanaged and !is_managed) return false;
@@ -200,10 +198,18 @@ test "managed HashMap put matches storage mutator gate" {
     ));
 }
 
+test "HashMapUnmanaged gates match its name in std, but not the array hash map" {
+    const args = "(u32,u32,hash_map.AutoContext(u32),80)";
+    try std.testing.expect(isHashMapGetIndex("hash_map.Custom" ++ args ++ ".getIndex"));
+    try std.testing.expect(isHashMapIterator("hash_map.Custom" ++ args ++ ".iterator"));
+    try std.testing.expect(isHashMapMetadataPredicate("hash_map.Custom" ++ args ++ ".Metadata.isUsed"));
+    try std.testing.expect(!isHashMapGetIndex("array_hash_map.Custom" ++ args ++ ".getIndex"));
+    try std.testing.expect(!isHashMapIterator("array_hash_map.Custom" ++ args ++ ".iterator"));
+}
+
 /// Match std.hash_map.HashMapUnmanaged.deallocate.
 pub fn isHashMapDeallocate(fqn: []const u8) bool {
-    return (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null) and
+    return isUnmanagedHashMap(fqn) and
         std.mem.endsWith(u8, fqn, ".deallocate");
 }
 

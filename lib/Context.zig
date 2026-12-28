@@ -193,6 +193,29 @@ pub fn buildPathName(self: *Context, results: []const Inst, refinements: *Refine
             };
             return self.buildPathName(results, refinements, ptr);
         },
+        .bitcast => |bc| {
+            // A cast keeps the name of what it casts
+            const src = switch (bc.src) {
+                .inst => |idx| idx,
+                .interned, .fnptr => return null,
+            };
+            return self.buildPathName(results, refinements, src);
+        },
+        .alloc => {
+            // A stack slot without a name. The compiler copies parameters and constants to one when
+            // their address is needed, so use the name of what was stored first.
+            for (results) |result| {
+                const result_tag = result.inst_tag orelse continue; // not executed yet
+                if (result_tag != .store) continue;
+                const store = result_tag.store;
+                if (store.ptr != .inst or store.ptr.inst != index) continue;
+                return switch (store.src) {
+                    .inst => |idx| self.buildPathName(results, refinements, idx),
+                    .interned, .fnptr => null,
+                };
+            }
+            return null;
+        },
         .arg => |a| {
             // Arg has its name in the tag
             return self.getName(a.name_id);
@@ -611,4 +634,25 @@ test "buildPathName for compound path: foo.?.bar" {
 
     const path = ctx.buildPathName(&results, &refinements, 2);
     try std.testing.expectEqualStrings("foo.?.bar", path.?);
+}
+
+test "buildPathName sees through the stack slot that a parameter is copied to" {
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(std.testing.allocator, &discarding.writer);
+    defer ctx.deinit();
+    ctx.getName = &pathTestGetName;
+
+    var refinements = Refinements.init(std.testing.allocator);
+    defer refinements.deinit();
+
+    const ty: @import("tag.zig").Type = .{ .scalar = .{} };
+    var results = [_]Inst{
+        .{ .inst_tag = .{ .arg = .{ .value = 0, .name_id = 1 } } }, // foo
+        .{ .inst_tag = .{ .alloc = .{ .ty = ty } } },
+        .{ .inst_tag = .{ .store = .{ .ptr = .{ .inst = 1 }, .src = .{ .inst = 0 } } } },
+        .{ .inst_tag = .{ .bitcast = .{ .src = .{ .inst = 1 }, .ty = ty } } },
+        .{ .inst_tag = .{ .load = .{ .ptr = .{ .inst = 3 } } } },
+    };
+    try std.testing.expectEqualStrings("foo", ctx.buildPathName(&results, &refinements, 4).?);
 }

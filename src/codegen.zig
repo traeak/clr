@@ -8,6 +8,8 @@ const InternPool = compiler.InternPool;
 const Tag = Air.Inst.Tag;
 const Data = Air.Inst.Data;
 const Ref = Air.Inst.Ref;
+/// The compiler's `Type`, which instructions store their types as.
+const AirType = @FieldType(@FieldType(Data, "ty_op"), "ty");
 
 // =============================================================================
 // Code Generation Templates
@@ -93,23 +95,31 @@ fn registerFieldName(field_map: *clr.FieldHashMap, type_id: u32, field_index: u3
 /// Returns alternative names, used for:
 /// - a keyword-safe tag name using @"..." syntax to handle reserved keywords
 /// - naming overloads
-fn altName(tag: Tag) []const u8 {
+pub fn altName(tag: Tag) []const u8 {
     return switch (tag) {
         .@"try" => "@\"try\"",
         .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => "struct_field_ptr",
+        // Zig 0.17 has a separate tag for each kind of cast that used to be a bitcast
+        .bit_cast, .bit_cast_safe, .ptr_cast, .ptr_from_int, .int_from_ptr => "bitcast",
+        .error_cast, .error_from_int, .int_from_error, .union_from_enum, .array_to_vector => "bitcast",
+        .int_cast => "intcast",
+        .int_cast_safe => "intcast_safe",
+        .agg_field_val => "struct_field_val",
+        .legalize_vec_elem_val => "array_elem_val",
+        .legalize_vec_store_elem => "vector_store_elem",
         // Binary op variants map to base operations
         .add_safe, .add_wrap, .add_sat, .add_optimized => "add",
         .sub_safe, .sub_wrap, .sub_sat, .sub_optimized => "sub",
         .mul_safe, .mul_wrap, .mul_sat, .mul_optimized => "mul",
-        .div_trunc, .div_floor, .div_exact, .div_float, .div_trunc_optimized, .div_floor_optimized, .div_exact_optimized, .div_float_optimized => "div",
+        .div_trunc, .div_floor, .div_ceil, .div_exact, .div_float, .div_trunc_optimized, .div_floor_optimized, .div_ceil_optimized, .div_exact_optimized, .div_float_optimized => "div",
         .rem_optimized => "rem",
         .mod_optimized => "mod",
         .shl_exact, .shl_sat => "shl",
         .shr_exact => "shr",
         .cmp_eq_optimized => "cmp_eq",
         .cmp_neq_optimized => "cmp_neq",
-        .cmp_lt_optimized, .cmp_lt_errors_len => "cmp_lt",
-        .cmp_lte_optimized => "cmp_lte",
+        .cmp_lt_optimized => "cmp_lt",
+        .cmp_lte_optimized, .cmp_lte_errors_len => "cmp_lte",
         .cmp_gt_optimized => "cmp_gt",
         .cmp_gte_optimized => "cmp_gte",
         // Unary op variants map to base operations
@@ -137,7 +147,8 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         .load => payloadLoad(info, datum, inst_index),
         .ret_safe => payloadRetSafe(info, datum),
         .dbg_var_ptr, .dbg_arg_inline, .dbg_var_val => payloadDbg(info, datum),
-        .bitcast => payloadBitcast(info, datum),
+        .bit_cast, .bit_cast_safe, .ptr_cast, .ptr_from_int, .int_from_ptr => payloadBitcast(info, datum),
+        .error_cast, .error_from_int, .int_from_error, .union_from_enum, .array_to_vector => payloadBitcast(info, datum),
         .unwrap_errunion_payload, .optional_payload, .optional_payload_ptr, .unwrap_errunion_payload_ptr => payloadTransferOp(info, datum),
         .errunion_payload_ptr_set => payloadErrunionPayloadPtrSet(info, datum),
         .wrap_errunion_payload => payloadWrapErrunionPayload(info, datum),
@@ -153,7 +164,7 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         .struct_field_ptr_index_3 => payloadStructFieldPtr(info, datum, 3),
         // Plain struct_field_ptr uses ty_pl with StructField payload (for field_index > 3)
         .struct_field_ptr => payloadStructFieldPtrGeneric(info, datum),
-        .struct_field_val => payloadStructFieldVal(info, datum),
+        .agg_field_val => payloadStructFieldVal(info, datum),
         .field_parent_ptr => payloadFieldParentPtr(info, datum),
         .ret_ptr => payloadRetPtr(info, datum),
         .ret_load => payloadRetLoad(info, datum),
@@ -162,7 +173,7 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         .@"try", .try_cold => payloadTry(info, datum),
         // try_ptr and try_ptr_cold use ty_pl like try
         .try_ptr, .try_ptr_cold => payloadTry(info, datum),
-        .array_elem_val, .slice_elem_val => payloadArrayElemVal(info, datum),
+        .array_elem_val, .slice_elem_val, .legalize_vec_elem_val => payloadArrayElemVal(info, datum),
         // ptr_elem_val uses bin_op like array_elem_val
         .ptr_elem_val => payloadArrayElemVal(info, datum),
         .ptr_elem_ptr, .slice_elem_ptr => payloadPtrElemPtr(info, datum),
@@ -175,7 +186,7 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         // Additional ty_op operations that transfer properties
         .optional_payload_ptr_set, .unwrap_errunion_err_ptr => payloadTransferOp(info, datum),
         // Type conversion ops (ty_op)
-        .fpext, .fptrunc, .intcast_safe, .addrspace_cast => payloadTransferOp(info, datum),
+        .fpext, .fptrunc, .int_cast_safe, .addrspace_cast => payloadTransferOp(info, datum),
         .int_from_float, .int_from_float_optimized, .int_from_float_safe, .int_from_float_optimized_safe => payloadTransferOp(info, datum),
         .float_from_int => payloadTransferOp(info, datum),
         // Math unary ops (un_op) - produce scalar result
@@ -192,23 +203,22 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         // C varargs (ty_op)
         .c_va_arg, .c_va_copy => payloadTransferOp(info, datum),
         // Binary arithmetic (bin_op)
-        .add, .sub, .mul, .div_trunc, .div_floor, .div_exact, .rem, .mod => payloadBinOp(info, datum),
+        .add, .sub, .mul, .div_trunc, .div_floor, .div_ceil, .div_exact, .rem, .mod => payloadBinOp(info, datum),
         .min, .max => payloadBinOp(info, datum),
         .bit_and, .bit_or, .xor => payloadBinOp(info, datum),
         .shl, .shr => payloadBinOp(info, datum),
         .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => payloadBinOp(info, datum),
-        .bool_and, .bool_or => payloadBinOp(info, datum),
         // Safe/wrap/sat variants (bin_op)
         .add_safe, .add_wrap, .add_sat, .sub_safe, .sub_wrap, .sub_sat => payloadBinOp(info, datum),
         .mul_safe, .mul_wrap, .mul_sat => payloadBinOp(info, datum),
         .div_float, .shr_exact, .shl_exact, .shl_sat => payloadBinOp(info, datum),
         // Optimized variants (bin_op)
         .add_optimized, .sub_optimized, .mul_optimized => payloadBinOp(info, datum),
-        .div_float_optimized, .div_trunc_optimized, .div_floor_optimized, .div_exact_optimized => payloadBinOp(info, datum),
+        .div_float_optimized, .div_trunc_optimized, .div_floor_optimized, .div_ceil_optimized, .div_exact_optimized => payloadBinOp(info, datum),
         .rem_optimized, .mod_optimized => payloadBinOp(info, datum),
         .cmp_lt_optimized, .cmp_lte_optimized, .cmp_eq_optimized => payloadBinOp(info, datum),
         .cmp_gte_optimized, .cmp_gt_optimized, .cmp_neq_optimized => payloadBinOp(info, datum),
-        .cmp_lt_errors_len => payloadBinOp(info, datum),
+        .cmp_lte_errors_len => payloadCmpErrorsLen(info, datum),
         .loop => ".{}", // Loop uses Block payload, but tag handler doesn't need it
         .repeat => payloadRepeat(info, datum),
         .switch_dispatch => payloadSwitchDispatch(info, datum),
@@ -219,7 +229,7 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         .memcpy => payloadMemcpy(info, datum),
         .memmove => payloadMemmove(info, datum),
         .prefetch, .set_err_return_trace, .save_err_return_trace_index => ".{}",
-        .vector_store_elem => ".{}",
+        .legalize_vec_store_elem => ".{}",
         .c_va_end => ".{}",
         // Error trace (ty field only)
         .err_return_trace, .c_va_start => ".{}",
@@ -261,6 +271,13 @@ fn payloadBinOp(info: *const FnInfo, datum: Data) []const u8 {
     const lhs_str = srcString(info, datum.bin_op.lhs);
     const rhs_str = srcString(info, datum.bin_op.rhs);
     return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = {s} }}", .{ lhs_str, rhs_str }, null);
+}
+
+/// Payload for cmp_lte_errors_len (un_op: integer), which compares its operand with the number of
+/// errors in the program. That number is always defined, so any defined scalar can stand in for it.
+fn payloadCmpErrorsLen(info: *const FnInfo, datum: Data) []const u8 {
+    const lhs_str = srcString(info, datum.un_op);
+    return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = .{{ .interned = .{{ .ip_idx = 0, .ty = .{{ .scalar = .{{}} }} }} }} }}", .{lhs_str}, null);
 }
 
 /// Payload for memset/memset_safe (bin_op: dest slice, value)
@@ -319,10 +336,7 @@ fn payloadOverflowOp(info: *const FnInfo, datum: Data) []const u8 {
 
 /// Payload for plain struct_field_ptr (field_index > 3, uses ty_pl with StructField)
 fn payloadStructFieldPtrGeneric(info: *const FnInfo, datum: Data) []const u8 {
-    const ty_str = if (datum.ty_pl.ty.toInterned()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .unimplemented = {} }";
+    const ty_str = instTypeString(info, datum.ty_pl.ty);
 
     // Extract from extra data (StructField payload has two u32 fields)
     const payload_index = datum.ty_pl.payload;
@@ -364,6 +378,12 @@ fn payloadStructFieldPtrGeneric(info: *const FnInfo, datum: Data) []const u8 {
     }
 }
 
+/// The type stored in an instruction, as a Type string.
+fn instTypeString(info: *const FnInfo, ty: AirType) []const u8 {
+    // Reads the field instead of calling toIntern, because unit tests leave out types they don't need.
+    return typeToString(info.name_map, info.field_map, info.arena, info.ip, ty.ip_index);
+}
+
 /// Payload for operations that transfer all properties from source to result.
 /// Used for unwrap_errunion_payload, optional_payload, etc. where the result carries
 /// the same memory safety / allocation state as the source.
@@ -378,10 +398,7 @@ fn payloadTransferOp(info: *const FnInfo, datum: Data) []const u8 {
 fn payloadSliceFieldPtr(info: *const FnInfo, datum: Data) []const u8 {
     const operand = datum.ty_op.operand;
     const src_str = srcString(info, operand);
-    const ty_str = if (datum.ty_op.ty.toInternedAllowNone()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .pointer = .{ .to = &.{ .scalar = .{} } } }";
+    const ty_str = instTypeString(info, datum.ty_op.ty);
     return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = {s} }}", .{ src_str, ty_str }, null);
 }
 
@@ -390,10 +407,7 @@ fn payloadSliceFieldPtr(info: *const FnInfo, datum: Data) []const u8 {
 fn payloadWrapErrunionPayload(info: *const FnInfo, datum: Data) []const u8 {
     const operand = datum.ty_op.operand;
     const src_str = srcString(info, operand);
-    const ty_str = if (datum.ty_op.ty.toInternedAllowNone()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .errorunion = .{ .to = &.{ .scalar = .{} } } }";
+    const ty_str = instTypeString(info, datum.ty_op.ty);
     return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = {s} }}", .{ src_str, ty_str }, null);
 }
 
@@ -402,10 +416,7 @@ fn payloadWrapErrunionPayload(info: *const FnInfo, datum: Data) []const u8 {
 fn payloadWrapOptional(info: *const FnInfo, datum: Data) []const u8 {
     const operand = datum.ty_op.operand;
     const src_str = srcString(info, operand);
-    const ty_str = if (datum.ty_op.ty.toInternedAllowNone()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .optional = .{ .to = &.{ .scalar = .{} } } }";
+    const ty_str = instTypeString(info, datum.ty_op.ty);
     return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = {s} }}", .{ src_str, ty_str }, null);
 }
 
@@ -434,18 +445,7 @@ fn payloadBitcast(info: *const FnInfo, datum: Data) []const u8 {
     const operand = datum.ty_op.operand;
     const src_str = srcString(info, operand);
 
-    // First try direct interned type, then fall back to instruction result type
-    const result_type = datum.ty_op.ty.toInternedAllowNone() orelse blk: {
-        // Type is an instruction reference - look up its result type
-        const inst_idx = datum.ty_op.ty.toIndex() orelse {
-            return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = .{{ .unimplemented = {{}} }} }}", .{src_str}, null);
-        };
-        break :blk getInstResultType(info.ip, info.tags, info.data, @intFromEnum(inst_idx)) orelse {
-            return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = .{{ .unimplemented = {{}} }} }}", .{src_str}, null);
-        };
-    };
-
-    const ty_str = typeToString(info.name_map, info.field_map, info.arena, info.ip, result_type);
+    const ty_str = instTypeString(info, datum.ty_op.ty);
     return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = {s} }}", .{ src_str, ty_str }, null);
 }
 
@@ -497,12 +497,8 @@ fn payloadSlice(info: *const FnInfo, datum: Data) []const u8 {
     const ptr_src = srcString(info, ptr_ref);
 
     // The result type is a slice (pointer to region)
-    const ty_ref = datum.ty_pl.ty;
-    if (ty_ref.toInterned()) |interned_idx| {
-        const type_str = typeToString(info.name_map, info.field_map, info.arena, info.ip, interned_idx);
-        return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .ptr = {s} }}", .{ type_str, ptr_src }, null);
-    }
-    return clr_allocator.allocPrint(info.arena, ".{{ .ptr = {s} }}", .{ptr_src}, null);
+    const type_str = instTypeString(info, datum.ty_pl.ty);
+    return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .ptr = {s} }}", .{ type_str, ptr_src }, null);
 }
 
 /// Payload for array_to_slice - converts array/many-pointer to slice.
@@ -538,7 +534,6 @@ fn isZeroRef(info: *const FnInfo, ref: Ref) bool {
         .u64 => |value| value == 0,
         .i64 => |value| value == 0,
         .big_int => |value| value.eqlZero(),
-        .lazy_align, .lazy_size => false,
     };
 }
 
@@ -603,16 +598,7 @@ fn getAggregateElement(info: *const FnInfo, payload_index: usize, offset: usize)
 
 /// Payload for aggregate_init (creates struct/array/tuple)
 fn payloadAggregateInit(info: *const FnInfo, datum: Data) []const u8 {
-    // First try direct interned type, then fall back to instruction result type
-    const result_type = datum.ty_pl.ty.toInterned() orelse blk: {
-        // Type is an instruction reference - look up its result type
-        const inst_idx = datum.ty_pl.ty.toIndex() orelse {
-            return ".{ .ty = .{ .unimplemented = {} }, .elements = &.{} }";
-        };
-        break :blk getInstResultType(info.ip, info.tags, info.data, @intFromEnum(inst_idx)) orelse {
-            return ".{ .ty = .{ .unimplemented = {} }, .elements = &.{} }";
-        };
-    };
+    const result_type = datum.ty_pl.ty.toIntern();
     const type_str = typeToString(info.name_map, info.field_map, info.arena, info.ip, result_type);
 
     // Get element count from the type
@@ -731,11 +717,10 @@ fn extractFunctionFromPointer(ip: *const InternPool, ip_idx: InternPool.Index) ?
                 .nav => |nav_idx| {
                     // Get the nav to access its function value if fully resolved
                     const nav = ip.getNav(nav_idx);
-                    // Only fully_resolved status has the actual value
-                    const func_index = switch (nav.status) {
-                        .fully_resolved => |r| r.val,
-                        else => return null,
-                    };
+                    // The type can be resolved before the value is
+                    const resolved = nav.resolved orelse return null;
+                    if (resolved.value == .none) return null;
+                    const func_index = resolved.value;
                     // Verify the resolved value is actually a function
                     const func_key = ip.indexToKey(func_index);
                     if (func_key == .func) {
@@ -874,10 +859,7 @@ fn extractAllocAllocType(info: *const FnInfo, datum: Data) []const u8 {
 /// Field names are looked up at runtime via ctx.getFieldId(type_id, field_index).
 fn payloadStructFieldPtr(info: *const FnInfo, datum: Data, field_index: usize) []const u8 {
     // ty_op.ty is the result type (pointer to field), ty_op.operand is the base struct pointer
-    const ty_str = if (datum.ty_op.ty.toInterned()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .unimplemented = {} }"; // Will cause compile error if hit
+    const ty_str = instTypeString(info, datum.ty_op.ty);
     const base_src = srcString(info, datum.ty_op.operand);
 
     // Extract container type_id from operand's type (pointer to struct -> struct type)
@@ -918,10 +900,7 @@ fn payloadStructFieldPtr(info: *const FnInfo, datum: Data, field_index: usize) [
 /// Field names are looked up at runtime via ctx.getFieldId(type_id, field_index).
 fn payloadStructFieldVal(info: *const FnInfo, datum: Data) []const u8 {
     // ty_pl has ty (Ref) and payload index (u32)
-    const ty_str = if (datum.ty_pl.ty.toInterned()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .unimplemented = {} }"; // Will cause compile error if hit
+    const ty_str = instTypeString(info, datum.ty_pl.ty);
     const payload_index = datum.ty_pl.payload;
 
     // StructField: struct_operand (Ref as u32), field_index (u32)
@@ -939,10 +918,7 @@ fn payloadStructFieldVal(info: *const FnInfo, datum: Data) []const u8 {
 /// Uses ty_pl with FieldParentPtr payload: field_ptr and field_index.
 fn payloadFieldParentPtr(info: *const FnInfo, datum: Data) []const u8 {
     // ty_pl has ty (result type - pointer to parent) and payload index
-    const ty_str = if (datum.ty_pl.ty.toInterned()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .unimplemented = {} }";
+    const ty_str = instTypeString(info, datum.ty_pl.ty);
     const payload_index = datum.ty_pl.payload;
 
     // FieldParentPtr: field_ptr (Ref as u32), field_index (u32)
@@ -954,13 +930,8 @@ fn payloadFieldParentPtr(info: *const FnInfo, datum: Data) []const u8 {
     const field_ptr_str = srcString(info, field_ptr_ref);
 
     // Extract container type_id from pointer type (pointer -> container)
-    const type_id: u32 = if (datum.ty_pl.ty.toInterned()) |ty_idx| blk: {
-        const ptr_type_key = info.ip.indexToKey(ty_idx);
-        if (ptr_type_key == .ptr_type) {
-            break :blk @intFromEnum(ptr_type_key.ptr_type.child);
-        }
-        break :blk 0;
-    } else 0;
+    const ptr_type_key = info.ip.indexToKey(datum.ty_pl.ty.toIntern());
+    const type_id: u32 = if (ptr_type_key == .ptr_type) @intFromEnum(ptr_type_key.ptr_type.child) else 0;
 
     return clr_allocator.allocPrint(info.arena, ".{{ .field_ptr = {s}, .field_index = {d}, .ty = {s}, .type_id = {d} }}", .{ field_ptr_str, field_index, ty_str, type_id }, null);
 }
@@ -1005,25 +976,9 @@ fn payloadSwitchDispatch(info: *const FnInfo, datum: Data) []const u8 {
 
 /// Payload for block - extracts the block's result type.
 fn payloadBlock(info: *const FnInfo, datum: Data) []const u8 {
-    const ty_ref = datum.ty_pl.ty;
-
-    // Check for well-known types that don't require InternPool lookup
-    if (ty_ref == .none) {
-        return ".{ .ty = .{ .void = {} } }";
-    }
-    if (ty_ref == .void_type) {
-        return ".{ .ty = .{ .void = {} } }";
-    }
-    if (ty_ref == .noreturn_type) {
-        return ".{ .ty = .{ .void = {} } }";
-    }
-
-    // Try to get interned index
-    const ty_idx = ty_ref.toInternedAllowNone() orelse return ".{ .ty = .{ .void = {} } }";
-
-    // Use typeToString which handles well-known types first
-    const ty_str = typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx);
-    return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s} }}", .{ty_str}, null);
+    // Unit tests can leave the type out, which means void
+    if (datum.ty_pl.ty.ip_index == .none) return ".{ .ty = .{ .void = {} } }";
+    return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s} }}", .{instTypeString(info, datum.ty_pl.ty)}, null);
 }
 
 /// Generate a single inst line for a given tag and data.
@@ -1275,7 +1230,8 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
     const fqn = nav.fqn.toSlice(ip);
 
     // Check if pointee is an allocator type - these need identity tracking for mismatch detection
-    const nav_type = nav.typeOf(ip);
+    const resolved = nav.resolved orelse return null;
+    const nav_type = resolved.type;
     const is_allocator = isAllocatorType(ip, nav_type);
 
     // Only track user globals (starts with root module name), unless it's an allocator
@@ -1283,12 +1239,7 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
 
     // Check if it's a mutable variable (not a constant)
     // Constants are always defined, so we only track mutable vars - unless it's an allocator
-    const is_const = switch (nav.status) {
-        .fully_resolved => |fr| fr.is_const,
-        .type_resolved => |tr| tr.is_const,
-        .unresolved => return null,
-    };
-    if (!is_allocator and is_const) return null; // Skip constants (but not allocators)
+    if (!is_allocator and resolved.@"const") return null; // Skip constants (but not allocators)
 
     // Skip field pointers - these should be handled by tryFieldPtrRef
     // A field pointer has non-zero byte_offset OR points to a different type than the nav's type
@@ -1303,100 +1254,25 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
     const nav_idx_raw: u32 = @intFromEnum(nav_idx);
     clr.registerGlobalNavAlias(ip_idx, nav_idx_raw);
 
-    // Get the initial value to check if it's undefined
-    const init_val = switch (nav.status) {
-        .fully_resolved => |fr| fr.val,
-        else => return null, // Need fully resolved to check init
-    };
+    // For a variable, the resolved value is its initializer
+    const init_val = resolved.value;
+    if (init_val == .none) return null; // Only the type is resolved so far
 
-    // Check if global is undefined
-    // Strategy: Use InternPool's isUndef and isVariable helpers, then access
-    // the variable.init field through a volatile read to prevent optimization issues
-    const is_undefined = if (init_val != .none) blk: {
-        // Direct undef check
-        if (ip.isUndef(init_val)) break :blk true;
-
-        // For variables, we need to check their init field
-        if (ip.isVariable(init_val)) {
-            // Get the Key - copy to local to avoid DLL issues with union field access
-            const init_key = ip.indexToKey(init_val);
-            // Use volatile pointer to prevent compiler from optimizing the read
-            const key_ptr: *const volatile InternPool.Key = @ptrCast(&init_key);
-            const stable_key = key_ptr.*;
-
-            // Now safely access the variable field
-            const var_init = stable_key.variable.init;
-            if (var_init == .none) break :blk true;
-            // Use ip.isUndef on the init value
-            break :blk ip.isUndef(var_init);
-        }
-        break :blk false;
-    } else true;
+    const is_undefined = ip.isUndef(init_val);
 
     // Check if global is a null-initialized optional
-    const is_null = if (!is_undefined and init_val != .none) blk: {
-        // Get the actual init value (for variables, look inside)
-        const actual_init = if (ip.isVariable(init_val)) actual: {
-            const init_key = ip.indexToKey(init_val);
-            const key_ptr: *const volatile InternPool.Key = @ptrCast(&init_key);
-            const stable_key = key_ptr.*;
-            break :actual stable_key.variable.init;
-        } else init_val;
-
-        if (actual_init == .none) break :blk false;
-
-        // Check if it's an optional with null value
-        const actual_key = ip.indexToKey(actual_init);
-        const actual_key_ptr: *const volatile InternPool.Key = @ptrCast(&actual_key);
-        const stable_actual = actual_key_ptr.*;
-        break :blk switch (stable_actual) {
-            .opt => |opt| opt.val == .none,
-            else => false,
-        };
-    } else false;
+    const is_null = switch (ip.indexToKey(init_val)) {
+        .opt => |opt| opt.val == .none,
+        else => false,
+    };
 
     // Check if the initial value is a pointer to another global
     // This establishes pointer relationships (e.g., `var ptr: *u8 = &other_global;`)
     // Returns the IP index of the target pointer (not the nav index)
-    const target_ip_idx: ?u32 = if (!is_undefined and init_val != .none) blk: {
-        // Helper to check if an index is a pointer to a nav-based global
-        // Returns the IP index of the pointer itself (the idx parameter)
-        const checkPointerToNav = struct {
-            fn check(intern_pool: *const InternPool, idx: InternPool.Index) ?u32 {
-                if (idx == .none) return null;
-                const key = intern_pool.indexToKey(idx);
-                // Use volatile to prevent DLL optimization issues
-                const key_ptr: *const volatile InternPool.Key = @ptrCast(&key);
-                const stable_key = key_ptr.*;
-                return switch (stable_key) {
-                    .ptr => |p| switch (p.base_addr) {
-                        // Return the IP index of this pointer (not the nav index)
-                        .nav => @intFromEnum(idx),
-                        else => null,
-                    },
-                    else => null,
-                };
-            }
-        }.check;
-
-        // Try direct check first
-        if (checkPointerToNav(ip, init_val)) |target| {
-            break :blk target;
-        }
-
-        // If init_val is a variable, check its init field
-        if (ip.isVariable(init_val)) {
-            const init_key = ip.indexToKey(init_val);
-            const key_ptr: *const volatile InternPool.Key = @ptrCast(&init_key);
-            const stable_key = key_ptr.*;
-            const var_init = stable_key.variable.init;
-            if (checkPointerToNav(ip, var_init)) |target| {
-                break :blk target;
-            }
-        }
-
-        break :blk null;
-    } else null;
+    const target_ip_idx: ?u32 = switch (ip.indexToKey(init_val)) {
+        .ptr => |target| if (target.base_addr == .nav) @intFromEnum(init_val) else null,
+        else => null,
+    };
 
     // Get the pointee type (what the pointer points to)
     const ptr_type = ip.indexToKey(ptr.ty);
@@ -1454,6 +1330,32 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
     return clr_allocator.allocPrint(clr_allocator.allocator(), "{d}", .{ip_idx}, null);
 }
 
+/// The initial value of a struct's field, or `.none` if it isn't known.
+fn fieldInitialValue(ip: *const InternPool, struct_val: InternPool.Index, field_index: usize) InternPool.Index {
+    if (struct_val == .none or ip.isUndef(struct_val)) return struct_val;
+    return switch (ip.indexToKey(struct_val)) {
+        .aggregate => |agg| switch (agg.storage) {
+            .elems => |elems| elems[field_index],
+            .repeated_elem => |elem| elem,
+            .bytes => .none, // only used for arrays
+        },
+        else => .none,
+    };
+}
+
+/// The type of a global or one of its fields, marked with what its initial value leaves undefined.
+/// The string is allocated with the global allocator, because it is used after the function is generated.
+fn initializedTypeString(info: *const FnInfo, ty: InternPool.Index, init_val: InternPool.Index) []const u8 {
+    const allocator = clr_allocator.allocator();
+    const type_str = typeToString(info.name_map, info.field_map, allocator, info.ip, ty);
+    if (init_val == .none) return type_str;
+    if (info.ip.isUndef(init_val)) {
+        return clr_allocator.allocPrint(allocator, ".{{ .undefined = .{{ .to = &{s} }} }}", .{type_str}, null);
+    }
+    const is_aggregate = info.ip.indexToKey(init_val) == .aggregate;
+    return if (is_aggregate) typeToStringForGlobalWithInit(allocator, info.ip, ty, init_val) else type_str;
+}
+
 /// Check if an interned value is a pointer to a field of a user global struct.
 /// This handles comptime-computed field addresses like `&global_struct.field`.
 /// Returns the IP index string for int_var if it's a field pointer; otherwise returns null.
@@ -1507,7 +1409,7 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
             if (ptr.byte_offset == 0) {
                 // Could be &global (not field) - need to check types
                 const nav = ip.getNav(nav_idx);
-                const container_type = nav.typeOf(ip);
+                const container_type = nav.resolved.?.type;
                 const pointer_type = ip.typeOf(interned_idx);
                 const pointer_key = ip.indexToKey(pointer_type);
                 if (pointer_key == .ptr_type) {
@@ -1520,11 +1422,11 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
             }
             // For nav-based pointers with byte_offset, find field by offset
             const nav = ip.getNav(nav_idx);
-            const container_type = nav.typeOf(ip);
+            const container_type = nav.resolved.?.type;
             const container_key = ip.indexToKey(container_type);
             if (container_key != .struct_type) return null;
             const struct_type = ip.loadStructType(container_type);
-            const offsets = struct_type.offsets.get(ip);
+            const offsets = struct_type.field_offsets.get(ip);
             var found_field: ?u32 = null;
             for (offsets, 0..) |offset, i| {
                 if (offset == ptr.byte_offset) {
@@ -1545,7 +1447,7 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
     if (!std.mem.startsWith(u8, fqn, info.root_name)) return null;
 
     // Get the type of the container (the global's type)
-    const container_type = nav.typeOf(ip);
+    const container_type = nav.resolved.?.type;
     const container_key = ip.indexToKey(container_type);
 
     // Must be a struct type
@@ -1556,6 +1458,9 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
     const field_types = struct_type.field_types.get(ip);
     const num_fields = field_types.len;
 
+    // For a variable, the resolved value is its initializer. It says which fields start undefined.
+    const init_val = nav.resolved.?.value;
+
     // Ensure parent struct pointer is registered first (needed for struct_fields linkage)
     // This is necessary when &global.field is used without ever referencing &global directly
     if (parent_ptr_ip_idx) |parent_ip| {
@@ -1563,7 +1468,7 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
         // GlobalDef.ty is the POINTEE type, not pointer type
         // For struct globals, this is the struct type (with .id for type_id)
         // Use global allocator since this string persists until epilogue
-        const parent_type_str = typeToString(info.name_map, info.field_map, clr_allocator.allocator(), ip, container_type);
+        const parent_type_str = initializedTypeString(info, container_type, init_val);
         const children: clr.ChildInfo = .{ .scalar = {} }; // Will be updated to struct_fields by registerFieldPointer
         const parent_type_id: u32 = @intFromEnum(container_type);
         _ = clr.registerGlobalWithNav(parent_ip_idx_raw, @intFromEnum(nav_idx), parent_type_str, parent_type_id, children);
@@ -1573,7 +1478,7 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
     const field_type = field_types[field_index];
     // GlobalDef.ty is the POINTEE type - for field pointers, this is the field's type (e.g., i32)
     // Use global allocator since this string persists until epilogue
-    const field_type_str = typeToString(info.name_map, info.field_map, clr_allocator.allocator(), ip, field_type);
+    const field_type_str = initializedTypeString(info, field_type, fieldInitialValue(ip, init_val, field_index));
     const ip_idx: u32 = @intFromEnum(interned_idx);
     const nav_idx_raw: u32 = @intFromEnum(nav_idx);
     clr.registerFieldPointer(nav_idx_raw, field_index, num_fields, ip_idx, field_type_str);
@@ -1645,7 +1550,7 @@ fn isLeafAggregate(ip: *const InternPool, ty: InternPool.Index) bool {
 /// Recursively handles nested types like pointers and optionals.
 /// Note: name_map is optional - pass null when type stringification doesn't need name registration.
 fn typeToString(name_map: ?*std.AutoHashMapUnmanaged(u32, []const u8), field_map: ?*clr.FieldHashMap, arena: std.mem.Allocator, ip: *const InternPool, ty: InternPool.Index) []const u8 {
-    var visited = VisitedTypes{};
+    var visited: VisitedTypes = .{};
     return typeToStringInner(name_map, field_map, arena, ip, ty, &visited);
 }
 
@@ -1655,9 +1560,12 @@ pub fn typeToStringForGlobal(arena: std.mem.Allocator, ip: *const InternPool, ty
     return typeToString(null, null, arena, ip, ty);
 }
 
-fn typeStringWithRegionMultiplicity(arena: std.mem.Allocator, type_str: []const u8) []const u8 {
+pub fn typeStringWithRegionMultiplicity(arena: std.mem.Allocator, type_str: []const u8) []const u8 {
     if (std.mem.eql(u8, type_str, ".{ .scalar = .{} }")) {
         return ".{ .scalar = .{ .multiplicity = .region } }";
+    }
+    if (std.mem.startsWith(u8, type_str, deferred_type_prefix)) {
+        return clr_allocator.allocPrint(arena, "{s}_region", .{type_str}, null);
     }
     if (std.mem.startsWith(u8, type_str, ".{ .@\"struct\" = &.{")) {
         if (std.mem.endsWith(u8, type_str, ", .is_packed = true } }")) {
@@ -1686,6 +1594,83 @@ fn typeStringWithRegionMultiplicity(arena: std.mem.Allocator, type_str: []const 
     return type_str;
 }
 
+// =============================================================================
+// Deferred types
+// =============================================================================
+//
+// Zig resolves the fields of a struct or union only once something needs its layout. A function
+// that just passes a pointer around doesn't, so the fields can be missing when that function is
+// generated, and another function can still cause them to be resolved later. Codegen runs in
+// parallel with semantic analysis, so writing down what is known at that moment would make the
+// output depend on timing. Instead, the function refers to a constant, which is emitted at the end
+// of compilation, when every layout that the program needs has been resolved.
+// =============================================================================
+
+const deferred_type_prefix = "type_";
+
+var deferred_types: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty;
+/// Functions are generated on several threads.
+var deferred_types_lock: clr_allocator.SpinLock = .{};
+/// Set once semantic analysis is over, so no more types can be resolved.
+var layouts_are_final: bool = false;
+
+/// Must be called at runtime, see allocator.zig.
+pub fn init() void {
+    deferred_types = .empty;
+    deferred_types_lock = .{};
+    layouts_are_final = false;
+}
+
+fn hasFieldTypes(field_types: []const InternPool.Index) bool {
+    // The compiler fills these in one by one, and never removes them again.
+    return std.mem.indexOfScalar(InternPool.Index, field_types, .none) == null;
+}
+
+/// If the fields of a struct or union aren't known yet, returns a reference to a constant that
+/// `emitDeferredTypes` defines.
+fn deferredTypeString(arena: std.mem.Allocator, ip: *const InternPool, ty: InternPool.Index) ?[]const u8 {
+    const is_known = switch (ip.indexToKey(ty)) {
+        // Allocators and hash maps are recognized by name, so their fields don't matter
+        .struct_type => isAllocatorType(ip, ty) or isHashMapType(ip, ty) or hasFieldTypes(ip.loadStructType(ty).field_types.get(ip)),
+        .union_type => hasFieldTypes(ip.loadUnionType(ty).field_types.get(ip)),
+        else => true,
+    };
+    if (is_known) return null;
+
+    // Nothing in the program looks inside this type. Leave out the fields, so that an analysis that
+    // tries to access one crashes.
+    if (layouts_are_final) return switch (ip.indexToKey(ty)) {
+        .union_type => clr_allocator.allocPrint(arena, ".{{ .@\"union\" = &.{{ .type_id = {d}, .variants = &.{{}} }} }}", .{@intFromEnum(ty)}, null),
+        else => clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{}} }} }}", .{@intFromEnum(ty)}, null),
+    };
+
+    deferred_types_lock.lock();
+    defer deferred_types_lock.unlock();
+    deferred_types.put(clr_allocator.allocator(), ty, {}) catch @panic("out of memory");
+    return clr_allocator.allocPrint(arena, deferred_type_prefix ++ "{d}", .{@intFromEnum(ty)}, null);
+}
+
+/// Define the constants that `deferredTypeString` refers to. Call this when semantic analysis is over.
+pub fn emitDeferredTypes(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), field_map: *clr.FieldHashMap, ip: *const InternPool) []const u8 {
+    layouts_are_final = true;
+    const allocator = clr_allocator.allocator();
+    var result: std.ArrayListUnmanaged(u8) = .empty;
+    var it = deferred_types.keyIterator();
+    while (it.next()) |ty| {
+        const type_str = typeToString(name_map, field_map, allocator, ip, ty.*);
+        const id: u32 = @intFromEnum(ty.*);
+        for ([_][]const u8{ "", "_region" }, [_][]const u8{ type_str, typeStringWithRegionMultiplicity(allocator, type_str) }) |suffix, value| {
+            const parts = [_][]const u8{
+                clr_allocator.allocPrint(allocator, "const " ++ deferred_type_prefix ++ "{d}{s}: clr.Type = ", .{ id, suffix }, null),
+                value,
+                ";\n",
+            };
+            for (parts) |part| result.appendSlice(allocator, part) catch @panic("out of memory");
+        }
+    }
+    return result.items;
+}
+
 /// Inner function with cycle detection via visited set.
 fn typeToStringInner(name_map: ?*std.AutoHashMapUnmanaged(u32, []const u8), field_map: ?*clr.FieldHashMap, arena: std.mem.Allocator, ip: *const InternPool, ty: InternPool.Index, visited: *VisitedTypes) []const u8 {
     // Handle well-known type indices first (no InternPool lookup needed)
@@ -1704,7 +1689,7 @@ fn typeToStringInner(name_map: ?*std.AutoHashMapUnmanaged(u32, []const u8), fiel
         // Slices are pointer → region → element
         .slice_const_u8_type, .slice_const_u8_sentinel_0_type => ".{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } }",
         // For other types, need to look up in InternPool
-        else => if (name_map) |nm| typeToStringLookup(nm, field_map, arena, ip, ty, visited) else typeToStringLookupNoNames(arena, ip, ty, visited),
+        else => if (deferredTypeString(arena, ip, ty)) |deferred| deferred else if (name_map) |nm| typeToStringLookup(nm, field_map, arena, ip, ty, visited) else typeToStringLookupNoNames(arena, ip, ty, visited),
     };
 }
 
@@ -1801,7 +1786,7 @@ fn unionTypeToStringSimple(arena: std.mem.Allocator, ip: *const InternPool, type
         return ".{ .unimplemented = {} }";
     }
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"union\" = &.{{ .type_id = {d}, .variants = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
@@ -1833,7 +1818,7 @@ fn structTypeToStringSimple(arena: std.mem.Allocator, ip: *const InternPool, typ
         return ".{ .unimplemented = {} }";
     }
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
@@ -1864,7 +1849,7 @@ fn tupleTypeToString(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), field
         return ".{ .unimplemented = {} }";
     }
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
@@ -1895,7 +1880,7 @@ fn tupleTypeToStringSimple(arena: std.mem.Allocator, ip: *const InternPool, t: I
         return ".{ .unimplemented = {} }";
     }
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
@@ -1943,11 +1928,11 @@ fn structTypeToStringWithInit(arena: std.mem.Allocator, ip: *const InternPool, t
         .repeated_elem, .bytes => return structTypeToStringSimpleNoVisited(arena, ip, type_index), // All same value or bytes, use simple path
     };
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
-    var visited = VisitedTypes{};
+    var visited: VisitedTypes = .{};
     defer visited.deinit(arena);
 
     for (field_types, 0..) |field_type, i| {
@@ -1976,7 +1961,7 @@ fn structTypeToStringWithInit(arena: std.mem.Allocator, ip: *const InternPool, t
 
 /// Simple struct type string without visited tracking (for repeated_elem case)
 fn structTypeToStringSimpleNoVisited(arena: std.mem.Allocator, ip: *const InternPool, type_index: InternPool.Index) []const u8 {
-    var visited = VisitedTypes{};
+    var visited: VisitedTypes = .{};
     defer visited.deinit(arena);
     return structTypeToStringSimple(arena, ip, type_index, &visited);
 }
@@ -2066,6 +2051,7 @@ fn typeToStringLookup(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), fiel
 fn structTypeToString(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), field_map: ?*clr.FieldHashMap, arena: std.mem.Allocator, ip: *const InternPool, type_index: InternPool.Index, visited: *VisitedTypes) []const u8 {
     const loaded = ip.loadStructType(type_index);
     const field_types = loaded.field_types.get(ip);
+    const field_names = loaded.field_names.get(ip);
 
     // Use InternPool index as unique type_id for this struct type
     const type_id: u32 = @intFromEnum(type_index);
@@ -2087,7 +2073,7 @@ fn structTypeToString(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), fiel
     }
 
     // Build field types string
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
@@ -2097,11 +2083,9 @@ fn structTypeToString(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), fiel
         }
 
         // Get field name and register it using InternPool index (side effect)
-        const field_name_id: u32 = if (loaded.fieldName(ip, i).unwrap()) |name_str| blk: {
-            const name_id = @intFromEnum(name_str);
-            registerNameWithId(name_map, name_id, name_str.toSlice(ip));
-            break :blk name_id;
-        } else 0;
+        const name_str = field_names[i];
+        const field_name_id: u32 = @intFromEnum(name_str);
+        registerNameWithId(name_map, field_name_id, name_str.toSlice(ip));
 
         // Register field mapping: {type_id, field_index} -> field_name_id
         if (field_map) |fm| {
@@ -2142,7 +2126,7 @@ fn unionTypeToString(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), field
     }
 
     // Build variant types string
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"union\" = &.{{ .type_id = {d}, .variants = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
@@ -2152,7 +2136,7 @@ fn unionTypeToString(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), field
         }
 
         // Get field name from union's tag type and register it using InternPool index (side effect)
-        const field_name_id: u32 = if (getUnionFieldNameInfo(ip, loaded.enum_tag_ty, i)) |info| blk: {
+        const field_name_id: u32 = if (getUnionFieldNameInfo(ip, loaded.enum_tag_type, i)) |info| blk: {
             registerNameWithId(name_map, info.id, info.name);
             break :blk info.id;
         } else 0;
@@ -2186,7 +2170,7 @@ fn getUnionFieldNameInfo(ip: *const InternPool, tag_type_idx: InternPool.Index, 
     switch (key) {
         .enum_type => {
             const loaded_enum = ip.loadEnumType(tag_type_idx);
-            const names = loaded_enum.names.get(ip);
+            const names = loaded_enum.field_names.get(ip);
             if (field_index < names.len) {
                 const name_str = names[field_index];
                 return .{ .id = @intFromEnum(name_str), .name = name_str.toSlice(ip) };
@@ -2210,10 +2194,10 @@ fn aggregateValueToString(arena: std.mem.Allocator, ip: *const InternPool, type_
         return clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{}} }} }}", .{type_id}, null);
     }
 
-    var visited = VisitedTypes{};
+    var visited: VisitedTypes = .{};
 
     // Build field types string with undefined info from values
-    var result = std.ArrayListUnmanaged(u8){};
+    var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
 
@@ -2277,10 +2261,7 @@ fn payloadStore(info: *const FnInfo, datum: Data) []const u8 {
 
 fn payloadLoad(info: *const FnInfo, datum: Data, inst_index: usize) []const u8 {
     // ty_op.ty is a Ref to the result type (used for fallback type)
-    const fallback_ty_str = if (datum.ty_op.ty.toInterned()) |ty_idx|
-        typeToString(info.name_map, info.field_map, info.arena, info.ip, ty_idx)
-    else
-        ".{ .unimplemented = {} }";
+    const fallback_ty_str = instTypeString(info, datum.ty_op.ty);
 
     // Detect packed struct RMW pattern: load is part of read-modify-write if
     // there's a subsequent store to the same pointer with bit_or as source.
@@ -2302,7 +2283,8 @@ fn payloadLoad(info: *const FnInfo, datum: Data, inst_index: usize) []const u8 {
         const ptr = @intFromEnum(idx);
         return clr_allocator.allocPrint(info.arena, ".{{ .ptr = .{{ .inst = {d} }}{s}{s} }}", .{ ptr, rmw_str, name_str }, null);
     } else if (datum.ty_op.operand.toInterned()) |interned_idx| {
-        // Register globals (side effect)
+        // Register globals and pointers to their fields (side effect)
+        _ = tryFieldPtrRef(info, interned_idx);
         _ = tryGlobalRef(info, interned_idx);
         const ip_idx: u32 = @intFromEnum(interned_idx);
         const ty = info.ip.typeOf(interned_idx);
@@ -2347,7 +2329,10 @@ fn detectPackedRmw(info: *const FnInfo, datum: Data, inst_index: usize) bool {
 
     // The pointer must be from a bitcast (packed field access casts to backing type)
     if (ptr_inst >= info.tags.len) return false;
-    if (info.tags[ptr_inst] != .bitcast) return false;
+    switch (info.tags[ptr_inst]) {
+        .bit_cast, .ptr_cast => {},
+        else => return false,
+    }
 
     // Look ahead for store to same pointer with bit_or source
     // Search within a reasonable range (RMW pattern is usually within ~10 instructions)
@@ -2423,7 +2408,6 @@ fn payloadSetUnionTag(info: *const FnInfo, datum: Data) []const u8 {
                     .u64 => |v| @intCast(v),
                     .i64 => |v| @intCast(v),
                     .big_int => |big| big.toInt(u32) catch null,
-                    .lazy_align, .lazy_size => null,
                 };
 
                 // Try to get field type from the enum's associated union
@@ -2432,9 +2416,8 @@ fn payloadSetUnionTag(info: *const FnInfo, datum: Data) []const u8 {
                 if (enum_key == .enum_type) {
                     // Check if this enum is a generated tag from a union
                     switch (enum_key.enum_type) {
-                        .generated_tag => |gt| {
+                        .generated_union_tag => |union_type_idx| {
                             // Found the union! Get field type at field_index
-                            const union_type_idx = gt.union_type;
                             const loaded_union = info.ip.loadUnionType(union_type_idx);
                             if (field_index) |idx| {
                                 const field_types = loaded_union.field_types.get(info.ip);
@@ -2618,7 +2601,7 @@ fn isZeroSizedType(ip: *const InternPool, type_index: InternPool.Index) bool {
         },
         .enum_type => blk: {
             const loaded = ip.loadEnumType(type_index);
-            break :blk loaded.names.len == 1;
+            break :blk loaded.field_names.len == 1;
         },
         .union_type => blk: {
             const loaded = ip.loadUnionType(type_index);
@@ -2641,15 +2624,24 @@ fn getInstResultType(_: *const InternPool, tags: []const Tag, data: []const Data
     return switch (tag) {
         // Tags that store result type in ty_op.ty
         .alloc,
-        .bitcast,
+        .bit_cast,
+        .bit_cast_safe,
+        .ptr_cast,
+        .ptr_from_int,
+        .int_from_ptr,
+        .error_cast,
+        .error_from_int,
+        .int_from_error,
+        .union_from_enum,
+        .array_to_vector,
         .load,
         .struct_field_ptr_index_0,
         .struct_field_ptr_index_1,
         .struct_field_ptr_index_2,
         .struct_field_ptr_index_3,
-        => datum.ty_op.ty.toInterned(),
+        => datum.ty_op.ty.toIntern(),
         // Block, aggregate_init, and slice store result type in ty_pl.ty
-        .block, .aggregate_init, .slice => datum.ty_pl.ty.toInterned(),
+        .block, .aggregate_init, .slice => datum.ty_pl.ty.toIntern(),
         else => null,
     };
 }
@@ -2759,14 +2751,14 @@ fn lookupFieldName(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), ip: *co
     return switch (type_key) {
         .struct_type => blk: {
             const loaded = ip.loadStructType(container_type);
-            const name_str = loaded.fieldName(ip, field_index).unwrap() orelse break :blk 0;
+            const name_str = loaded.field_names.get(ip)[field_index];
             const name_id = @intFromEnum(name_str);
             registerNameWithId(name_map, name_id, name_str.toSlice(ip));
             break :blk name_id;
         },
         .union_type => blk: {
             const loaded = ip.loadUnionType(container_type);
-            const info = getUnionFieldNameInfo(ip, loaded.enum_tag_ty, field_index) orelse break :blk 0;
+            const info = getUnionFieldNameInfo(ip, loaded.enum_tag_type, field_index) orelse break :blk 0;
             registerNameWithId(name_map, info.id, info.name);
             break :blk info.id;
         },
@@ -2878,7 +2870,7 @@ fn isArenaInit(ip: *const InternPool, datum: Data) bool {
 }
 
 /// Extract FQN from a call instruction's callee reference.
-/// Strips __anon_XXXX suffix from generic instantiations so shims can match base names.
+/// Strips __func_XXXX suffix from generic instantiations so shims can match base names.
 fn getCallFqn(ip: *const InternPool, datum: Data) ?[]const u8 {
     const callee_ref = datum.pl_op.operand;
     const ip_idx = callee_ref.toInterned() orelse return null;
@@ -2910,12 +2902,11 @@ fn getCallFqn(ip: *const InternPool, datum: Data) ?[]const u8 {
     }
 }
 
-/// Strip __anon_XXXX suffix from an FQN.
-/// Generic instantiations get suffixes like "mem.eql__anon_4163".
+/// Strip __func_XXXX suffix from an FQN.
+/// Generic instantiations get suffixes like "mem.eql__func_4163".
 /// We strip these so shims can match the base name "mem.eql".
-fn stripAnonSuffix(fqn: []const u8) []const u8 {
-    // Look for "__anon_" pattern
-    const anon_marker = "__anon_";
+pub fn stripAnonSuffix(fqn: []const u8) []const u8 {
+    const anon_marker = "__func_";
     if (std.mem.indexOf(u8, fqn, anon_marker)) |idx| {
         return fqn[0..idx];
     }
@@ -3106,8 +3097,8 @@ fn traceAllocatorType(tags: []const Tag, data: []const Data, ip: *const InternPo
                 return traceAllocatorType(tags, data, ip, @intFromEnum(src_idx), depth + 1);
             }
         },
-        .bitcast => {
-            // Trace through bitcast
+        .bit_cast, .ptr_cast => {
+            // Trace through cast
             const src_ref = datum.ty_op.operand;
             if (src_ref.toIndex()) |src_idx| {
                 return traceAllocatorType(tags, data, ip, @intFromEnum(src_idx), depth + 1);
@@ -3179,13 +3170,13 @@ pub fn isDebugFqn(fqn: []const u8) bool {
 }
 
 /// Check if FQN is an Allocator.create call (testable without InternPool)
-/// Matches patterns like "mem.Allocator.create__anon_*" or "std.mem.Allocator.create__anon_*"
+/// Matches patterns like "mem.Allocator.create__func_*" or "std.mem.Allocator.create__func_*"
 pub fn isAllocatorCreateFqn(fqn: []const u8) bool {
     return std.mem.indexOf(u8, fqn, "mem.Allocator.create") != null;
 }
 
 /// Check if FQN is an Allocator.destroy call (testable without InternPool)
-/// Matches patterns like "mem.Allocator.destroy__anon_*" or "std.mem.Allocator.destroy__anon_*"
+/// Matches patterns like "mem.Allocator.destroy__func_*" or "std.mem.Allocator.destroy__func_*"
 pub fn isAllocatorDestroyFqn(fqn: []const u8) bool {
     return std.mem.indexOf(u8, fqn, "mem.Allocator.destroy") != null;
 }
@@ -3238,11 +3229,27 @@ pub fn isAllocatorDupeZFqn(fqn: []const u8) bool {
     return std.mem.indexOf(u8, fqn, "mem.Allocator.dupeZ") != null;
 }
 
-/// Check if FQN is std.hash_map.HashMapUnmanaged.header.
+/// Check if FQN is std.hash_map.HashMapUnmanaged.header. HashMapUnmanaged is an alias of `Custom`.
+/// Anchored at the start, because std.array_hash_map has a `Custom` too.
 pub fn isHashMapHeaderFqn(fqn: []const u8) bool {
-    return (std.mem.indexOf(u8, fqn, "hash_map.HashMapUnmanaged(") != null or
-        std.mem.indexOf(u8, fqn, "std.hash_map.HashMapUnmanaged(") != null) and
+    return (std.mem.startsWith(u8, fqn, "hash_map.Custom(") or
+        std.mem.startsWith(u8, fqn, "std.hash_map.Custom(")) and
         std.mem.endsWith(u8, fqn, ".header");
+}
+
+/// Check if FQN is a std.hash_map.HashMap type, and not a type that is declared inside one.
+pub fn isHashMapFqn(fqn: []const u8) bool {
+    if (!std.mem.startsWith(u8, fqn, "hash_map.HashMap(") and
+        !std.mem.startsWith(u8, fqn, "std.hash_map.HashMap(")) return false;
+    // The parenthesis that ends the arguments must be the last character
+    var depth: usize = 0;
+    for (fqn, 0..) |char, i| {
+        if (char == '(') depth += 1;
+        if (char != ')') continue;
+        depth -= 1;
+        if (depth == 0) return i == fqn.len - 1;
+    }
+    return false;
 }
 
 /// Compute a type_id from an FQN string.
@@ -3290,11 +3297,7 @@ pub fn isHashMapType(ip: *const InternPool, type_idx: InternPool.Index) bool {
     if (type_idx == .none) return false;
     if (@intFromEnum(type_idx) <= @intFromEnum(InternPool.Index.empty_tuple)) return false;
     return switch (ip.indexToKey(type_idx)) {
-        .struct_type => blk: {
-            const name = ip.loadStructType(type_idx).name.toSlice(ip);
-            break :blk std.mem.indexOf(u8, name, "hash_map.HashMap(") != null or
-                std.mem.indexOf(u8, name, "std.hash_map.HashMap(") != null;
-        },
+        .struct_type => isHashMapFqn(ip.loadStructType(type_idx).fqn.toSlice(ip)),
         else => false,
     };
 }
@@ -3310,7 +3313,7 @@ pub fn isAllocatorType(ip: *const InternPool, type_idx: InternPool.Index) bool {
     switch (type_key) {
         .struct_type => {
             const loaded = ip.loadStructType(type_idx);
-            const name = loaded.name.toSlice(ip);
+            const name = loaded.fqn.toSlice(ip);
             return std.mem.eql(u8, name, "mem.Allocator");
         },
         else => return false,
@@ -3752,7 +3755,6 @@ fn extractEnumTagFieldIndex(ip: *const InternPool, interned_idx: InternPool.Inde
         .u64 => |v| @intCast(v),
         .i64 => |v| @intCast(v),
         .big_int => |big| big.toInt(u32) catch null,
-        .lazy_align, .lazy_size => null,
     };
 }
 
@@ -3774,7 +3776,6 @@ fn extractEnumTagPayload(arena: std.mem.Allocator, ip: *const InternPool, intern
         .u64 => |v| @intCast(v),
         .i64 => |v| @intCast(v),
         .big_int => |big| big.toInt(u32) catch return null,
-        .lazy_align, .lazy_size => return null,
     };
 
     const enum_type_idx = key.enum_tag.ty;
@@ -3782,7 +3783,7 @@ fn extractEnumTagPayload(arena: std.mem.Allocator, ip: *const InternPool, intern
     if (enum_key != .enum_type) return null;
 
     const union_type_idx = switch (enum_key.enum_type) {
-        .generated_tag => |gt| gt.union_type,
+        .generated_union_tag => |union_type| union_type,
         else => return null,
     };
     const loaded_union = ip.loadUnionType(union_type_idx);
@@ -4893,7 +4894,7 @@ pub fn emitGetName(name_map: *std.AutoHashMapUnmanaged(u32, []const u8)) []const
     const allocator = clr_allocator.allocator();
 
     // Build switch arms
-    var arms = std.ArrayListUnmanaged(u8){};
+    var arms: std.ArrayListUnmanaged(u8) = .empty;
 
     var it = name_map.iterator();
     while (it.next()) |entry| {
@@ -4945,13 +4946,13 @@ pub fn emitGetFieldId(field_map: *clr.FieldHashMap) []const u8 {
 
         const gop = type_groups.getOrPut(allocator, key.type_id) catch @panic("OOM");
         if (!gop.found_existing) {
-            gop.value_ptr.* = std.ArrayListUnmanaged(FieldEntry){};
+            gop.value_ptr.* = .empty;
         }
         gop.value_ptr.append(allocator, .{ .field_index = key.field_index, .name_id = name_id }) catch @panic("OOM");
     }
 
     // Build switch arms (one per type_id with array of field name IDs)
-    var switch_arms = std.ArrayListUnmanaged(u8){};
+    var switch_arms: std.ArrayListUnmanaged(u8) = .empty;
 
     var type_it = type_groups.iterator();
     while (type_it.next()) |type_entry| {
@@ -4965,7 +4966,7 @@ pub fn emitGetFieldId(field_map: *clr.FieldHashMap) []const u8 {
         }
 
         // Build array with name_ids at their field_index positions
-        var array_elems = std.ArrayListUnmanaged(u8){};
+        var array_elems: std.ArrayListUnmanaged(u8) = .empty;
         var i: u32 = 0;
         while (i <= max_index) : (i += 1) {
             if (i > 0) {
@@ -5013,7 +5014,7 @@ fn formatChildInfo(children: clr.ChildInfo) []const u8 {
         else
             ".{ .indirect = null }",
         .struct_fields => |fields| blk: {
-            var buf = std.ArrayListUnmanaged(u8){};
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
             buf.appendSlice(allocator, ".{ .struct_fields = &.{ ") catch @panic("OOM");
             for (fields, 0..) |field, i| {
                 if (i > 0) buf.appendSlice(allocator, ", ") catch @panic("OOM");
@@ -5044,7 +5045,7 @@ fn formatChildInfo(children: clr.ChildInfo) []const u8 {
 pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8) []u8 {
     // Generate the global_defs array from registered globals
     const globals_count = clr.getGlobalsCount();
-    var global_defs_str = std.ArrayListUnmanaged(u8){};
+    var global_defs_str: std.ArrayListUnmanaged(u8) = .empty;
     global_defs_str.appendSlice(clr_allocator.allocator(), "const global_defs = [_]clr.GlobalDef{") catch @panic("out of memory");
     var it = clr.getGlobalsIterator();
     while (it.next()) |g| {
@@ -5231,4 +5232,5 @@ const CallTarget = @import("clr.zig").CallTarget;
 test {
     @import("std").testing.refAllDecls(@import("codegen_test.zig"));
     @import("std").testing.refAllDecls(@import("InternPoolIndexSet_test.zig"));
+    @import("std").testing.refAllDecls(@import("allocator.zig"));
 }

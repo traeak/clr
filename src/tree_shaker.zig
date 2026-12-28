@@ -11,14 +11,14 @@ pub fn shake(mir_list: []*const FuncMir, entrypoint_index: u32) FuncSet {
     const allocator = clr_allocator.allocator();
 
     // Build lookup map: func_index -> FuncMir
-    var func_map = std.AutoHashMapUnmanaged(u32, *const FuncMir){};
+    var func_map: std.AutoHashMapUnmanaged(u32, *const FuncMir) = .empty;
     for (mir_list) |mir| {
         func_map.put(allocator, mir.func_index, mir) catch continue;
     }
 
     // BFS from entrypoint
-    var reachable = FuncSet{};
-    var queue = std.ArrayListUnmanaged(u32){};
+    var reachable: FuncSet = .empty;
+    var queue: std.ArrayListUnmanaged(u32) = .empty;
 
     queue.append(allocator, entrypoint_index) catch return reachable;
     reachable.put(allocator, entrypoint_index, {}) catch return reachable;
@@ -45,7 +45,7 @@ pub fn collectMissingTargets(mir_list: []*const FuncMir, reachable: FuncSet) std
     const allocator = clr_allocator.allocator();
 
     // Map of missing func_index -> CallTarget (includes arity and fqn)
-    var missing = std.AutoHashMapUnmanaged(u32, CallTarget){};
+    var missing: std.AutoHashMapUnmanaged(u32, CallTarget) = .empty;
 
     for (mir_list) |mir| {
         if (!reachable.contains(mir.func_index)) continue;
