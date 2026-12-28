@@ -3442,18 +3442,9 @@ pub fn splatMerge(
         if (!returnsError(branch)) break true;
     } else false;
 
-    // Unions are left out: a branch for a variant changes the active variant of the union that it
-    // checks, and the merge can't tell that from a store.
     var globals = refinements.global_map.valueIterator();
     while (globals.next()) |global_gid| {
         if (!merges_globals) break;
-        var reachable = std.AutoHashMap(Gid, void).init(allocator);
-        defer reachable.deinit();
-        try Refinement.collectReachableGids(refinements.at(global_gid.*).*, refinements, &reachable);
-        var reachable_gids = reachable.keyIterator();
-        while (reachable_gids.next()) |gid| {
-            if (refinements.at(gid.*).* == .@"union") try merged.put(gid.*, {});
-        }
         for (filtered, branch_gids) |branch_opt, *gid| {
             gid.* = null;
             const branch = branch_opt orelse continue; // unreachable branch

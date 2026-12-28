@@ -162,3 +162,37 @@ load test_helper
     [[ "$output" =~ "access of inactive union variant" ]]
     [[ "$output" =~ "union_init_runtime_inactive.zig:7" ]]
 }
+
+@test "switch on a local union keeps its variant" {
+    run compile_and_run "$TEST_CASES/variant_safety/switch/switch_keeps_variant.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no false positive when every branch replaces the variant" {
+    run compile_and_run "$TEST_CASES/variant_safety/branch_replaces_variant.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no false positive when every branch replaces the variant of a global" {
+    run compile_and_run "$TEST_CASES/variant_safety/globals/global_branch_replaces_variant.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a global whose variant one branch changes" {
+    run compile_and_run "$TEST_CASES/variant_safety/globals/global_branch_changes_variant.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "access of union with ambiguous active variant in global_branch_changes_variant.main" ]]
+    [[ "$output" =~ "global_branch_changes_variant.zig:10:24)" ]]
+    [[ "$output" =~ "variant set in global_branch_changes_variant.main" ]]
+    [[ "$output" =~ "global_branch_changes_variant.zig:9:21)" ]]
+    [[ "$output" =~ "global_branch_changes_variant.zig:5:1)" ]]
+}
+
+@test "detects a global whose variant the matching switch case changes" {
+    run compile_and_run "$TEST_CASES/variant_safety/globals/global_switch_changes_variant.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "access of inactive union variant in global_switch_changes_variant.main" ]]
+    [[ "$output" =~ "global_switch_changes_variant.zig:10:24)" ]]
+    [[ "$output" =~ "active variant set in global_switch_changes_variant.main" ]]
+    [[ "$output" =~ "global_switch_changes_variant.zig:8:18)" ]]
+}

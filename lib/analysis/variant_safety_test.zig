@@ -518,3 +518,115 @@ test "a field of a global union that was never assigned is undefined, not inacti
     const field = refinements.at(refinements.at(results[0].refinement.?).pointer.info.to);
     try std.testing.expectEqual(7, field.scalar.analyte.undefined_safety.?.undefined.meta.line);
 }
+
+/// A union in a table of its own, with a branch for each entry of `checks` that starts with a switch
+/// case for that variant. Null is a branch without a check. The variants in `active` are active.
+fn UnionBranches(comptime count: usize) type {
+    return struct {
+        ctx: Context,
+        refinements: Refinements,
+        gid: Gid,
+        tables: [count]Refinements,
+
+        fn init(self: *@This(), active: []const usize, checks: [count]?usize) !void {
+            const allocator = std.testing.allocator;
+            self.ctx, self.refinements = initTest();
+            const metas = try allocator.alloc(?Meta, 3);
+            @memset(metas, null);
+            const fields = try allocator.alloc(?Gid, 3);
+            for (fields) |*field| field.* = try self.refinements.appendEntity(.{ .scalar = .{} });
+            for (active) |i| metas[i] = self.ctx.meta;
+            self.gid = try self.refinements.appendEntity(.{ .@"union" = .{
+                .fields = fields,
+                .type_id = 0,
+                .analyte = .{ .variant_safety = .{ .active_metas = metas } },
+            } });
+            for (&self.tables, checks) |*table, check| {
+                table.* = try self.refinements.clone(allocator);
+                if (check) |field_index| try self.narrow(table, field_index);
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            for (&self.tables) |*table| table.deinit();
+            self.refinements.deinit();
+            self.ctx.deinit();
+        }
+
+        fn narrow(self: *@This(), table: *Refinements, field_index: usize) !void {
+            var results: [2]Inst = @splat(.{ .refinement = self.gid });
+            try VariantSafety.switch_br(testState(&self.ctx, &results, table), 1, .{
+                .case_index = 0,
+                .num_cases = count,
+                .union_tag = .{ .union_inst = 0, .field_index = @intCast(field_index), .field_type = .{ .scalar = .{} } },
+            });
+        }
+
+        fn set(self: *@This(), table: *Refinements, field_index: usize) !void {
+            const ptr = try table.appendEntity(.{ .pointer = .{ .info = .{ .to = self.gid } } });
+            var results: [2]Inst = @splat(.{ .refinement = ptr });
+            try VariantSafety.set_union_tag(testState(&self.ctx, &results, table), 1, .{
+                .ptr = .{ .inst = 0 },
+                .field_index = field_index,
+                .ty = .{ .scalar = .{} },
+            });
+        }
+
+        fn merge(self: *@This(), into: *Refinements, tables: []Refinements) !void {
+            var branches: [count]?State = undefined;
+            var gids: [count]?Gid = undefined;
+            var results: [0]Inst = .{};
+            for (tables, 0..) |*table, i| {
+                branches[i] = testState(&self.ctx, &results, table);
+                gids[i] = self.gid;
+            }
+            try VariantSafety.merge(&self.ctx, .switch_br, into, self.gid, branches[0..tables.len], gids[0..tables.len]);
+        }
+
+        fn expectActive(self: *@This(), table: *Refinements, expected: [3]bool) !void {
+            const metas = table.at(self.gid).@"union".analyte.variant_safety.?.active_metas;
+            for (metas, expected) |meta, is_active| try std.testing.expectEqual(is_active, meta != null);
+        }
+    };
+}
+
+test "cases for variants that a union can't hold don't change it" {
+    var b: UnionBranches(3) = undefined;
+    try b.init(&.{1}, .{ 0, 1, 2 });
+    defer b.deinit();
+    // The case itself still sees its variant
+    try b.expectActive(&b.tables[0], .{ true, false, false });
+    try b.merge(&b.refinements, &b.tables);
+    try b.expectActive(&b.refinements, .{ false, true, false });
+}
+
+test "a store in a case for a variant that a union can't hold counts" {
+    var b: UnionBranches(2) = undefined;
+    try b.init(&.{1}, .{ 0, 1 });
+    defer b.deinit();
+    try b.set(&b.tables[0], 2);
+    try b.merge(&b.refinements, &b.tables);
+    try b.expectActive(&b.refinements, .{ false, true, true });
+}
+
+test "a merge forgets a variant that every branch replaced" {
+    var b: UnionBranches(2) = undefined;
+    try b.init(&.{1}, .{ null, null });
+    defer b.deinit();
+    for (&b.tables) |*table| try b.set(table, 0);
+    try b.merge(&b.refinements, &b.tables);
+    try b.expectActive(&b.refinements, .{ true, false, false });
+}
+
+test "a merge inside a case keeps what the case established" {
+    var b: UnionBranches(2) = undefined;
+    try b.init(&.{1}, .{ 0, 1 });
+    defer b.deinit();
+    var inner: [2]Refinements = undefined;
+    for (&inner) |*table| table.* = try b.tables[0].clone(std.testing.allocator);
+    defer for (&inner) |*table| table.deinit();
+    try b.merge(&b.tables[0], &inner);
+    try b.expectActive(&b.tables[0], .{ true, false, false });
+    try b.merge(&b.refinements, &b.tables);
+    try b.expectActive(&b.refinements, .{ false, true, false });
+}

@@ -4,6 +4,22 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Union variants after branches
+
+**Date:** 2026-12-28
+
+- **A `switch` over a union made its variant ambiguous.** Each case marks its variant
+  as active, and the merge took that for a store. `VariantSafety.tag_check` now records
+  that a variant comes from a check. Cases for a variant that the union can't hold don't
+  count in the merge unless they store to it.
+  (`test/cases/variant_safety/switch/switch_keeps_variant.zig`)
+- **A variant that every branch replaced still counted as active.** The merge only added
+  variants. (`branch_replaces_variant.zig`)
+- **What branches store in union globals is merged.** They were left out because of the
+  first bug. (`globals/global_branch_changes_variant.zig`)
+
+---
+
 ## Fix: Stores to globals in branches
 
 **Date:** 2026-12-28

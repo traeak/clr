@@ -64,6 +64,16 @@ pub const VariantSafety = struct {
     active_metas: []?Meta,
     undefined_meta: ?Meta = null,
     name_when_set: ?[]const u8 = null,
+    /// Set while the active variant comes from a check of the tag that disregarded what was known.
+    /// It then only holds in the branch after the check. Storing to the union resets it.
+    tag_check: ?TagCheck = null,
+
+    pub const TagCheck = enum {
+        /// The union could hold other variants too
+        possible,
+        /// The union was known to hold another variant, so the branch can't run
+        impossible,
+    };
 
     pub fn initModule(allocator: std.mem.Allocator) !void {
         _ = allocator;
@@ -79,6 +89,7 @@ pub const VariantSafety = struct {
             .active_metas = new_active_metas,
             .undefined_meta = self.undefined_meta,
             .name_when_set = self.name_when_set,
+            .tag_check = self.tag_check,
         };
     }
 
@@ -93,6 +104,7 @@ pub const VariantSafety = struct {
             hasher.update(&.{@as(u8, if (am != null) 1 else 0)});
         }
         hasher.update(&.{@as(u8, if (self.undefined_meta != null) 1 else 0)});
+        hasher.update(&.{if (self.tag_check) |check| @as(u8, @intFromEnum(check)) + 1 else 0});
     }
 
     /// Validate that variant_safety state is consistent with the union refinement.
@@ -175,6 +187,7 @@ pub const VariantSafety = struct {
         const vs = ensureState(refinements, u);
         for (vs.active_metas) |*m| m.* = null;
         vs.active_metas[field_idx] = ctx.meta;
+        vs.tag_check = null;
         vs.undefined_meta = null;
         vs.name_when_set = null;
     }
@@ -192,6 +205,7 @@ pub const VariantSafety = struct {
         }
         for (vs.active_metas) |*m| m.* = null;
         vs.active_metas[params.field_index] = state.ctx.meta;
+        vs.tag_check = null;
         vs.undefined_meta = null;
         vs.name_when_set = null;
     }
@@ -229,6 +243,7 @@ pub const VariantSafety = struct {
 
         const u = &pointee.@"union";
         const vs = ensureState(state.refinements, u);
+        vs.tag_check = null;
         if (is_undef) {
             for (vs.active_metas) |*m| m.* = null;
             vs.undefined_meta = state.ctx.meta;
@@ -414,6 +429,10 @@ pub const VariantSafety = struct {
         const source_u_ref = &refinements.at(source_pointee_gid).@"union";
         const source_vs_ref = &(source_u_ref.analyte.variant_safety orelse
             std.debug.panic("variant_safety.cond_br: source union lost variant_safety", .{}));
+        // The safety check before a field access looks like any other check, so it must not settle
+        // which of several variants is active.
+        source_vs_ref.tag_check = tagCheckFor(source_vs_ref.*, field_index) orelse
+            if (source_vs_ref.activeCount() > 1) .possible else null;
         for (source_vs_ref.active_metas) |*meta| {
             meta.* = null;
         }
@@ -469,6 +488,21 @@ pub const VariantSafety = struct {
         try updateVariantForUnion(refinements, pointee_gid, field_index, union_check.field_type, ctx);
     }
 
+    fn activeCount(self: VariantSafety) usize {
+        var count: usize = 0;
+        for (self.active_metas) |meta| {
+            if (meta != null) count += 1;
+        }
+        return count;
+    }
+
+    /// The `tag_check` of a union after a check for a variant: `impossible` if others are known to
+    /// be active, otherwise what earlier checks left.
+    fn tagCheckFor(vs: VariantSafety, field_index: usize) ?TagCheck {
+        if (vs.active_metas[field_index] == null and vs.activeCount() > 0) return .impossible;
+        return vs.tag_check;
+    }
+
     /// Helper to update variant_safety for a union at the given gid.
     /// Creates field entity if needed, clears all active variants, sets the specified one.
     fn updateVariantForUnion(refinements: *Refinements, union_gid: Gid, field_index: usize, field_type: ?tag.Type, ctx: *Context) !void {
@@ -490,6 +524,7 @@ pub const VariantSafety = struct {
         const u_ref = &refinements.at(union_gid).@"union";
         const vs_ref = &(u_ref.analyte.variant_safety orelse
             std.debug.panic("variant_safety.updateVariantForUnion: union gid {d} lost variant_safety", .{union_gid}));
+        vs_ref.tag_check = tagCheckFor(vs_ref.*, field_index);
 
         // Clear all active variants and set only this one
         for (vs_ref.active_metas) |*meta| {
@@ -634,71 +669,80 @@ pub const VariantSafety = struct {
         branches: []const ?State,
         branch_gids: []const ?Gid,
     ) !void {
-        _ = ctx;
-        _ = merge_tag;
         const orig_ref = refinements.at(orig_gid);
 
         // Only unions have variant_safety
         if (orig_ref.* != .@"union") return;
         const u = &orig_ref.@"union";
 
-        // Gather variant_safety from all reachable branches
-        var first_vs: ?VariantSafety = null;
+        // The result only has the variants that a path ends with. A function's own table is one of the
+        // paths when its early returns are merged into it.
+        const merged = ctx.allocator.alloc(?Meta, u.fields.len) catch @panic("out of memory");
+        defer ctx.allocator.free(merged);
+        @memset(merged, null);
+        const original = u.analyte.variant_safety;
+        if (merge_tag == .early_return) {
+            if (original) |vs| @memcpy(merged, vs.active_metas);
+        }
+        const original_check: ?TagCheck = if (original) |vs| vs.tag_check else null;
 
+        var has_state = false;
+        var is_stored = false;
         for (branches, branch_gids) |branch_opt, branch_gid_opt| {
-            const branch = branch_opt orelse continue;
-            const branch_gid = branch_gid_opt orelse continue;
+            const branch = branch_opt orelse continue; // unreachable branch
+            const branch_gid = branch_gid_opt orelse continue; // the branch doesn't have this union
             const branch_ref = branch.refinements.at(branch_gid);
             if (branch_ref.* != .@"union") continue;
-
-            const branch_vs = branch_ref.@"union".analyte.variant_safety orelse continue;
-            if (first_vs == null) {
-                first_vs = branch_vs;
+            const branch_vs = branch_ref.@"union".analyte.variant_safety orelse continue; // not tracked
+            has_state = true;
+            if (branch_vs.tag_check == null) is_stored = true;
+            const active_metas = contribution(original, branch_vs, merge_tag == .early_return) orelse continue;
+            for (merged, active_metas) |*meta, active| {
+                if (active != null) meta.* = active;
             }
         }
+        if (!has_state) return;
 
-        // If no branch has variant_safety, nothing to merge
-        const vs = first_vs orelse return;
+        // No path is known to end with a variant, or only ones that can't run
+        const has_active = for (merged) |meta| {
+            if (meta != null) break true;
+        } else false;
 
-        // Get or create variant_safety on orig
-        if (u.analyte.variant_safety == null) {
-            const allocator = refinements.list.allocator;
-            const active_metas = allocator.alloc(?Meta, vs.active_metas.len) catch @panic("out of memory");
-            for (active_metas) |*m| m.* = null;
-            u.analyte.variant_safety = .{ .active_metas = active_metas };
-        }
+        const vs = ensureState(refinements, u);
+        if (!has_active) return;
+        @memcpy(vs.active_metas, merged);
+        vs.tag_check = if (is_stored) null else original_check;
 
-        // Merge: mark as active any variant that was active in ANY reachable branch
-        for (branches, branch_gids) |branch_opt, branch_gid_opt| {
-            const branch = branch_opt orelse continue;
-            const branch_gid = branch_gid_opt orelse continue;
-            const branch_ref = branch.refinements.at(branch_gid);
-            if (branch_ref.* != .@"union") continue;
-
-            const branch_vs = branch_ref.@"union".analyte.variant_safety orelse continue;
-            // Re-fetch orig_vs each iteration since copyTo below may reallocate
-            const current_orig_vs = &refinements.at(orig_gid).@"union".analyte.variant_safety.?;
-            // Skip if different lengths (shouldn't happen for same union type)
-            if (current_orig_vs.active_metas.len != branch_vs.active_metas.len) continue;
-            for (current_orig_vs.active_metas, branch_vs.active_metas, 0..) |*orig_m, branch_m, i| {
-                if (branch_m != null) {
-                    orig_m.* = branch_m;
-                    // Ensure field entity exists - copy from branch if original is null
-                    // NOTE: We must re-fetch the union after copyTo since it may reallocate the list
-                    const current_u = &refinements.at(orig_gid).@"union";
-                    if (current_u.fields[i] == null) {
-                        const branch_u = branch_ref.@"union";
-                        if (branch_u.fields[i]) |branch_field_gid| {
-                            // Cross-table copy: properly copies pointer .to fields
-                            const branch_field_ref = branch.refinements.at(branch_field_gid).*;
-                            const copied_gid = Refinements.Refinement.copyTo(branch_field_ref, branch.refinements, refinements) catch @panic("out of memory");
-                            // Re-fetch after potential reallocation from copyTo
-                            refinements.at(orig_gid).@"union".fields[i] = copied_gid;
-                        }
-                    }
-                }
+        // Every active variant needs a field. Copy the missing ones from a branch that has them.
+        for (merged, 0..) |meta, i| {
+            if (meta == null) continue;
+            for (branches, branch_gids) |branch_opt, branch_gid_opt| {
+                if (refinements.at(orig_gid).@"union".fields[i] != null) break;
+                const branch = branch_opt orelse continue; // unreachable branch
+                const branch_gid = branch_gid_opt orelse continue; // the branch doesn't have this union
+                const branch_ref = branch.refinements.at(branch_gid);
+                if (branch_ref.* != .@"union") continue;
+                const branch_field_gid = branch_ref.@"union".fields[i] orelse continue; // not active there
+                const branch_field_ref = branch.refinements.at(branch_field_gid).*;
+                const copied_gid = Refinements.Refinement.copyTo(branch_field_ref, branch.refinements, refinements) catch @panic("out of memory");
+                // copyTo can grow the table, so look the union up again
+                refinements.at(orig_gid).@"union".fields[i] = copied_gid;
             }
         }
+    }
+
+    /// The variants that a path adds to a merge, null if it can't run. `original` is the state that the
+    /// branches started from.
+    fn contribution(original: ?VariantSafety, branch: VariantSafety, is_early_return: bool) ?[]const ?Meta {
+        const check = branch.tag_check orelse return branch.active_metas;
+        // Nothing was stored since the check, so the union still holds what it did before
+        if (original) |vs| {
+            if (vs.tag_check != null) return vs.active_metas; // the check was before the branches
+        }
+        if (check == .impossible) return null;
+        // Early returns can come from any depth, and the original may lack what was stored before the check
+        if (is_early_return) return branch.active_metas;
+        return if (original) |vs| vs.active_metas else branch.active_metas;
     }
 
     /// Initialize variant_safety for a global union.
@@ -805,6 +849,7 @@ pub const VariantSafety = struct {
                 const allocator = state.refinements.list.allocator;
                 if (u.analyte.variant_safety) |old_vs| old_vs.deinit(allocator);
                 u.analyte.variant_safety = src_vs.copy(allocator) catch @panic("OOM");
+                u.analyte.variant_safety.?.tag_check = null;
                 const dst_fields_len = u.fields.len;
 
                 // Also copy field entities for active variants.
@@ -858,6 +903,7 @@ pub const VariantSafety = struct {
                 if (u.analyte.variant_safety == null) {
                     const allocator = refinements.list.allocator;
                     u.analyte.variant_safety = src_vs.copy(allocator) catch @panic("OOM");
+                    u.analyte.variant_safety.?.tag_check = null;
                     // copyTo can grow the table and invalidate u, but not the field list
                     const dst_fields = u.fields;
 

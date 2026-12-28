@@ -153,10 +153,15 @@ Known gaps:
   paths, without the ones that return an error if others succeed.
 - What a function did through a pointer argument is merged from all paths. After
   `try init(&value)`, a value that is only left undefined on the error path is reported.
-- Which variant of a union in a global is active is not merged after branches, so a
-  change in a branch is missed. Checking the tag narrows the union in that branch, and a
-  merge can't tell that from a store. For a local union, it therefore reports an ambiguous
-  variant after a `switch` that has a case for another variant than the active one.
+
+### Union Variants
+
+- An `if` on the tag doesn't narrow the union for the code after it. After
+  `if (value != .int) return;`, `value.int` is reported if the union could hold
+  another variant. The compiler's own safety checks look the same, so narrowing there
+  would hide real errors.
+- If a function returns only from nested blocks, the variant from before the call still
+  counts as possible, even if every path replaces it.
 
 ### File descriptors
 
