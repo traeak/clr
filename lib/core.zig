@@ -26,6 +26,27 @@ pub fn dumpStackTrace(first_address: usize) void {
     }
 }
 
+/// Buffered file writer. Zig 0.16 moved files from std.fs to std.Io.
+pub const FileWriter = if (@hasDecl(std.Io, "File")) std.Io.File.Writer else std.fs.File.Writer;
+
+/// Writer the generated analyzers use to report on stdout. The caller must flush it.
+pub fn stdoutWriter(buffer: []u8) FileWriter {
+    if (@hasDecl(std.Io, "File")) {
+        return std.Io.File.stdout().writer(std.Options.debug_io, buffer);
+    } else {
+        return std.fs.File.stdout().writer(buffer); // Zig 0.15
+    }
+}
+
+test "stdoutWriter writes through the given buffer" {
+    var buf: [16]u8 = undefined;
+    var file_writer: FileWriter = stdoutWriter(&buf);
+    // Not flushed: stdout belongs to the test runner.
+    try file_writer.interface.writeAll("report");
+    try std.testing.expectEqualStrings("report", file_writer.interface.buffered());
+    try std.testing.expectEqual(@intFromPtr(&buf), @intFromPtr(file_writer.interface.buffered().ptr));
+}
+
 test "testValid checks are on in debug builds" {
     // Safety checks are also on in ReleaseSafe, where testValid stays off.
     if (!std.debug.runtime_safety) try std.testing.expect(!debug_mode);

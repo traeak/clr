@@ -315,7 +315,7 @@ test "generateFunction produces complete function" {
         \\    const results = try Inst.make_results_list(ctx.allocator, 4);
         \\    defer Inst.clear_results_list(results, ctx.allocator);
         \\
-        \\    var early_returns = @import("std").ArrayListUnmanaged(State){};
+        \\    var early_returns: @import("std").ArrayListUnmanaged(State) = .empty;
         \\    defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
         \\
         \\    const base_gid: Gid = @intCast(refinements.list.items.len);
@@ -355,10 +355,10 @@ test "epilogue generates correct output with typed return slot" {
         \\};
         \\
         \\var writer_buf: [4096]u8 = undefined;
-        \\var file_writer: std.fs.File.Writer = undefined;
+        \\var file_writer: clr.FileWriter = undefined;
         \\
         \\pub fn main() void {
-        \\    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+        \\    var gpa: std.heap.DebugAllocator(.{}) = .init;
         \\    defer _ = gpa.deinit();
         \\    const allocator = gpa.allocator();
         \\    clr.initAnalyses(allocator) catch |err| {
@@ -366,7 +366,7 @@ test "epilogue generates correct output with typed return slot" {
         \\        std.process.exit(1);
         \\    };
         \\    defer clr.deinitAnalyses();
-        \\    file_writer = std.fs.File.stdout().writer(&writer_buf);
+        \\    file_writer = clr.stdoutWriter(&writer_buf);
         \\    defer file_writer.interface.flush() catch {};
         \\    var ctx = Context.init(allocator, &file_writer.interface);
         \\    defer ctx.deinit();
@@ -1168,7 +1168,7 @@ test "generateFunction with simple cond_br block" {
         \\    const results = try Inst.make_results_list(ctx.allocator, 10);
         \\    defer Inst.clear_results_list(results, ctx.allocator);
         \\
-        \\    var early_returns = @import("std").ArrayListUnmanaged(State){};
+        \\    var early_returns: @import("std").ArrayListUnmanaged(State) = .empty;
         \\    defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
         \\
         \\    const base_gid: Gid = @intCast(refinements.list.items.len);
