@@ -138,10 +138,12 @@ Known gaps:
 - Whether memory was freed is not tied to which result a function returned. A
   function that frees only on success, called with an `errdefer` that frees on
   error, is reported as a `DoubleFree`.
-- `free` of a slice that is a constant on every analyzed path is reported, even if
-  it is empty (`var s: []u8 = &.{}; allocator.free(s);`), because lengths are not
-  tracked. `Io.Reader.allocRemaining` hits this through `ArrayList.toOwnedSlice`
-  (`test/cases/fd_safety/read_to_end_alloc_valid.zig`).
+- Slices are only known to be empty if they are a constant (`&.{}`) or derived from
+  one. Other lengths are not tracked, so `free` of a constant that becomes empty by
+  slicing (`"abc"[0..n]` with `n` zero at runtime) is reported.
+- Stores to a global in a branch are lost when the branches merge. A global that starts
+  as `&.{}` therefore still counts as empty after `if (c) global = "abc";`, and
+  `free(global)` is not reported.
 
 ### File descriptors
 

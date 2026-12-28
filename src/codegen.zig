@@ -1217,7 +1217,8 @@ fn srcString(info: *const FnInfo, ref: Ref) []const u8 {
                 }
             }
             // Default: use type string
-            break :blk typeToString(null, null, arena, ip, ty);
+            var visited: VisitedTypes = .{};
+            break :blk constantTypeString(arena, ip, ty, interned_idx, &visited);
         };
 
         const active_union_field_str = if (activeUnionFieldIndex(ip, interned_idx)) |field_index|
@@ -1391,8 +1392,10 @@ fn initializedTypeString(info: *const FnInfo, ty: InternPool.Index, init_val: In
     if (info.ip.isUndef(init_val)) {
         return clr_allocator.allocPrint(allocator, ".{{ .undefined = .{{ .to = &{s} }} }}", .{type_str}, null);
     }
-    const is_aggregate = info.ip.indexToKey(init_val) == .aggregate;
-    return if (is_aggregate) typeToStringForGlobalWithInit(allocator, info.ip, ty, init_val) else type_str;
+    return switch (info.ip.indexToKey(init_val)) {
+        .aggregate, .slice => typeToStringForGlobalWithInit(allocator, info.ip, ty, init_val),
+        else => type_str,
+    };
 }
 
 /// Check if an interned value is a pointer to a field of a user global struct.
@@ -1946,8 +1949,58 @@ pub fn typeToStringForGlobalWithInit(arena: std.mem.Allocator, ip: *const Intern
             return structTypeToStringWithInit(arena, ip, ty, init_key.aggregate);
         }
     }
-    // Fall back to standard conversion
-    return typeToStringForGlobal(arena, ip, ty);
+    if (init_val == .none) return typeToStringForGlobal(arena, ip, ty);
+    var visited: VisitedTypes = .{};
+    return constantTypeString(arena, ip, ty, init_val, &visited);
+}
+
+/// The type of a constant, marked with what the value says about it: which slices are empty, and
+/// which fields of a struct are undefined.
+fn constantTypeString(arena: std.mem.Allocator, ip: *const InternPool, ty: InternPool.Index, value: InternPool.Index, visited: *VisitedTypes) []const u8 {
+    switch (ip.indexToKey(value)) {
+        .slice => |slice| {
+            const type_str = typeToStringInner(null, null, arena, ip, ty, visited);
+            if (!isZero(ip, slice.len)) return type_str;
+            const pointer_end = " } }";
+            if (!std.mem.endsWith(u8, type_str, pointer_end)) @panic("the type of a slice is not a pointer");
+            return clr_allocator.allocPrint(arena, "{s}, .empty = true{s}", .{ type_str[0 .. type_str.len - pointer_end.len], pointer_end }, null);
+        },
+        .opt => |opt| if (opt.val != .none and !ip.isUndef(opt.val)) {
+            const type_key = ip.indexToKey(ty);
+            if (type_key == .opt_type) {
+                const payload_str = constantTypeString(arena, ip, type_key.opt_type, opt.val, visited);
+                return clr_allocator.allocPrint(arena, ".{{ .optional = .{{ .to = &{s} }} }}", .{payload_str}, null);
+            }
+        },
+        .error_union => |error_union| if (error_union.val == .payload and !ip.isUndef(error_union.val.payload)) {
+            const type_key = ip.indexToKey(ty);
+            if (type_key == .error_union_type) {
+                const payload_str = constantTypeString(arena, ip, type_key.error_union_type.payload_type, error_union.val.payload, visited);
+                return clr_allocator.allocPrint(arena, ".{{ .errorunion = .{{ .to = &{s} }} }}", .{payload_str}, null);
+            }
+        },
+        .aggregate => |aggregate| {
+            const has_fields = ip.indexToKey(ty) == .struct_type and !isAllocatorType(ip, ty) and !isHashMapType(ip, ty);
+            const is_nested = visited.contains(ty) and !isLeafAggregate(ip, ty);
+            if (has_fields and !is_nested and visited.count() <= 20) {
+                visited.put(arena, ty, {}) catch @panic("out of memory");
+                return aggregateValueToStringInner(arena, ip, ty, aggregate, visited);
+            }
+        },
+        else => {},
+    }
+    return typeToStringInner(null, null, arena, ip, ty, visited);
+}
+
+fn isZero(ip: *const InternPool, value: InternPool.Index) bool {
+    return switch (ip.indexToKey(value)) {
+        .int => |int| switch (int.storage) {
+            .u64 => |x| x == 0,
+            .i64 => |x| x == 0,
+            .big_int => |x| x.eqlZero(),
+        },
+        else => false,
+    };
 }
 
 /// Struct type string with per-field undefined tracking based on init values.
@@ -1984,7 +2037,10 @@ fn structTypeToStringWithInit(arena: std.mem.Allocator, ip: *const InternPool, t
             break :blk ip.indexToKey(field_val) == .undef;
         } else false;
 
-        const field_type_str = typeToStringInner(null, null, arena, ip, field_type, &visited);
+        const field_type_str = if (i < field_values.len and !field_is_undef)
+            constantTypeString(arena, ip, field_type, field_values[i], &visited)
+        else
+            typeToStringInner(null, null, arena, ip, field_type, &visited);
         if (field_is_undef) {
             // Wrap in .undefined
             const wrapped = clr_allocator.allocPrint(arena, ".{{ .undefined = .{{ .to = &{s} }} }}", .{field_type_str}, null);
@@ -2224,6 +2280,11 @@ fn getUnionFieldNameInfo(ip: *const InternPool, tag_type_idx: InternPool.Index, 
 /// This inspects each field's value to determine if it's undefined.
 /// Format: .{ .@"struct" = &.{ .type_id = ID, .fields = &.{ TYPE_OR_UNDEFINED, ... } } }
 fn aggregateValueToString(arena: std.mem.Allocator, ip: *const InternPool, type_index: InternPool.Index, agg: InternPool.Key.Aggregate) []const u8 {
+    var visited: VisitedTypes = .{};
+    return aggregateValueToStringInner(arena, ip, type_index, agg, &visited);
+}
+
+fn aggregateValueToStringInner(arena: std.mem.Allocator, ip: *const InternPool, type_index: InternPool.Index, agg: InternPool.Key.Aggregate, visited: *VisitedTypes) []const u8 {
     const loaded = ip.loadStructType(type_index);
     const field_types = loaded.field_types.get(ip);
     const field_values = agg.storage.values();
@@ -2232,8 +2293,6 @@ fn aggregateValueToString(arena: std.mem.Allocator, ip: *const InternPool, type_
     if (field_types.len == 0) {
         return clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{}} }} }}", .{type_id}, null);
     }
-
-    var visited: VisitedTypes = .{};
 
     // Build field types string with undefined info from values
     var result: std.ArrayListUnmanaged(u8) = .empty;
@@ -2248,7 +2307,10 @@ fn aggregateValueToString(arena: std.mem.Allocator, ip: *const InternPool, type_
         // Check if this field's value is undefined
         const is_field_undef = if (i < field_values.len) ip.isUndef(field_values[i]) else false;
 
-        const inner_type_str = typeToStringInner(null, null, arena, ip, field_type, &visited);
+        const inner_type_str = if (i < field_values.len and !is_field_undef)
+            constantTypeString(arena, ip, field_type, field_values[i], visited)
+        else
+            typeToStringInner(null, null, arena, ip, field_type, visited);
         // If field is undefined, wrap it in .undefined
         const field_type_str = if (is_field_undef)
             clr_allocator.allocPrint(arena, ".{{ .undefined = .{{ .to = &{s} }} }}", .{inner_type_str}, null)

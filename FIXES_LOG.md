@@ -4,6 +4,32 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Freeing empty constant slices
+
+**Date:** 2026-12-28
+
+- **`free` and `realloc` of an empty constant slice were reported.** `&.{}` was
+  tracked like any other constant. Codegen now marks the type of a zero-length slice
+  constant (`PointerType.empty`), and `PointerInfo.empty` carries the marker through
+  stores, slicing, calls and merges. It only counts while the target is constant memory.
+  (`test/cases/allocator_safety/slice/free_empty_constant.zig`)
+- **Storing a constant changed what the slot pointed to before.** The old target was
+  painted as constant memory in place, so freeing it through another pointer was
+  reported and losing it was not. The slot now gets a new target.
+  (`free_after_empty_store.zig`, `leak_by_empty_store.zig`)
+- **`@memcpy` and `@memmove` moved the destination.** They copied where the source
+  lives, so a buffer filled from a constant could not be freed and its leak was missed.
+  (`memcpy_from_constant.zig`, `memcpy_from_constant_leak.zig`)
+- **Branches that created different targets with the same GID were merged as one.**
+  The merge now compares the state of such targets. (`lib/analysis/memory_safety_test.zig`:
+  "a slice keeps the allocation of one branch...")
+- **Constants keep more of their value.** The targets of a global's initial value count as
+  constant memory, and so do those of an empty slice in an error union. Codegen also looks
+  into nested struct, optional and error union constants, so fields that are undefined
+  there are now tracked as undefined.
+
+---
+
 ## Fix: Breaks, block order and buffers that hid state on Zig 0.17.1
 
 **Date:** 2026-12-28

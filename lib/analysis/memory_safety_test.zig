@@ -3042,3 +3042,159 @@ test "the payload that a constant null doesn't have stays unassigned" {
     const payload = refinements.at(refinements.at(gid).optional.to);
     try std.testing.expect(refinements.at(payload.pointer.info.to).scalar.analyte.memory_safety.? == .placeholder);
 }
+
+const byte_slice: tag.Type = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } };
+const empty_byte_slice: tag.Type = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } }, .empty = true } };
+
+/// Slots of the tests below: %0 allocator, %1 variable of type []u8, the others are free to use.
+fn initSliceVariable(state: State) !void {
+    state.results[0].refinement = try state.refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+    try Inst.apply(state, 1, .{ .alloc = .{ .ty = byte_slice } });
+}
+
+fn storeConstant(state: State, index: usize, ty: tag.Type) !void {
+    try Inst.apply(state, index, .{ .store = .{ .ptr = .{ .inst = 1 }, .src = .{ .interned = .{ .ip_idx = 1000, .ty = ty } } } });
+}
+
+fn freeInst(state: State, index: usize, inst: usize) !void {
+    try Inst.call(state, index, null, .{ .void = {} }, &.{ .{ .inst = 0 }, .{ .inst = inst } }, "std.mem.Allocator.free");
+}
+
+test "free accepts a constant slice only if it is empty" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [8]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try initSliceVariable(state);
+
+    try storeConstant(state, 2, empty_byte_slice);
+    try Inst.apply(state, 3, .{ .load = .{ .ptr = .{ .inst = 1 } } });
+    try freeInst(state, 4, 3);
+
+    try storeConstant(state, 5, byte_slice);
+    try Inst.apply(state, 6, .{ .load = .{ .ptr = .{ .inst = 1 } } });
+    try std.testing.expectError(error.FreeGlobalMemory, freeInst(state, 7, 6));
+}
+
+test "slicing an empty slice keeps it empty" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [7]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try initSliceVariable(state);
+
+    try storeConstant(state, 2, empty_byte_slice);
+    try Inst.apply(state, 3, .{ .load = .{ .ptr = .{ .inst = 1 } } });
+    try Inst.apply(state, 4, .{ .slice_ptr = .{ .slice = 3 } });
+    try Inst.apply(state, 5, .{ .slice = .{ .ptr = .{ .inst = 4 }, .ty = byte_slice } });
+    try std.testing.expect(refinements.at(results[5].refinement.?).pointer.info.empty);
+}
+
+test "storing a constant slice leaves what the variable pointed to alone" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [6]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try initSliceVariable(state);
+
+    const old_slice = try appendAllocatedSlice(&ctx, &refinements, results[0].refinement.?, 100);
+    results[2].refinement = old_slice;
+    try Inst.apply(state, 3, .{ .store = .{ .ptr = .{ .inst = 1 }, .src = .{ .inst = 2 } } });
+    try storeConstant(state, 4, empty_byte_slice);
+
+    const old_region = refinements.at(refinements.at(old_slice).pointer.info.to);
+    try std.testing.expectEqual(.allocated, std.meta.activeTag(old_region.scalar.analyte.memory_safety.?));
+    try freeInst(state, 5, 2);
+}
+
+test "realloc of an empty constant slice allocates" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [5]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try initSliceVariable(state);
+
+    try storeConstant(state, 2, empty_byte_slice);
+    try Inst.apply(state, 3, .{ .load = .{ .ptr = .{ .inst = 1 } } });
+    try Inst.call(state, 4, null, .{ .errorunion = .{ .to = &byte_slice } }, &.{ .{ .inst = 0 }, .{ .inst = 3 } }, "std.mem.Allocator.realloc");
+
+    const new_slice = refinements.at(refinements.at(results[4].refinement.?).errorunion.to).pointer;
+    try std.testing.expect(!new_slice.info.empty);
+    try std.testing.expectEqual(.allocated, std.meta.activeTag(refinements.at(new_slice.info.to).scalar.analyte.memory_safety.?));
+}
+
+fn storeEmptyInBranch(state: State) !void {
+    try storeConstant(state, 2, empty_byte_slice);
+}
+
+fn storeLiteralInBranch(state: State) !void {
+    try storeConstant(state, 2, byte_slice);
+}
+
+fn freeAfterBranches(comptime then_fn: fn (State) anyerror!void, comptime else_fn: fn (State) anyerror!void) !void {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [8]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try initSliceVariable(state);
+    try Inst.cond_br(state, 3, then_fn, else_fn);
+    try Inst.apply(state, 4, .{ .load = .{ .ptr = .{ .inst = 1 } } });
+    try freeInst(state, 5, 4);
+}
+
+fn storeAllocationInBranch(state: State) !void {
+    state.results[6].refinement = try appendAllocatedSlice(state.ctx, state.refinements, state.results[0].refinement.?, 100);
+    try Inst.apply(state, 7, .{ .store = .{ .ptr = .{ .inst = 1 }, .src = .{ .inst = 6 } } });
+}
+
+test "a slice keeps the allocation of one branch and the empty constant of the other" {
+    try freeAfterBranches(storeAllocationInBranch, storeEmptyInBranch);
+    try freeAfterBranches(storeEmptyInBranch, storeAllocationInBranch);
+}
+
+test "a slice is only empty after branches if it is empty on all of them" {
+    try freeAfterBranches(storeEmptyInBranch, storeEmptyInBranch);
+    try std.testing.expectError(error.FreeGlobalMemory, freeAfterBranches(storeEmptyInBranch, storeLiteralInBranch));
+    try std.testing.expectError(error.FreeGlobalMemory, freeAfterBranches(storeLiteralInBranch, storeEmptyInBranch));
+}
+
+test "memcpy and memmove leave the destination where it is" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [7]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try initSliceVariable(state);
+    try storeConstant(state, 2, byte_slice);
+    try Inst.apply(state, 3, .{ .load = .{ .ptr = .{ .inst = 1 } } });
+    const dest_gid = try appendAllocatedSlice(&ctx, &refinements, results[0].refinement.?, 100);
+    results[4].refinement = dest_gid;
+
+    try Inst.apply(state, 5, .{ .memcpy = .{ .dest = .{ .inst = 4 }, .src = .{ .inst = 3 } } });
+    try std.testing.expectEqual(.allocated, std.meta.activeTag(refinements.at(refinements.at(dest_gid).pointer.info.to).scalar.analyte.memory_safety.?));
+    try Inst.apply(state, 6, .{ .memmove = .{ .dest = .{ .inst = 4 }, .src = .{ .inst = 3 } } });
+    try std.testing.expectEqual(.allocated, std.meta.activeTag(refinements.at(refinements.at(dest_gid).pointer.info.to).scalar.analyte.memory_safety.?));
+}
+
+test "free accepts an empty constant slice that was returned in an error union" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [5]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    results[0].refinement = try refinements.appendEntity(.{ .allocator = .{ .type_id = 100 } });
+
+    inline for (.{ empty_byte_slice, byte_slice }, 0..) |slice_type, i| {
+        const union_type: tag.Type = .{ .errorunion = .{ .to = &slice_type } };
+        const gid = try refinements.appendEntity(try tag.typeToRefinement(union_type, &refinements));
+        tag.splatInitInternedValue(&refinements, gid, union_type);
+        results[1 + i].refinement = refinements.at(gid).errorunion.to;
+    }
+    try freeInst(state, 3, 1);
+    try std.testing.expectError(error.FreeGlobalMemory, freeInst(state, 4, 2));
+}

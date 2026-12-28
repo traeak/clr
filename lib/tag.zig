@@ -90,7 +90,7 @@ pub fn typeToRefinement(ty: Type, refinements: *Refinements) !Refinement {
         .pointer => |child| blk: {
             const child_ref = try typeToRefinement(child.to.*, refinements);
             const child_idx = try refinements.appendEntity(child_ref);
-            break :blk .{ .pointer = .{ .info = .{ .to = child_idx } } };
+            break :blk .{ .pointer = .{ .info = .{ .to = child_idx, .empty = child.empty } } };
         },
         .optional => |child| blk: {
             const child_ref = try typeToRefinement(child.to.*, refinements);
@@ -1284,6 +1284,7 @@ fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid)
             if (src_ref.* == .pointer) {
                 // Share the same target
                 p.info.to = src_ref.pointer.info.to;
+                p.info.empty = src_ref.pointer.info.empty;
             } else if (src_ref.* == .pointer_union) {
                 retargetPointerSlot(refinements, dest_gid, src_gid);
             }
@@ -1420,6 +1421,7 @@ pub const Store = struct {
         } else false;
         if (src_gid == null) {
             try prepareInternedUnionStore(state, pointee_gid, self.src);
+            if (self.src == .interned) try retargetToConstant(state.refinements, pointee_gid, self.src.interned.ty);
         }
         if (!is_identity) {
             try splat(.store, state, index, self);
@@ -1446,6 +1448,7 @@ pub const Store = struct {
                         p.info.to = src.pointer.info.to;
                         p.info.raw_bytes = src.pointer.info.raw_bytes;
                         p.info.packed_field = src.pointer.info.packed_field;
+                        p.info.empty = src.pointer.info.empty;
                     } else if (src.* == .pointer_union) {
                         retargetPointerSlot(state.refinements, pointee_gid, src_ref);
                     }
@@ -1505,6 +1508,54 @@ pub const Store = struct {
         }
     }
 };
+
+fn isUnassignedTarget(refinements: *Refinements, gid: Gid) bool {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "is_unassigned_target")) return Analysis.is_unassigned_target(refinements, gid);
+    }
+    comptime unreachable;
+}
+
+/// Let every pointer in a slot point to constant memory, for a store of a constant of type `ty`.
+/// What it pointed to before is separate memory, which other pointers can still refer to.
+fn retargetToConstant(refinements: *Refinements, slot_gid: Gid, ty: Type) !void {
+    switch (ty) {
+        .pointer => |pointer| {
+            const slot = refinements.at(slot_gid).*;
+            if (slot != .pointer and slot != .pointer_union) return; // the slot was reinterpreted
+            const target_type = pointer.to.*;
+            const target_gid = if (slot == .pointer and isUnassignedTarget(refinements, slot.pointer.info.to))
+                slot.pointer.info.to
+            else
+                try refinements.appendEntity(try typeToRefinement(target_type, refinements));
+            splatInitInternedValue(refinements, target_gid, target_type);
+            const analyte = switch (slot) {
+                inline .pointer, .pointer_union => |p| p.analyte,
+                else => unreachable,
+            };
+            if (slot == .pointer_union) refinements.list.allocator.free(slot.pointer_union.members);
+            refinements.at(slot_gid).* = .{ .pointer = .{
+                .gid = slot_gid,
+                .analyte = analyte,
+                .info = .{ .to = target_gid, .empty = pointer.empty },
+            } };
+        },
+        .@"struct" => |struct_type| {
+            const slot = refinements.at(slot_gid).*;
+            if (slot != .@"struct") return;
+            for (slot.@"struct".fields, struct_type.fields) |field_gid, field_type| {
+                try retargetToConstant(refinements, field_gid, field_type);
+            }
+        },
+        .optional => |optional_type| {
+            const slot = refinements.at(slot_gid).*;
+            if (slot != .optional) return;
+            try retargetToConstant(refinements, slot.optional.to, optional_type.to.*);
+        },
+        // The type doesn't say whether an error union constant has a payload. The others have no pointer.
+        else => {},
+    }
+}
 
 fn prepareInternedUnionStore(state: State, pointee_gid: Gid, src: Src) !void {
     const interned = switch (src) {
@@ -2096,6 +2147,7 @@ pub const Slice = struct {
                     _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer = .{ .info = .{
                         .to = pointer.info.to,
                         .raw_bytes = pointer.info.raw_bytes,
+                        .empty = pointer.info.empty,
                     } } });
                     break :blk true;
                 },
@@ -2363,6 +2415,7 @@ pub fn PtrArith(comptime instr: anytype) type {
                     .pointer => |pointer| try state.refinements.appendEntity(.{ .pointer = .{ .info = .{
                         .to = pointer.info.to,
                         .raw_bytes = pointer.info.raw_bytes,
+                        .empty = pointer.info.empty,
                     } } }),
                     .pointer_union => |pointer_union| blk: {
                         const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
@@ -2402,6 +2455,7 @@ pub const ArrayToSlice = struct {
                 .pointer => |p| .{ .pointer = .{ .info = .{
                     .to = p.info.to,
                     .raw_bytes = p.info.raw_bytes,
+                    .empty = p.info.empty,
                 } } },
                 .pointer_union => |p| .{ .pointer_union = .{
                     .members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, p.members),
@@ -2445,6 +2499,7 @@ pub const SlicePtr = struct {
             .pointer => |pointer| _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer = .{ .info = .{
                 .to = pointer.info.to,
                 .raw_bytes = pointer.info.raw_bytes,
+                .empty = pointer.info.empty,
             } } }),
             .pointer_union => |pointer_union| blk: {
                 const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
@@ -2864,6 +2919,14 @@ pub fn splatInitInternedValue(refinements: *Refinements, gid: Gid, ty: Type) voi
         }
     }
     splatInitInterned(refinements, gid);
+}
+
+/// Mark what the initial value of a global points to as constant memory. `ty` is the type that the
+/// global was created from.
+pub fn splatInitGlobalTargets(refinements: *Refinements, gid: Gid, ty: Type) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "init_interned_targets")) Analysis.init_interned_targets(refinements, gid, ty);
+    }
 }
 
 fn splatInitErrorReturn(refinements: *Refinements, gid: Gid) void {
@@ -3714,7 +3777,9 @@ fn mergeRefinementRecursive(
             }
 
             var first_target: ?Gid = null;
+            var first_refinements: *Refinements = undefined; // set together with first_target
             var all_same = true;
+            var all_empty = true;
             var member_count: usize = 0;
             for (branches, branch_gids) |branch_opt, gid_opt| {
                 const branch = branch_opt orelse continue;
@@ -3722,14 +3787,21 @@ fn mergeRefinementRecursive(
                 const branch_ref = branch.refinements.at(gid).*;
                 if (branch_ref != .pointer) @panic("pointer merge branch did not contain a pointer");
                 member_count += 1;
+                if (!branch_ref.pointer.info.empty) all_empty = false;
                 if (first_target) |target| {
-                    if (target != branch_ref.pointer.info.to) all_same = false;
+                    // Entities that branches created can have the same GID and still differ
+                    const is_shared = target == branch_ref.pointer.info.to and
+                        (target < base_len or merge_tag == .early_return or
+                            first_refinements.hasSameState(target, branch.refinements, target));
+                    if (!is_shared) all_same = false;
                 } else {
                     first_target = branch_ref.pointer.info.to;
+                    first_refinements = branch.refinements;
                 }
             }
 
             if (member_count == 0) return;
+            refinements.at(orig_gid).pointer.info.empty = all_empty;
             if (all_same) {
                 const target = first_target.?;
                 if (target == p.info.to) {

@@ -111,6 +111,8 @@ pub const TypePayload = struct {
 pub const PointerType = struct {
     to: *const Type,
     multiplicity: Multiplicity = .single,
+    /// The type of a constant slice that is known to have no elements
+    empty: bool = false,
 };
 
 pub const IndirectedType = struct {

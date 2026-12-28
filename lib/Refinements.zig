@@ -98,6 +98,9 @@ pub const Refinement = union(enum) {
         /// If set, this pointer was created to represent `to` as raw bytes,
         /// which should be treated as region access.
         raw_bytes: ?RawBytes = null,
+        /// This is a constant slice without elements, or derived from one. There is no memory
+        /// behind it, so an allocator accepts it. False if the length is unknown.
+        empty: bool = false,
     };
 
     pub const Pointer = struct {
@@ -328,6 +331,7 @@ pub const Refinement = union(enum) {
         if (ref_tag == .pointer) {
             dst_data.info.packed_field = src_data.info.packed_field;
             dst_data.info.raw_bytes = src_data.info.raw_bytes;
+            dst_data.info.empty = src_data.info.empty;
         }
         const dst_to = if (ref_tag == .pointer) dst_data.info.to else dst_data.to;
         const src_to = if (ref_tag == .pointer) src_data.info.to else src_data.to;
@@ -574,6 +578,7 @@ pub const Refinement = union(enum) {
                         .to = copied_to,
                         .packed_field = p.info.packed_field,
                         .raw_bytes = p.info.raw_bytes,
+                        .empty = p.info.empty,
                     },
                 } });
             },
@@ -678,6 +683,7 @@ pub const Refinement = union(enum) {
                     .multiplicity = src_data.info.multiplicity,
                     .packed_field = src_data.info.packed_field,
                     .raw_bytes = src_data.info.raw_bytes,
+                    .empty = src_data.info.empty,
                 },
             } }
         else
@@ -979,6 +985,7 @@ fn createGlobalEntity(
             // No target - create from type structure
             const pointee_ref = tag.typeToRefinement(def.ty, self) catch @panic("typeToRefinement failed for global");
             pointee_gid = self.appendEntity(pointee_ref) catch @panic("appendEntity failed for global pointee");
+            tag.splatInitGlobalTargets(self, pointee_gid, def.ty);
         },
         .struct_fields => |field_ip_indices| {
             // Struct global with field pointer children.
@@ -1487,6 +1494,7 @@ fn hashCandidate(self: *Refinements, member: Refinement.PointerInfo) u64 {
     hasher.update(std.mem.asBytes(&hashRefinement(self.at(member.to).*)));
     hasher.update(&.{@intFromEnum(member.multiplicity)});
     if (member.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
+    hasher.update(&.{@intFromBool(member.empty)});
     return hasher.final();
 }
 
@@ -1495,6 +1503,11 @@ fn hashEntry(self: *Refinements, entry: Refinement.HashMapRef.Entry) u64 {
     hasher.update(std.mem.asBytes(&hashRefinement(self.at(entry.key).*)));
     hasher.update(std.mem.asBytes(&hashRefinement(self.at(entry.value).*)));
     return hasher.final();
+}
+
+/// Whether an entity and one in another table have the same analysis state, not counting what they point to.
+pub fn hasSameState(self: *Refinements, gid: Gid, other: *Refinements, other_gid: Gid) bool {
+    return hashRefinement(self.at(gid).*) == hashRefinement(other.at(other_gid).*);
 }
 
 fn hashRefinement(ref: Refinement) u64 {
@@ -1514,6 +1527,7 @@ fn hashRefinement(ref: Refinement) u64 {
         .pointer => |p| {
             hashAnalyte(p.analyte, &hasher);
             if (p.info.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
+            hasher.update(&.{@intFromBool(p.info.empty)});
         },
         .pointer_union => |p| {
             hashAnalyte(p.analyte, &hasher);

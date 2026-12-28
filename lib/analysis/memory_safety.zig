@@ -2125,7 +2125,7 @@ pub const MemorySafety = union(enum) {
 
         const src_elem_gid = getRegionElementGid(state, params.src) orelse return;
         const dest_elem_gid = getRegionElementGid(state, params.dest) orelse return;
-        copyMemorySafetyRecursive(state.refinements, dest_elem_gid, src_elem_gid);
+        copyElementMemorySafety(state.refinements, dest_elem_gid, src_elem_gid);
     }
 
     /// memmove: copy from src to dest (overlap allowed)
@@ -2135,7 +2135,14 @@ pub const MemorySafety = union(enum) {
 
         const src_elem_gid = getRegionElementGid(state, params.src) orelse return;
         const dest_elem_gid = getRegionElementGid(state, params.dest) orelse return;
-        copyMemorySafetyRecursive(state.refinements, dest_elem_gid, src_elem_gid);
+        copyElementMemorySafety(state.refinements, dest_elem_gid, src_elem_gid);
+    }
+
+    /// The elements that are copied can point to other memory, but the destination itself stays where it is.
+    fn copyElementMemorySafety(refinements: *Refinements, dest_gid: Gid, src_gid: Gid) void {
+        const dest_ms = getMemorySafety(refinements.at(dest_gid));
+        copyMemorySafetyRecursive(refinements, dest_gid, src_gid);
+        if (dest_ms) |ms| paintSpatialMemory(refinements, dest_gid, ms);
     }
 
     /// memset: set memory to value
@@ -3888,11 +3895,34 @@ pub const MemorySafety = union(enum) {
             },
             // There is no payload or value that points to something
             .null, .undefined => {},
-            // The type doesn't say whether the constant is an error, which has no payload
-            .errorunion => {},
+            // The type doesn't say whether the constant is an error, which has no payload. Only a
+            // value can be known to be empty, so that shows that there is one.
+            .errorunion => |errorunion| if (hasEmptySlice(errorunion.to.*)) {
+                init_interned_targets(refinements, refinements.at(gid).errorunion.to, errorunion.to.*);
+            },
             // A new union has no active field yet, and the others don't point to anything
             .@"union", .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .unimplemented => {},
         }
+    }
+
+    fn hasEmptySlice(ty: tag.Type) bool {
+        return switch (ty) {
+            .pointer => |pointer| pointer.empty,
+            .optional => |optional| hasEmptySlice(optional.to.*),
+            .errorunion => |errorunion| hasEmptySlice(errorunion.to.*),
+            .@"struct" => |struct_type| for (struct_type.fields) |field_type| {
+                if (hasEmptySlice(field_type)) break true;
+            } else false,
+            .null, .undefined, .@"union", .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .unimplemented => false,
+        };
+    }
+
+    /// Whether nothing was assigned yet to the pointer that `gid` is the target of, so that no other
+    /// pointer can refer to it.
+    pub fn is_unassigned_target(refinements: *Refinements, gid: Gid) bool {
+        // The target of a pointer that nothing was stored to has no state until its first store
+        const ms = getMemorySafety(refinements.at(gid)) orelse return true;
+        return ms == .placeholder;
     }
 
     /// Initialize unassigned pointer targets to .placeholder.
@@ -5669,6 +5699,9 @@ pub const MemorySafety = union(enum) {
         const ptr_idx: Gid = switch (slice_src) {
             .inst => |inst| results[inst].refinement orelse return error.InvalidReallocInput,
             .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse {
+                if (interned.ty == .pointer and interned.ty.pointer.empty) {
+                    return resolveAllocatorIdentity(results, refinements, allocator_src, "allocator_free") orelse error.InvalidReallocInput;
+                }
                 if (allow_interned_noop) return error.InternedNoOp;
                 return reportFreeGlobalMemory(ctx);
             },
@@ -5688,7 +5721,7 @@ pub const MemorySafety = union(enum) {
                 if (isAllocatedMember(refinements, member)) break true;
             } else false;
             for (members) |member| {
-                if (has_allocated and isInternedMember(refinements, member)) continue;
+                if (isInternedMember(refinements, member) and (has_allocated or member.empty)) continue;
                 try validateFreePointerMember(refinements, ctx, member, alloc_id, allow_interned_noop);
             }
             const slice_inst: ?usize = switch (slice_src) {
@@ -5705,6 +5738,11 @@ pub const MemorySafety = union(enum) {
             return alloc_id;
         }
         if (ptr_refinement.* != .pointer) return error.InvalidReallocInput;
+
+        // There is no memory behind an empty constant slice, so there is nothing to free
+        if (ptr_refinement.pointer.info.empty and isInternedMember(refinements, ptr_refinement.pointer.info)) {
+            return resolveAllocatorIdentity(results, refinements, allocator_src, "allocator_free") orelse error.InvalidReallocInput;
+        }
 
         if (ptr_refinement.pointer.analyte.memory_safety) |ptr_ms| {
             switch (ptr_ms) {

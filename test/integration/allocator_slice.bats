@@ -96,3 +96,71 @@ load test_helper
     [[ "$output" =~ "free of field pointer" ]]
     [[ "$output" =~ "ptr_arithmetic_free.main" ]]
 }
+
+@test "no false positive for freeing an empty constant slice" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/free_empty_constant.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no false positive for freeing the old slice after storing an empty one" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/free_after_empty_store.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects leak when an empty slice overwrites the only reference" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/leak_by_empty_store.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak_by_empty_store.main" ]]
+    [[ "$output" =~ "leak_by_empty_store.zig:8:18)" ]]
+    [[ "$output" =~ "allocated in leak_by_empty_store.main" ]]
+    [[ "$output" =~ "leak_by_empty_store.zig:5:41)" ]]
+}
+
+@test "detects free of a literal that replaced an empty slice" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/free_literal_after_empty.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "free of global/comptime memory in free_literal_after_empty.main" ]]
+    [[ "$output" =~ "free_literal_after_empty.zig:7:32)" ]]
+}
+
+@test "detects free of a literal that a callee stored over an empty slice" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/free_literal_stored_by_callee.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "free of global/comptime memory in free_literal_stored_by_callee.main" ]]
+    [[ "$output" =~ "free_literal_stored_by_callee.zig:10:32)" ]]
+}
+
+@test "detects free of a slice that is only empty on one path" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/free_empty_or_literal.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "free of global/comptime memory in free_empty_or_literal.main" ]]
+    [[ "$output" =~ "free_empty_or_literal.zig:11:32)" ]]
+}
+
+@test "no false positive for realloc of an empty constant slice" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/realloc_empty_constant.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects leak of a slice that was reallocated from an empty constant" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/realloc_empty_constant_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in realloc_empty_constant_leak.main" ]]
+    [[ "$output" =~ "realloc_empty_constant_leak.zig:7:9)" ]]
+    [[ "$output" =~ "'slice' allocated in realloc_empty_constant_leak.main" ]]
+    [[ "$output" =~ "realloc_empty_constant_leak.zig:6:33)" ]]
+}
+
+@test "no false positive for freeing a buffer after copying a constant into it" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/memcpy_from_constant.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects leak of a buffer that a constant was copied into" {
+    run compile_and_run "$TEST_CASES/allocator_safety/slice/memcpy_from_constant_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in memcpy_from_constant_leak.main" ]]
+    [[ "$output" =~ "memcpy_from_constant_leak.zig:8:4)" ]]
+    [[ "$output" =~ "allocated in memcpy_from_constant_leak.main" ]]
+    [[ "$output" =~ "memcpy_from_constant_leak.zig:7:36)" ]]
+}
