@@ -3872,13 +3872,6 @@ pub const MemorySafety = union(enum) {
         }
     }
 
-    /// Initialize unassigned pointer targets to .placeholder.
-    /// Used after paintSpatialMemory when initializing refinements created by typeToRefinement.
-    /// Pointers in the structure point to entities that don't have real values yet,
-    /// so their targets get .placeholder memory_safety.
-    /// IMPORTANT: Only paints if target doesn't already have memory_safety set.
-    /// This prevents overwriting caller-owned entities when store aliases a pointer
-    /// to point at an existing entity with valid memory_safety.
     /// What a constant points to is constant too, at every level. Marks those targets before `init`,
     /// which would take them for targets of unassigned pointers. `ty` is the type that the entity was
     /// created from.
@@ -3902,6 +3895,13 @@ pub const MemorySafety = union(enum) {
         }
     }
 
+    /// Initialize unassigned pointer targets to .placeholder.
+    /// Used after paintSpatialMemory when initializing refinements created by typeToRefinement.
+    /// Pointers in the structure point to entities that don't have real values yet,
+    /// so their targets get .placeholder memory_safety.
+    /// IMPORTANT: Only paints if target doesn't already have memory_safety set.
+    /// This prevents overwriting caller-owned entities when store aliases a pointer
+    /// to point at an existing entity with valid memory_safety.
     pub fn initPointerTargetsPlaceholder(refinements: *Refinements, gid: Gid) void {
         const ref = refinements.at(gid);
         switch (ref.*) {
@@ -4865,7 +4865,7 @@ pub const MemorySafety = union(enum) {
         args: []const tag.Src,
         fqn: []const u8,
     ) anyerror!bool {
-        // std.process.args constructs an iterator from OS-owned argv state. CLR
+        // std.process.Args.iterate constructs an iterator from OS-owned argv state. CLR
         // treats the iterator as an opaque scalar/interned boundary instead of
         // modeling its private stdlib layout. The self argument to skip/next is
         // already constrained by Zig's type checker and member-call lowering, so
@@ -5509,7 +5509,7 @@ pub const MemorySafety = union(enum) {
         }
     }
 
-    /// Handle mem.Allocator.alloc/dupe/dupeZ calls.
+    /// Handle mem.Allocator.alloc/dupe/dupeSentinel calls.
     /// The return structure (errorunion→ptr→region→element) is already created by Inst.call.
     /// We set memory_safety on the structure to track the slice allocation.
     fn handleAllocAlloc(state: State, index: usize, args: []const tag.Src) !void {

@@ -6,7 +6,7 @@ fn allocate_with(alloc: std.mem.Allocator) *u8 {
 
 pub fn main() u8 {
     // Create local GPA and pass its allocator to a function
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     const alloc = gpa.allocator();
 
     const ptr = allocate_with(alloc);

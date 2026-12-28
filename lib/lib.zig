@@ -8,6 +8,7 @@ pub const typeToRefinement = @import("tag.zig").typeToRefinement;
 pub const splatInitGlobal = @import("tag.zig").splatInitGlobal;
 pub const splatInit = @import("tag.zig").splatInit;
 pub const splatInitEntrypointReturnSlot = @import("tag.zig").splatInitEntrypointReturnSlot;
+pub const initEntrypointArg = @import("tag.zig").initEntrypointArg;
 pub const InitState = @import("tag.zig").InitState;
 pub const GlobalLocation = @import("tag.zig").GlobalLocation;
 pub const Gid = Refinements.Gid;

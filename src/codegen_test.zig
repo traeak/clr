@@ -338,11 +338,28 @@ test "generateFunction produces complete function" {
     try std.testing.expectEqualStrings(expected, result);
 }
 
+test "epilogue passes a value for each parameter of the entrypoint" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    const result = codegen.epilogue(123, ".{ .void = {} }", &.{ ".{ .scalar = .{} }", ".{ .allocator = .{ .type_id = 7 } }" });
+
+    try std.testing.expect(std.mem.indexOf(u8, result,
+        \\    const args = [_]Gid{
+        \\        clr.initEntrypointArg(&refinements, .{ .scalar = .{} }),
+        \\        clr.initEntrypointArg(&refinements, .{ .allocator = .{ .type_id = 7 } }),
+        \\    };
+        \\
+        \\    _ = fn_123(&ctx, &refinements, return_gid, &args) catch |err| {
+        \\
+    ) != null);
+}
+
 test "epilogue generates correct output with typed return slot" {
     initTestAllocator();
     defer deinitTestAllocator();
 
-    const result = codegen.epilogue(123, ".{ .ty = .{ .scalar = .{} } }");
+    const result = codegen.epilogue(123, ".{ .ty = .{ .scalar = .{} } }", &.{});
 
     const expected =
         \\const std = @import("std");
@@ -1264,7 +1281,7 @@ test "every cast that replaced bitcast is emitted as bitcast" {
 
 test "int_cast is emitted as intcast" {
     const datum: Data = .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = instRef(7) } };
-    try expectInstLine(.int_cast, datum, &.{}, "    try Inst.apply(state, 0, .{ .intcast = .{} });\n");
+    try expectInstLine(.int_cast, datum, &.{}, "    try Inst.apply(state, 0, .{ .intcast = .{ .src = .{ .inst = 7 } } });\n");
     try expectInstLine(.int_cast_safe, datum, &.{}, "    try Inst.apply(state, 0, .{ .intcast_safe = .{ .src = .{ .inst = 7 } } });\n");
 }
 
@@ -1370,5 +1387,61 @@ test "the initial value of a global is kept whether it is reported before or aft
         try std.testing.expectEqual(pointer_ip_idx, global.ip_idx);
         try std.testing.expectEqualStrings("from nav", global.type_str);
         try std.testing.expectEqual(1, global.children.union_field.active_field_index.?);
+    }
+}
+
+test "only whole names of descriptor functions are intercepted" {
+    for ([_][]const u8{ "Io.File.close", "Io.Dir.openFile", "os.linux.close", "os.linux.errno__func_1234", "posix.openat" }) |fqn| {
+        try std.testing.expect(codegen.shouldIntercept(fqn));
+    }
+    for ([_][]const u8{ "Io.File.closeMany", "Io.Dir.openFileAbsolute", "Io.File.stat", "os.linux.close_range", "posix.readlink", "app.os.linux.close" }) |fqn| {
+        try std.testing.expect(!codegen.shouldIntercept(fqn));
+    }
+}
+
+test "try_ptr is emitted with the pointer from its payload, not its type" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+
+    const ptr_ref = @as(Air.Inst.Index, @enumFromInt(5)).toRef();
+    const extra: []const u32 = &.{ 0, @intFromEnum(ptr_ref), 0 };
+    const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, extra, &.{});
+    const datum: Data = .{ .ty_pl = .{ .ty = no_type, .payload = 1 } };
+    const result = codegen._instLine(&info, .try_ptr, datum, 6, null);
+    try std.testing.expectEqualStrings("    try Inst.apply(state, 6, .{ .try_ptr = .{ .src = .{ .inst = 5 } } });\n", result);
+}
+
+test "the body of a block runs before what follows the block, whatever its indices are" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+
+    // The compiler expands safe casts in place, and appends the instructions of the expansion:
+    // %0 = block({ %3 = dbg_stmt; %4 = br %0 }); %1 = dbg_stmt; %2 = ret_safe
+    const tags: []const Tag = &.{ .block, .dbg_stmt, .ret_safe, .dbg_stmt, .br };
+    const data: []const Data = &.{
+        .{ .ty_pl = .{ .ty = no_type, .payload = 5 } },
+        .{ .dbg_stmt = .{ .line = 1, .column = 1 } },
+        .{ .un_op = @as(Air.Inst.Index, @enumFromInt(0)).toRef() },
+        .{ .dbg_stmt = .{ .line = 3, .column = 3 } },
+        .{ .br = .{ .block_inst = @enumFromInt(0), .operand = @as(Air.Inst.Index, @enumFromInt(3)).toRef() } },
+    };
+    const extra: []const u32 = &.{ 1, 3, 0, 1, 2, 2, 3, 4 };
+    const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, tags, data, extra, &.{});
+    const result = codegen.generateFunction(42, "test.main", &info, 10, "test.zig");
+
+    var pos: usize = 0;
+    for ([_][]const u8{ "(state, 0, .{ .block", "(state, 3, .{ .dbg_stmt", "(state, 4, .{ .br", "(state, 1, .{ .dbg_stmt", "(state, 2, .{ .ret_safe" }) |line| {
+        pos = std.mem.indexOfPos(u8, result, pos, line) orelse {
+            std.debug.print("{s} is missing or too early in:\n{s}\n", .{ line, result });
+            return error.WrongOrder;
+        };
     }
 }

@@ -79,7 +79,8 @@ underlying object's multiplicity.
 
 ### Process Arguments
 
-`std.process.args` and its `ArgIterator` helpers are treated as an opaque stdlib
+The parameter of `main` is treated as defined, interned data.
+`std.process.Args.iterate` and its iterator helpers are treated as an opaque stdlib
 boundary. CLR does not model the iterator's internal stdlib layout. Instead, the
 args/init path produces an opaque scalar marked `.interned` (this is strictly 
 not true, but it is a reasonable elision), and iterator operations such as `skip` 
@@ -136,8 +137,17 @@ Known gaps:
   implemented and panics. Conflicting origins are reported.
 - Whether memory was freed is not tied to which result a function returned. A
   function that frees only on success, called with an `errdefer` that frees on
-  error, is reported as a `DoubleFree`. `File.readToEndAlloc` hits this through
-  `ArrayList.toOwnedSlice` (`test/cases/fd_safety/read_to_end_alloc_valid.zig`).
+  error, is reported as a `DoubleFree`.
+- `free` of a slice that is a constant on every analyzed path is reported, even if
+  it is empty (`var s: []u8 = &.{}; allocator.free(s);`), because lengths are not
+  tracked. `Io.Reader.allocRemaining` hits this through `ArrayList.toOwnedSlice`
+  (`test/cases/fd_safety/read_to_end_alloc_valid.zig`).
+
+### File descriptors
+
+- The two descriptors that `pipe` returns are not tracked: they are elements of one
+  array, and array elements share one state.
+- A slice of a single item (`(&x)[0..1]`) is reported as pointer arithmetic.
 
 ### Aliasing safety
 

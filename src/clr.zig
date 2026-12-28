@@ -85,6 +85,8 @@ pub const FuncMir = struct {
     /// Return type string for entrypoints (e.g., ".{ .id = null, .ty = .{ .scalar = .{} } }")
     /// Used to initialize the return slot with proper type structure
     return_type: ?[]const u8 = null,
+    /// Type strings of an entrypoint's parameters, used to create the values it is called with
+    param_types: []const []const u8 = &.{},
 };
 
 // Collection of MIR structs
@@ -432,6 +434,17 @@ fn generate(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, func_index: u32, air_
     // Update location info for any globals that were registered during codegen
     updateGlobalLocations(zcu);
 
+    // The caller of an entrypoint isn't analyzed, so its parameters are created from their types.
+    // This registers names, so it comes before the maps are converted.
+    const param_types: []const []const u8 = if (is_entrypoint) blk: {
+        const type_strs = clr_codegen.extractFunctionParamTypes(&name_map, &field_map, arena.allocator(), ip, @enumFromInt(func_index));
+        const result = clr_allocator.allocator().alloc([]const u8, type_strs.len) catch @panic("out of memory");
+        for (result, type_strs) |*copy, type_str| {
+            copy.* = clr_allocator.allocator().dupe(u8, type_str) catch @panic("out of memory");
+        }
+        break :blk result;
+    } else &.{};
+
     // Convert hash maps to slices for storage on FuncMir
     const name_mappings = convertNameMapToSlice(&name_map);
     const field_mappings = convertFieldMapToSlice(&field_map);
@@ -456,6 +469,7 @@ fn generate(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, func_index: u32, air_
         .name_mappings = name_mappings,
         .field_mappings = field_mappings,
         .return_type = return_type,
+        .param_types = param_types,
     };
     return @ptrCast(mir);
 }
@@ -667,10 +681,12 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     // Find entrypoint first
     var entrypoint_index: ?u32 = null;
     var entrypoint_return_type: ?[]const u8 = null;
+    var entrypoint_param_types: []const []const u8 = &.{};
     for (mir_list.items) |mir| {
         if (mir.entrypoint) {
             entrypoint_index = mir.func_index;
             entrypoint_return_type = mir.return_type;
+            entrypoint_param_types = mir.param_types;
             break;
         }
     }
@@ -731,7 +747,7 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     // Write epilogue (imports and main function)
     if (entrypoint_index) |idx| {
         applyNavGlobals();
-        const entry_text = clr_codegen.epilogue(idx, entrypoint_return_type);
+        const entry_text = clr_codegen.epilogue(idx, entrypoint_return_type, entrypoint_param_types);
         file.writeAll(entry_text);
     }
 

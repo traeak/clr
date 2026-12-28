@@ -1,4 +1,4 @@
-// Test that GeneralPurposeAllocator works with error paths.
+// Test that DebugAllocator works with error paths.
 // This triggers array_elem_val with interned source in GPA's detectLeaks.
 
 const std = @import("std");
@@ -11,7 +11,7 @@ fn mayAllocate(allocator: std.mem.Allocator, should_fail: bool) !*u8 {
 }
 
 pub fn main() u8 {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

@@ -27,11 +27,11 @@ const State = @import("../lib.zig").State;
 // aliasing:  not implemented yet.
 
 pub const FdType = enum {
-    file, // posix.open/openat
-    socket, // posix.socket/accept
-    pipe, // posix.pipe/pipe2
-    epoll, // posix.epoll_create
-    dup, // posix.dup/dup2
+    file, // open/openat, Io.File, Io.Dir
+    socket, // socket/accept, Io.net
+    pipe, // not tracked yet, see call
+    epoll, // epoll_create/epoll_create1
+    dup, // dup/dup2/dup3
     // note: leakage of stdio is tolerated.
     stdio, // any function that returns stdin or stdout.
 };
@@ -122,51 +122,54 @@ pub const FdSafety = struct {
     ) anyerror!bool {
         _ = return_type;
 
-        // posix.open/openat returns fd_t!OpenError
+        // The result is an integer that may be an error, so nothing that is calculated from it is a descriptor
+        if (gates.isLinuxErrno(fqn)) return true;
+
+        // Most std.Io functions are analyzed too, so this doesn't intercept them
+        if (gates.isIoUse(fqn)) try checkFdUse(state, args);
+
+        if (gates.isIoFileOpen(fqn)) {
+            try handleFdOpen(state, index, .file, fqn);
+            return true;
+        }
+
+        if (gates.isIoSocketOpen(fqn)) {
+            try handleFdOpen(state, index, .socket, fqn);
+            return true;
+        }
+
         if (gates.isPosixOpen(fqn) or gates.isPosixOpenat(fqn)) {
-            try handleFdOpen(state, index, .file);
+            try handleFdOpen(state, index, .file, fqn);
             return true;
         }
 
-        // posix.socket returns socket_t!SocketError
-        if (gates.isPosixSocket(fqn)) {
-            try handleFdOpen(state, index, .socket);
+        if (gates.isPosixSocket(fqn) or gates.isPosixAccept(fqn)) {
+            try handleFdOpen(state, index, .socket, fqn);
             return true;
         }
 
-        // posix.accept returns socket_t!AcceptError
-        if (gates.isPosixAccept(fqn)) {
-            try handleFdOpen(state, index, .socket);
-            return true;
-        }
-
-        // posix.epoll_create returns fd_t!EpollCreateError
         if (gates.isPosixEpollCreate(fqn)) {
-            try handleFdOpen(state, index, .epoll);
+            try handleFdOpen(state, index, .epoll, fqn);
             return true;
         }
 
-        // posix.dup returns fd_t!DupError
         if (gates.isPosixDup(fqn)) {
-            try handleFdOpen(state, index, .dup);
+            try handleFdOpen(state, index, .dup, fqn);
             return true;
         }
 
-        // posix.dup2 returns void!DupError and replaces the destination fd.
+        // dup2 replaces the destination fd, which is its second argument.
         if (gates.isPosixDup2(fqn)) {
             try handleFdDup2(state, args);
             return true;
         }
 
-        // posix.pipe returns struct with read/write fds
-        if (gates.isPosixPipe(fqn)) {
-            try handlePipeOpen(state, index);
-            return true;
-        }
+        // Both ends of a pipe are in one array, which has a single refinement for all elements.
+        // Tracking that would report the second close as a double close, so pipes aren't tracked.
+        if (gates.isPosixPipe(fqn) or gates.isIoThreadedPipe(fqn)) return true;
 
-        // posix.close takes fd and returns void
-        if (gates.isPosixClose(fqn)) {
-            try handleFdClose(state, index, args);
+        if (gates.isPosixClose(fqn) or gates.isIoClose(fqn)) {
+            try handleFdClose(state, args);
             return true;
         }
 
@@ -188,31 +191,46 @@ pub const FdSafety = struct {
         return false;
     }
 
-    /// Handle posix.open/openat/socket/accept/etc. calls.
-    /// Creates fd refinement (scalar) with open state.
-    fn handleFdOpen(state: State, index: usize, fd_type: FdType) !void {
-        // Result is errorunion -> scalar (fd_t is i32)
-        const eu_idx = state.results[index].refinement orelse
+    /// Handle calls that return a new descriptor: an error union, or a plain integer for syscalls.
+    fn handleFdOpen(state: State, index: usize, fd_type: FdType, fqn: []const u8) !void {
+        const result_gid = state.results[index].refinement orelse
             std.debug.panic("fd_safety.handleFdOpen: result instruction {d} has no refinement", .{index});
-        const eu_ref = state.refinements.at(eu_idx);
-        if (eu_ref.* != .errorunion) {
-            std.debug.panic("fd_safety.handleFdOpen: expected errorunion result, got {s}", .{@tagName(eu_ref.*)});
-        }
+        const payload_gid = if (gates.isRawSyscall(fqn)) result_gid else state.refinements.at(result_gid).errorunion.to;
 
-        const fd_idx = eu_ref.errorunion.to;
-        const fd_ref = state.refinements.at(fd_idx);
-        if (fd_ref.* != .scalar) {
-            std.debug.panic("fd_safety.handleFdOpen: expected scalar fd payload, got {s}", .{@tagName(fd_ref.*)});
-        }
-
-        fd_ref.scalar.analyte.fd_safety = try createTracked(.{
+        const fd_gid = handleOf(state.refinements, payload_gid);
+        state.refinements.at(fd_gid).scalar.analyte.fd_safety = try createTracked(.{
             .trace = state.ctx.captureTrace(),
             .fd_type = fd_type,
         });
     }
 
-    /// Handle posix.dup2 calls. dup2 returns void on success, so fd state belongs
-    /// on the second argument rather than the call result.
+    /// The descriptor of an argument or result: a descriptor itself, or a std.Io type that has one.
+    /// It comes first in all of them: File.handle, Dir.handle, Socket.handle, Stream.socket and
+    /// Server.socket. Methods can take their receiver by pointer.
+    pub fn handleOf(refinements: *Refinements, gid: Gid) Gid {
+        return switch (refinements.at(gid).*) {
+            .scalar => gid,
+            .pointer => |p| handleOf(refinements, p.info.to),
+            .@"struct" => |s| handleOf(refinements, s.fields[0]),
+            else => |ref| std.debug.panic("fd_safety.handleOf: expected a descriptor, got {s}", .{@tagName(ref)}),
+        };
+    }
+
+    /// The descriptor that a call gets as its first argument, or null if it is a constant.
+    pub fn handleArg(state: State, args: []const tag.Src) ?Gid {
+        // args[0] exists because every gate that leads here is for functions that take a descriptor
+        const gid = switch (args[0]) {
+            .inst => |inst| state.results[inst].refinement orelse
+                std.debug.panic("fd_safety.handleArg: instruction {d} has no refinement", .{inst}),
+            // A constant isn't tracked, unless it is the address of a global
+            .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse return null,
+            .fnptr => std.debug.panic("fd_safety.handleArg: a descriptor can't be a function", .{}),
+        };
+        return handleOf(state.refinements, gid);
+    }
+
+    /// Handle dup2 calls. The new descriptor is the second argument, so fd state belongs
+    /// on that rather than on the call result.
     fn handleFdDup2(state: State, args: []const tag.Src) !void {
         if (args.len < 2) return;
 
@@ -237,81 +255,23 @@ pub const FdSafety = struct {
         });
     }
 
-    /// Handle posix.pipe calls.
-    /// pipe returns a struct with read_fd and write_fd, both need tracking.
-    fn handlePipeOpen(state: State, index: usize) !void {
-        const result_idx = state.results[index].refinement orelse
-            std.debug.panic("fd_safety.handlePipeOpen: result instruction {d} has no refinement", .{index});
-        const result_ref = state.refinements.at(result_idx);
-
-        // If it's an errorunion, follow to the payload
-        const payload_idx = if (result_ref.* == .errorunion)
-            result_ref.errorunion.to
-        else
-            result_idx;
-
-        const payload_ref = state.refinements.at(payload_idx);
-
-        // If it's a struct with 2 fields (read_fd, write_fd), mark each
-        if (payload_ref.* == .@"struct") {
-            for (payload_ref.@"struct".fields) |field_gid| {
-                const field_ref = state.refinements.at(field_gid);
-                if (field_ref.* == .scalar) {
-                    field_ref.scalar.analyte.fd_safety = try createTracked(.{
-                        .trace = state.ctx.captureTrace(),
-                        .fd_type = .pipe,
-                    });
-                }
-            }
-        } else {
-            std.debug.panic("fd_safety.handlePipeOpen: expected pipe payload struct, got {s}", .{@tagName(payload_ref.*)});
-        }
-    }
-
-    /// Handle posix.close calls.
     /// Checks for double-close and marks fd as closed.
-    fn handleFdClose(state: State, index: usize, args: []const tag.Src) !void {
-        _ = index; // close returns void
-
-        // close signature: close(fd) -> args[0]=fd
-        if (args.len < 1) return;
-
-        // Get fd refinement
-        const fd_idx: Gid = switch (args[0]) {
-            .inst => |inst| state.results[inst].refinement orelse
-                std.debug.panic("fd_safety.handleFdClose: fd instruction {d} has no refinement", .{inst}),
-            .interned, .fnptr => return, // Can't track interned fds
-        };
-
-        const fd_ref = state.refinements.at(fd_idx);
-        if (fd_ref.* != .scalar) return;
-
-        const fd_safety = fd_ref.scalar.analyte.fd_safety orelse return;
-        // Check for double-close
+    fn handleFdClose(state: State, args: []const tag.Src) !void {
+        const fd_gid = handleArg(state, args) orelse return; // a constant isn't tracked
+        // Descriptors that weren't opened in the program aren't tracked
+        const fd_safety = state.refinements.at(fd_gid).scalar.analyte.fd_safety orelse return;
         if (fd_safety.closed) |prev_close| {
             return reportDoubleClose(state.ctx, getTracked(fd_safety.ref).opened, prev_close);
         }
 
-        // Mark as closed
         markClosed(state.refinements, fd_safety.ref, .{ .trace = state.ctx.captureTrace() });
     }
 
     /// Check fd arguments for use-after-close.
     fn checkFdUse(state: State, args: []const tag.Src) !void {
-        // First arg is typically the fd
-        if (args.len < 1) return;
-
-        const fd_idx: Gid = switch (args[0]) {
-            .inst => |inst| state.results[inst].refinement orelse
-                std.debug.panic("fd_safety.checkFdUse: fd instruction {d} has no refinement", .{inst}),
-            .interned, .fnptr => return,
-        };
-
-        const fd_ref = state.refinements.at(fd_idx);
-        if (fd_ref.* != .scalar) return;
-
-        const fd_safety = fd_ref.scalar.analyte.fd_safety orelse return;
-        // Check for use-after-close
+        const fd_gid = handleArg(state, args) orelse return; // a constant isn't tracked
+        // Descriptors that weren't opened in the program aren't tracked
+        const fd_safety = state.refinements.at(fd_gid).scalar.analyte.fd_safety orelse return;
         if (fd_safety.closed) |close_site| {
             return reportUseAfterClose(state.ctx, getTracked(fd_safety.ref).opened, close_site);
         }
@@ -615,6 +575,17 @@ pub const FdSafety = struct {
             },
             else => {},
         }
+    }
+
+    /// A descriptor that is cast to another type is still that descriptor. Syscalls return it as a usize.
+    pub fn transfer_op(state: State, index: usize, params: tag.TransferOp) !void {
+        const src_gid: Gid = switch (params.src) {
+            .inst => |inst| state.results[inst].refinement.?,
+            .interned, .fnptr => return, // constants aren't tracked
+        };
+        const src_ref = state.refinements.at(src_gid);
+        if (src_ref.* != .scalar) return; // only scalars can be descriptors
+        state.refinements.at(state.results[index].refinement.?).scalar.analyte.fd_safety = src_ref.scalar.analyte.fd_safety;
     }
 
     pub fn bit_and(state: State, index: usize, params: tag.BinOp(.bit_and)) !void {

@@ -325,8 +325,12 @@ pub const Bitcast = struct {
                 // Try to look up as tracked global first
                 if (state.refinements.getGlobal(interned.ip_idx)) |global_gid| {
                     state.results[index].refinement = global_gid;
+                } else {
+                    // Not tracked - comptime constant, which has the destination type from here on
+                    const gid = try state.refinements.appendEntity(try typeToRefinement(self.ty, state.refinements));
+                    splatInitInternedValue(state.refinements, gid, self.ty);
+                    state.results[index].refinement = gid;
                 }
-                // Not tracked - comptime constant, handled by analysis modules
             },
             .fnptr => {},
         }
@@ -1966,16 +1970,6 @@ pub const RetAddr = struct {
     }
 };
 
-/// Entity operation: UNIMPLEMENTED
-/// Intcast converts between integer types.
-/// TODO: Should inherit undefined state from source operand.
-pub const Intcast = struct {
-    pub fn apply(self: @This(), state: State, index: usize) !void {
-        _ = self;
-        _ = try Inst.clobberInst(state.refinements, state.results, index, .unimplemented);
-    }
-};
-
 /// Entity operation: CREATE
 /// AggregateInit creates a struct/array/tuple from element values.
 /// The created aggregate incorporates analysis state from source elements.
@@ -2569,7 +2563,7 @@ pub const AnyTag = union(enum) {
     repeat: Repeat,
     dbg_empty_stmt: Void,
     dbg_inline_block: DbgInlineBlock,
-    intcast: Intcast,
+    intcast: TransferOp,
     is_non_err: IsNonErr,
     is_non_null: IsNonNull,
     is_non_null_ptr: IsNonNullPtr,
@@ -2984,6 +2978,15 @@ pub fn splatInitEntrypointReturnSlot(refinements: *Refinements, gid: Gid, ctx: ?
                 @panic("entrypoint return-slot initialization requires Context"));
         }
     }
+}
+
+/// Create the value of a parameter of the entrypoint. The runtime's startup code makes it before
+/// the program starts and it outlives the program, so it is initialized like a constant.
+pub fn initEntrypointArg(refinements: *Refinements, ty: Type) Gid {
+    const ref = typeToRefinement(ty, refinements) catch @panic("out of memory creating an entrypoint argument");
+    const gid = refinements.appendEntity(ref) catch @panic("out of memory creating an entrypoint argument");
+    splatInitInternedValue(refinements, gid, ty);
+    return gid;
 }
 
 /// Initialize a call's return slot.
@@ -5210,6 +5213,24 @@ test "slice_ptr produces pointer to region (multi-item pointer)" {
     // The region should point to the same element
     try std.testing.expectEqual(.region, pointee_ref.getMultiplicity());
     try std.testing.expectEqual(element_gid, pointee_gid);
+}
+
+test "bitcast of a constant has a value that the next cast can use" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try Inst.make_results_list(allocator, 2);
+    defer Inst.clear_results_list(results, allocator);
+    const state = testState(&ctx, results, &refinements);
+
+    try Inst.apply(state, 0, .{ .bitcast = .{ .src = .{ .interned = .{ .ip_idx = 125, .ty = .{ .scalar = .{} } } }, .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 1, .{ .intcast = .{ .src = .{ .inst = 0 } } });
+    try std.testing.expectEqual(.scalar, std.meta.activeTag(refinements.at(results[1].refinement.?).*));
+    refinements.testValid(0);
 }
 
 test "bitcast preserves existing region element refinement" {

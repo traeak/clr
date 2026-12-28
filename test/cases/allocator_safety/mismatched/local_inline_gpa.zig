@@ -1,8 +1,8 @@
 const std = @import("std");
 
 pub fn main() u8 {
-    // Local GeneralPurposeAllocator - use allocator() inline
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    // Local DebugAllocator - use allocator() inline
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
 
     // Allocate with GPA - inline call to .allocator().create()
     const ptr = gpa.allocator().create(u8) catch return 1;

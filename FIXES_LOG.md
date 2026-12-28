@@ -4,6 +4,28 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Breaks, block order and buffers that hid state on Zig 0.17.1
+
+**Date:** 2026-12-28
+
+- **A break in a called function left a loop of its caller.** Blocks are numbered per
+  function, but `br` looked for its block in the loops of all active functions. A
+  match merged the callee's results into the caller, which could panic, and dropped the
+  callee's path. `Inst.call` now hides the caller's loops.
+  (`test/cases/misc/loop_calls_function_with_loop.zig`)
+- **Blocks ran after the code that follows them.** The compiler expands safe casts into
+  blocks and appends their instructions, and codegen ordered instructions by index. It
+  now follows the bodies. (`src/codegen_test.zig`: "the body of a block runs before...")
+- **A pointer copied from a branch could point to an unrelated entity.** The copy
+  compared the target with the current table length instead of the length that both
+  tables shared. (`lib/Refinements.zig`: "...doesn't take an unrelated entity...")
+- **A `bitcast` of a constant had no value.** The next cast then panicked, for example
+  in a store to a packed struct field. (`lib/tag.zig`: "bitcast of a constant...")
+- **Reading didn't define an undefined buffer.** The helper keeps undefined states.
+  (`test/cases/undefined_safety/posix/read_defines_buffer.zig`)
+
+---
+
 ## Fix: Stale table pointers when storing optionals and creating value iterators
 
 **Date:** 2026-12-27

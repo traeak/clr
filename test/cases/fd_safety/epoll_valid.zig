@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn main() !void {
-    const fd = try std.posix.epoll_create1(0);
-    std.posix.close(fd);
+    const fd: i32 = @intCast(std.os.linux.epoll_create1(0));
+    _ = std.os.linux.close(fd);
     // OK: properly opened and closed
 }

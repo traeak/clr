@@ -150,3 +150,15 @@ load test_helper
     run compile_and_run "$TEST_CASES/variant_safety/br_state_tracking.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no false positive for a union created from a runtime value" {
+    run compile_and_run "$TEST_CASES/variant_safety/union_init_runtime_valid.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects inactive variant access of a union created from a runtime value" {
+    run compile_and_run "$TEST_CASES/variant_safety/union_init_runtime_inactive.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "access of inactive union variant" ]]
+    [[ "$output" =~ "union_init_runtime_inactive.zig:7" ]]
+}

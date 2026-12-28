@@ -288,3 +288,8 @@ load test_helper
     [[ "$output" =~ "allocated in infinite_loop_return_leaks.work" ]]
     [[ "$output" =~ "infinite_loop_return_leaks.zig:9:32)" ]]
 }
+
+@test "a break in a called function does not leave the loop of the caller" {
+    run compile_and_run "$TEST_CASES/misc/loop_calls_function_with_loop.zig"
+    [ "$status" -eq 0 ]
+}

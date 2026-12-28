@@ -1,14 +1,15 @@
 const std = @import("std");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.page_allocator;
-    var args = std.process.args();
+    var args = init.minimal.args.iterate();
     _ = args.next();
     const path_arg = args.next() orelse return;
 
-    const file = try std.fs.cwd().openFile(path_arg, .{});
-    defer file.close();
+    const file = try std.Io.Dir.cwd().openFile(init.io, path_arg, .{});
+    defer file.close(init.io);
 
-    const contents = try file.readToEndAlloc(allocator, 1024);
+    var reader = file.reader(init.io, &.{});
+    const contents = try reader.interface.allocRemaining(allocator, .limited(1024));
     defer allocator.free(contents);
 }

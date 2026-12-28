@@ -6,6 +6,7 @@ const core = @import("../core.zig");
 const Meta = core.Meta;
 const tag = @import("../tag.zig");
 const gates = @import("gates.zig");
+const FdSafety = @import("fd_safety.zig").FdSafety;
 const Context = @import("../Context.zig");
 const State = @import("../lib.zig").State;
 
@@ -1954,10 +1955,25 @@ pub const UndefinedSafety = union(enum) {
             return false;
         }
 
-        // POSIX fd functions - check for undefined fd arguments
+        // fd functions - check for undefined fd arguments
         if (gates.isPosixClose(fqn)) {
             // close(fd) - arg[0] is fd
             try checkArgUndefined(state, args, 0);
+            // Syscalls return a value
+            handleDefinedScalarResult(state, index);
+            return false; // fd_safety.call() intercepts
+        }
+
+        // std.Io functions get the fd in a file or socket
+        if (gates.isIoClose(fqn) or gates.isIoUse(fqn)) {
+            if (FdSafety.handleArg(state, args)) |fd_gid| try checkGidUndefined(state, fd_gid);
+        }
+        // read(file, io, buffer_or_list, ...)
+        if (gates.isIoFileRead(fqn)) markSliceAsDefined(state, args[2]);
+
+        if (gates.isLinuxErrno(fqn)) {
+            try checkArgUndefined(state, args, 0);
+            handleDefinedScalarResult(state, index);
             return false; // fd_safety.call() intercepts
         }
 
@@ -2000,9 +2016,16 @@ pub const UndefinedSafety = union(enum) {
         // fd-opening functions - mark result as defined
         if (gates.isPosixOpen(fqn) or gates.isPosixOpenat(fqn) or
             gates.isPosixSocket(fqn) or gates.isPosixAccept(fqn) or
-            gates.isPosixEpollCreate(fqn) or gates.isPosixPipe(fqn))
+            gates.isPosixEpollCreate(fqn) or gates.isIoThreadedPipe(fqn) or
+            gates.isIoFileOpen(fqn) or gates.isIoSocketOpen(fqn))
         {
             handleFdOpen(state, index);
+            return false; // fd_safety.call() intercepts
+        }
+
+        if (gates.isPosixPipe(fqn)) {
+            // pipe(fds) - fills in the array that arg[0] points to
+            markSliceAsDefined(state, args[0]);
             return false; // fd_safety.call() intercepts
         }
 
@@ -2094,8 +2117,11 @@ pub const UndefinedSafety = union(enum) {
             .interned, .fnptr => return, // Interned values are always defined
         };
 
-        const arg_ref = state.refinements.at(arg_gid);
-        switch (arg_ref.*) {
+        return checkGidUndefined(state, arg_gid);
+    }
+
+    fn checkGidUndefined(state: State, gid: Gid) !void {
+        switch (state.refinements.at(gid).*) {
             .scalar => |s| {
                 const undef = s.analyte.undefined_safety orelse return;
                 switch (undef) {
@@ -2136,6 +2162,14 @@ pub const UndefinedSafety = union(enum) {
             const region_ref = refinements.at(ref.pointer.info.to);
             if (region_ref.getMultiplicity() == .region or ref.pointer.info.raw_bytes != null) {
                 setDefinedRecursive(refinements, gid);
+                // The bytes have a new value, also if they were undefined. If the elements are
+                // pointers, this is a list of buffers, and a read fills what they point to.
+                const defined: UndefinedSafety = .{ .defined = {} };
+                switch (region_ref.*) {
+                    .pointer => |p| setSafetyState(refinements, p.info.to, defined),
+                    .pointer_union => |p| for (p.members) |member| setSafetyState(refinements, member.to, defined),
+                    else => setSafetyState(refinements, ref.pointer.info.to, defined),
+                }
             }
         }
     }
@@ -2143,7 +2177,7 @@ pub const UndefinedSafety = union(enum) {
     /// Handle fd-opening functions - mark result as defined
     fn handleFdOpen(state: State, index: usize) void {
         const result_idx = state.results[index].refinement orelse return;
-        // fd functions return errorunion -> scalar (fd_t)
+        // The descriptor is in an error union, except for syscalls, and can be part of a file or socket
         // Mark the entire result tree as defined
         setDefinedRecursive(state.refinements, result_idx);
     }
@@ -2177,7 +2211,7 @@ pub const UndefinedSafety = union(enum) {
         setSafetyState(refinements, pointee_idx, .{ .undefined = .{ .meta = state.ctx.meta } });
     }
 
-    /// Handle mem.Allocator.alloc/dupe/dupeZ - mark elements as undefined.
+    /// Handle mem.Allocator.alloc/dupe/dupeSentinel - mark elements as undefined.
     /// Result structure: errorunion -> pointer -> region -> element
     fn handleAllocatorAlloc(state: State, index: usize) void {
         const results = state.results;

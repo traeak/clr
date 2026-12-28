@@ -675,6 +675,7 @@ test "call intercepts process args iterator init" {
     var results: [1]Inst = @splat(.{});
     const state = testState(&ctx, &results, &refinements);
 
+    const fqn = "process.Args.iterate";
     const return_type = tag.Type{ .@"struct" = &.{
         .type_id = 2709,
         .fields = &.{ .{ .scalar = .{} }, .{ .scalar = .{} } },
@@ -686,7 +687,7 @@ test "call intercepts process args iterator init" {
         shouldNotExecuteProcessArgsOverride,
         return_type,
         &.{},
-        "process.ArgIteratorPosix.init",
+        fqn,
     );
 
     const result_gid = results[0].refinement.?;
@@ -715,6 +716,7 @@ test "call intercepts process args iterator next" {
     results[0].refinement = iterator_ptr_gid;
     const state = testState(&ctx, &results, &refinements);
 
+    const fqn = "process.Args.Iterator.next";
     const return_type = tag.Type{ .optional = .{ .to = &.{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } } } };
 
     try Inst.call(
@@ -723,7 +725,7 @@ test "call intercepts process args iterator next" {
         shouldNotExecuteProcessArgsOverride,
         return_type,
         &.{.{ .inst = 0 }},
-        "process.ArgIteratorPosix.next",
+        fqn,
     );
 
     const result_gid = results[1].refinement.?;

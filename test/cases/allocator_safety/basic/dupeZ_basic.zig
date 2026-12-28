@@ -3,11 +3,11 @@ const std = @import("std");
 pub fn main() u8 {
     const allocator = std.heap.page_allocator;
 
-    // dupeZ creates a null-terminated copy
+    // dupeSentinel creates a null-terminated copy
     const original: []const u8 = "hello";
-    const duped = allocator.dupeZ(u8, original) catch return 1;
+    const duped = allocator.dupeSentinel(u8, original, 0) catch return 1;
 
-    // dupeZ returns [:0]u8 - sentinel-terminated slice
+    // dupeSentinel returns [:0]u8 - sentinel-terminated slice
     // Modify the copy
     duped[0] = 'H';
 

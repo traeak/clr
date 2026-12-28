@@ -377,6 +377,85 @@ test "call errors on undefined arg to posix.close" {
     try std.testing.expectError(error.UseBeforeAssign, result);
 }
 
+test "call errors on a file with an undefined handle" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const handle_gid = try refinements.appendEntity(.{ .scalar = .{
+        .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } },
+    } });
+    const fields = try std.testing.allocator.dupe(Gid, &.{handle_gid});
+    const file_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 1 } });
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = file_gid;
+    const state = testState(&ctx, &results, &refinements);
+    try std.testing.expectError(error.UseBeforeAssign, Inst.call(state, 1, null, .{ .void = {} }, &.{.{ .inst = 0 }}, "Io.File.close"));
+}
+
+fn undefinedBuffer(ctx: *Context, refinements: *Refinements) !Gid {
+    const bytes_gid = try refinements.appendEntity(.{ .scalar = .{
+        .analyte = .{ .undefined_safety = .{ .undefined = .{ .meta = ctx.meta } } },
+        .multiplicity = .region,
+    } });
+    return refinements.appendEntity(.{ .pointer = .{
+        .analyte = .{ .undefined_safety = .{ .defined = {} } },
+        .info = .{ .to = bytes_gid },
+    } });
+}
+
+test "read defines a buffer that was undefined" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const fd_gid = try refinements.appendEntity(.{ .scalar = .{
+        .analyte = .{ .undefined_safety = .{ .defined = {} } },
+    } });
+    const buffer_gid = try undefinedBuffer(&ctx, &refinements);
+
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = fd_gid;
+    results[1].refinement = buffer_gid;
+    const state = testState(&ctx, &results, &refinements);
+    try Inst.call(state, 2, null, .{ .errorunion = .{ .to = &.{ .scalar = .{} } } }, &.{ .{ .inst = 0 }, .{ .inst = 1 } }, "posix.read");
+
+    const bytes_gid = refinements.at(buffer_gid).pointer.info.to;
+    try std.testing.expectEqual(.defined, std.meta.activeTag(refinements.at(bytes_gid).scalar.analyte.undefined_safety.?));
+}
+
+test "Io.File.readStreaming defines the buffers in its list" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    const handle_gid = try refinements.appendEntity(.{ .scalar = .{
+        .analyte = .{ .undefined_safety = .{ .defined = {} } },
+    } });
+    const fields = try std.testing.allocator.dupe(Gid, &.{handle_gid});
+    const file_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 1 } });
+    const io_gid = try refinements.appendEntity(.{ .scalar = .{
+        .analyte = .{ .undefined_safety = .{ .defined = {} } },
+    } });
+    const buffer_gid = try undefinedBuffer(&ctx, &refinements);
+    refinements.at(buffer_gid).pointer.info.multiplicity = .region;
+    const list_gid = try refinements.appendEntity(.{ .pointer = .{
+        .analyte = .{ .undefined_safety = .{ .defined = {} } },
+        .info = .{ .to = buffer_gid },
+    } });
+
+    var results: [4]Inst = @splat(.{});
+    results[0].refinement = file_gid;
+    results[1].refinement = io_gid;
+    results[2].refinement = list_gid;
+    const state = testState(&ctx, &results, &refinements);
+    try Inst.call(state, 3, null, .{ .errorunion = .{ .to = &.{ .scalar = .{} } } }, &.{ .{ .inst = 0 }, .{ .inst = 1 }, .{ .inst = 2 } }, "Io.File.readStreaming");
+
+    const bytes_gid = refinements.at(buffer_gid).pointer.info.to;
+    try std.testing.expectEqual(.defined, std.meta.activeTag(refinements.at(bytes_gid).scalar.analyte.undefined_safety.?));
+}
+
 test "call succeeds on defined arg to posix.close" {
     var ctx, var refinements = initTest();
     defer ctx.deinit();

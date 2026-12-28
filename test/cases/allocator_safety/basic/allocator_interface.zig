@@ -40,8 +40,8 @@ pub fn main() u8 {
     const duped = allocator.dupe(u8, original) catch return 8;
     allocator.free(duped);
 
-    // === dupeZ ===
-    const dupedZ = allocator.dupeZ(u8, original) catch return 9;
+    // === dupeSentinel ===
+    const dupedZ = allocator.dupeSentinel(u8, original, 0) catch return 9;
     allocator.free(dupedZ);
 
     return 0;

@@ -10,11 +10,11 @@ load test_helper
     run compile_and_run "$TEST_CASES/fd_safety/double_close.zig"
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double close in double_close.main" ]]
-    [[ "$output" =~ "double_close.zig:6:19" ]]
+    [[ "$output" =~ "double_close.zig:6:26" ]]
     [[ "$output" =~ "previously closed in double_close.main" ]]
-    [[ "$output" =~ "double_close.zig:5:19" ]]
+    [[ "$output" =~ "double_close.zig:5:26" ]]
     [[ "$output" =~ "originally opened in double_close.main" ]]
-    [[ "$output" =~ "double_close.zig:4:33" ]]
+    [[ "$output" =~ "double_close.zig:4:35" ]]
 }
 
 @test "detects use-after-close with read" {
@@ -25,8 +25,8 @@ load test_helper
     [[ "$output" =~ "closed in" ]]
     [[ "$output" =~ "opened in" ]]
     [[ "$output" =~ "use_after_close.zig:7:22" ]]
-    [[ "$output" =~ "use_after_close.zig:5:19" ]]
-    [[ "$output" =~ "use_after_close.zig:4:33" ]]
+    [[ "$output" =~ "use_after_close.zig:5:26" ]]
+    [[ "$output" =~ "use_after_close.zig:4:35" ]]
 }
 
 @test "detects use-after-close with write" {
@@ -34,9 +34,9 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "use after close" ]]
     [[ "$output" =~ "write_after_close.main" ]]
-    [[ "$output" =~ "write_after_close.zig:7:23" ]]
-    [[ "$output" =~ "write_after_close.zig:5:19" ]]
-    [[ "$output" =~ "write_after_close.zig:4:33" ]]
+    [[ "$output" =~ "write_after_close.zig:7:26" ]]
+    [[ "$output" =~ "write_after_close.zig:5:26" ]]
+    [[ "$output" =~ "write_after_close.zig:4:35" ]]
 }
 
 @test "detects file fd leak" {
@@ -46,14 +46,14 @@ load test_helper
     [[ "$output" =~ "fd_leak.main" ]]
     [[ "$output" =~ "opened in" ]]
     [[ "$output" =~ "fd_leak.zig:5:4" ]]
-    [[ "$output" =~ "fd_leak.zig:4:33" ]]
+    [[ "$output" =~ "fd_leak.zig:4:35" ]]
 }
 
 @test "detects fd leak left live until module finalization" {
     run compile_and_run "$TEST_CASES/fd_safety/dup2_finalizer_leak.zig"
     [ "$status" -ne 0 ]
     [[ "$output" =~ "opened in dup2_finalizer_leak.duplicateToTarget" ]]
-    [[ "$output" =~ "dup2_finalizer_leak.zig:4:22" ]]
+    [[ "$output" =~ "dup2_finalizer_leak.zig:4:25" ]]
     [[ "$output" =~ "called from dup2_finalizer_leak.main" ]]
     [[ "$output" =~ "dup2_finalizer_leak.zig:11:25" ]]
     [[ "$output" =~ "error.FdLeak" ]]
@@ -64,7 +64,7 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "global_fd_store_leak.main" ]]
     [[ "$output" =~ "opened in" ]]
-    [[ "$output" =~ "global_fd_store_leak.zig:6:34" ]]
+    [[ "$output" =~ "global_fd_store_leak.zig:6:36" ]]
 }
 
 @test "no false positive for correct file fd usage" {
@@ -101,9 +101,9 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double close" ]]
     [[ "$output" =~ "socket_double_close.main" ]]
-    [[ "$output" =~ "socket_double_close.zig:6:19" ]]
-    [[ "$output" =~ "socket_double_close.zig:5:19" ]]
-    [[ "$output" =~ "socket_double_close.zig:4:35" ]]
+    [[ "$output" =~ "socket_double_close.zig:6:26" ]]
+    [[ "$output" =~ "socket_double_close.zig:5:26" ]]
+    [[ "$output" =~ "socket_double_close.zig:4:48" ]]
 }
 
 @test "detects socket fd leak" {
@@ -112,7 +112,7 @@ load test_helper
     [[ "$output" =~ "fd leak" ]]
     [[ "$output" =~ "socket_leak.main" ]]
     [[ "$output" =~ "socket_leak.zig:5:4" ]]
-    [[ "$output" =~ "socket_leak.zig:4:35" ]]
+    [[ "$output" =~ "socket_leak.zig:4:48" ]]
 }
 
 @test "no false positive for correct socket usage" {
@@ -129,9 +129,9 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double close" ]]
     [[ "$output" =~ "dup_double_close.main" ]]
-    [[ "$output" =~ "dup_double_close.zig:8:19" ]]
-    [[ "$output" =~ "dup_double_close.zig:7:19" ]]
-    [[ "$output" =~ "dup_double_close.zig:5:33" ]]
+    [[ "$output" =~ "dup_double_close.zig:8:26" ]]
+    [[ "$output" =~ "dup_double_close.zig:7:26" ]]
+    [[ "$output" =~ "dup_double_close.zig:5:46" ]]
 }
 
 @test "detects dup'd fd leak" {
@@ -140,7 +140,7 @@ load test_helper
     [[ "$output" =~ "fd leak" ]]
     [[ "$output" =~ "dup_leak.main" ]]
     [[ "$output" =~ "dup_leak.zig:7:4" ]]
-    [[ "$output" =~ "dup_leak.zig:5:33" ]]
+    [[ "$output" =~ "dup_leak.zig:5:46" ]]
 }
 
 @test "no false positive for correct dup usage (both fds closed)" {
@@ -157,9 +157,9 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double close" ]]
     [[ "$output" =~ "epoll_double_close.main" ]]
-    [[ "$output" =~ "epoll_double_close.zig:6:19" ]]
-    [[ "$output" =~ "epoll_double_close.zig:5:19" ]]
-    [[ "$output" =~ "epoll_double_close.zig:4:42" ]]
+    [[ "$output" =~ "epoll_double_close.zig:6:26" ]]
+    [[ "$output" =~ "epoll_double_close.zig:5:26" ]]
+    [[ "$output" =~ "epoll_double_close.zig:4:55" ]]
 }
 
 @test "detects epoll fd leak" {
@@ -168,7 +168,7 @@ load test_helper
     [[ "$output" =~ "fd leak" ]]
     [[ "$output" =~ "epoll_leak.main" ]]
     [[ "$output" =~ "epoll_leak.zig:5:4" ]]
-    [[ "$output" =~ "epoll_leak.zig:4:42" ]]
+    [[ "$output" =~ "epoll_leak.zig:4:55" ]]
 }
 
 @test "no false positive for correct epoll usage" {
@@ -192,7 +192,7 @@ load test_helper
     [[ "$output" =~ "return_leak.main" ]]
     [[ "$output" =~ "return_leak.zig:9:4" ]]
     [[ "$output" =~ "opened in return_leak.openFile" ]]
-    [[ "$output" =~ "return_leak.zig:4:29" ]]
+    [[ "$output" =~ "return_leak.zig:4:31" ]]
     [[ "$output" =~ "called from return_leak.main" ]]
     [[ "$output" =~ "return_leak.zig:8:27" ]]
 }
@@ -206,8 +206,8 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double close" ]]
     [[ "$output" =~ "openat_double_close.main" ]]
-    [[ "$output" =~ "openat_double_close.zig:7:19" ]]
-    [[ "$output" =~ "openat_double_close.zig:6:19" ]]
+    [[ "$output" =~ "openat_double_close.zig:7:26" ]]
+    [[ "$output" =~ "openat_double_close.zig:6:26" ]]
     [[ "$output" =~ "openat_double_close.zig:5:35" ]]
 }
 
@@ -225,9 +225,9 @@ load test_helper
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double close" ]]
     [[ "$output" =~ "dup2_double_close.main" ]]
-    [[ "$output" =~ "dup2_double_close.zig:10:19" ]]
-    [[ "$output" =~ "dup2_double_close.zig:9:19" ]]
-    [[ "$output" =~ "dup2_double_close.zig:7:22" ]]
+    [[ "$output" =~ "dup2_double_close.zig:10:26" ]]
+    [[ "$output" =~ "dup2_double_close.zig:9:26" ]]
+    [[ "$output" =~ "dup2_double_close.zig:7:25" ]]
 }
 
 # =============================================================================
@@ -240,6 +240,57 @@ load test_helper
     [[ "$output" =~ "use after close" ]]
     [[ "$output" =~ "socket_use_after_close.main" ]]
     [[ "$output" =~ "socket_use_after_close.zig:7:22" ]]
-    [[ "$output" =~ "socket_use_after_close.zig:5:19" ]]
-    [[ "$output" =~ "socket_use_after_close.zig:4:35" ]]
+    [[ "$output" =~ "socket_use_after_close.zig:5:26" ]]
+    [[ "$output" =~ "socket_use_after_close.zig:4:48" ]]
+}
+
+# =============================================================================
+# std.Io tests (files and sockets)
+# =============================================================================
+
+@test "detects double-close on std.Io.File" {
+    run compile_and_run "$TEST_CASES/fd_safety/io_file_double_close.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double close in io_file_double_close.main" ]]
+    [[ "$output" =~ "io_file_double_close.zig:6:14)" ]]
+    [[ "$output" =~ "previously closed in io_file_double_close.main" ]]
+    [[ "$output" =~ "io_file_double_close.zig:5:14)" ]]
+    [[ "$output" =~ "originally opened in io_file_double_close.main" ]]
+    [[ "$output" =~ "io_file_double_close.zig:4:46)" ]]
+}
+
+@test "detects std.Io.File leak" {
+    run compile_and_run "$TEST_CASES/fd_safety/io_file_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "fd leak in io_file_leak.main" ]]
+    [[ "$output" =~ "io_file_leak.zig:5:4)" ]]
+    [[ "$output" =~ "opened in io_file_leak.main" ]]
+    [[ "$output" =~ "io_file_leak.zig:4:46)" ]]
+}
+
+@test "detects use-after-close on std.Io.File" {
+    run compile_and_run "$TEST_CASES/fd_safety/io_file_use_after_close.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after close in io_file_use_after_close.main" ]]
+    [[ "$output" =~ "io_file_use_after_close.zig:6:17)" ]]
+    [[ "$output" =~ "closed in io_file_use_after_close.main" ]]
+    [[ "$output" =~ "io_file_use_after_close.zig:5:14)" ]]
+    [[ "$output" =~ "opened in io_file_use_after_close.main" ]]
+    [[ "$output" =~ "io_file_use_after_close.zig:4:46)" ]]
+}
+
+@test "detects double-close on std.Io.net socket" {
+    run compile_and_run "$TEST_CASES/fd_safety/io_socket_double_close.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double close in io_socket_double_close.main" ]]
+    [[ "$output" =~ "io_socket_double_close.zig:7:16)" ]]
+    [[ "$output" =~ "previously closed in io_socket_double_close.main" ]]
+    [[ "$output" =~ "io_socket_double_close.zig:6:16)" ]]
+    [[ "$output" =~ "originally opened in io_socket_double_close.main" ]]
+    [[ "$output" =~ "io_socket_double_close.zig:5:35)" ]]
+}
+
+@test "no false positive for correct std.Io.net socket usage" {
+    run compile_and_run "$TEST_CASES/fd_safety/io_socket_valid.zig"
+    [ "$status" -eq 0 ]
 }

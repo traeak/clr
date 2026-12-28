@@ -157,6 +157,16 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
     const arg_gids = try srcSliceToGidSlice(state, args);
     defer state.ctx.allocator.free(arg_gids);
 
+    // Blocks are numbered per function, so a break in the callee must not find the loops of its callers.
+    const caller_loops = state.ctx.loop_stack;
+    state.ctx.loop_stack = .empty;
+    defer {
+        // Only a callee that failed leaves loops behind
+        for (state.ctx.loop_stack.items) |*frame| frame.deinit(state.ctx.allocator);
+        state.ctx.loop_stack.deinit(state.ctx.allocator);
+        state.ctx.loop_stack = caller_loops;
+    }
+
     // Handle indirect calls through function pointers
     if (@TypeOf(called) == IndirectCall) {
         // Get the fnptr refinement to access possible function targets
@@ -1309,6 +1319,46 @@ test "loop_switch imports branch-only pointer result target instead of preservin
     const ptr_ref = refinements.at(ptr_gid);
     try std.testing.expectEqual(.pointer, std.meta.activeTag(ptr_ref.*));
     try std.testing.expectEqual(.scalar, std.meta.activeTag(refinements.at(ptr_ref.pointer.info.to).*));
+}
+
+fn calleeWithBreak(ctx_ptr: *Context, refinements: *Refinements, return_gid: Gid, _: []const Gid) anyerror!Gid {
+    const results = try make_results_list(ctx_ptr.allocator, 2);
+    defer clear_results_list(results, ctx_ptr.allocator);
+    var exits: bool = false;
+    var state = testState(ctx_ptr, results, refinements);
+    state.branch_returns = &exits;
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.apply(state, 1, .{ .br = .{ .block = 0, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+    // The break stays in this function, so it doesn't leave the loop of the caller
+    try std.testing.expect(!exits);
+    return return_gid;
+}
+
+fn loopBodyThatCalls(state: State) anyerror!void {
+    try Inst.call(state, 2, calleeWithBreak, .{ .void = {} }, &.{}, "test.callee");
+    const frames = state.ctx.loop_stack.items;
+    try std.testing.expectEqual(1, frames.len);
+    try std.testing.expectEqual(0, frames[0].br_states.count());
+}
+
+test "a break in a called function doesn't leave the loop of the caller with the same block index" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const results = try make_results_list(allocator, 3);
+    defer clear_results_list(results, allocator);
+
+    const state = testState(&ctx, results, &refinements);
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.loop(state, 1, loopBodyThatCalls);
+    try std.testing.expectEqual(0, ctx.loop_stack.items.len);
 }
 
 test "alloc creates pointer to typed pointee" {

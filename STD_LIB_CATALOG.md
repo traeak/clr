@@ -51,7 +51,7 @@ Functions that are completely ignored by analysis (**IMPLEMENTED** via runtime c
 | `std.mem.Allocator.realloc` | shim | Old slice marked freed |
 | `std.mem.Allocator.remap` | shim | Old slice marked freed |
 | `std.mem.Allocator.dupe` | shim | Creates new allocation |
-| `std.mem.Allocator.dupeZ` | shim | Creates new allocation with sentinel |
+| `std.mem.Allocator.dupeSentinel` | shim | Creates new allocation with sentinel |
 | `std.mem.Allocator.alignedAlloc` | shim | Aligned slice allocation |
 | `std.heap.ArenaAllocator.init` | shim | Arena lifecycle start |
 | `std.heap.ArenaAllocator.deinit` | shim | Arena lifecycle end, frees all |
@@ -117,7 +117,7 @@ Memory utilities and allocator interface.
 | `Allocator.realloc` | shim | **IMPLEMENTED** - realloc tracking |
 | `Allocator.remap` | shim | **IMPLEMENTED** - remap tracking |
 | `Allocator.dupe` | shim | **IMPLEMENTED** - dupe tracking |
-| `Allocator.dupeZ` | shim | **IMPLEMENTED** - dupeZ tracking |
+| `Allocator.dupeSentinel` | shim | **IMPLEMENTED** - dupeSentinel tracking |
 | `Allocator.shrink` | shim | Needs tracking (resize variant) |
 | `eql` | ignored | **IMPLEMENTED** - no memory safety impact |
 | `startsWith` | ignored | **IMPLEMENTED** - no memory safety impact |
@@ -580,6 +580,10 @@ Hash map implementations - **all passthru** (allocations tracked via Allocator i
 
 ## std.fs
 
+> Written for Zig 0.15.2. In 0.17.1, files and directories are in `std.Io.File` and
+> `std.Io.Dir`, sockets in `std.Io.net`, and most of `std.posix` is gone.
+> `lib/analysis/gates.zig` lists the calls that CLR tracks.
+
 File system operations - **all passthru** (fd lifecycle tracked via posix.open/close).
 
 | Function | Category | Reason |
@@ -701,6 +705,10 @@ I/O abstractions - **all passthru** (fd lifecycle tracked via posix, allocations
 ---
 
 ## std.posix
+
+> Written for Zig 0.15.2. In 0.17.1, files and directories are in `std.Io.File` and
+> `std.Io.Dir`, sockets in `std.Io.net`, and most of `std.posix` is gone.
+> `lib/analysis/gates.zig` lists the calls that CLR tracks.
 
 POSIX system calls - minimal shim set for fd lifecycle, rest passthru.
 
@@ -1329,7 +1337,8 @@ The stdlib requires only a small set of "lifecycle primitive" shims. Everything 
 - `std.mem.Allocator.*` - alloc/free/realloc/etc.
 - `std.heap.ArenaAllocator.init/deinit` - arena lifecycle
 
-**FD Lifecycle (planned):**
+**FD Lifecycle (implemented, except `pipe`):**
+- `Io.Dir.openFile/createFile/openDir`, `Io.net` sockets - create fd
 - `posix.open/openat` - creates fd
 - `posix.close` - destroys fd
 - `posix.socket/accept` - creates fd

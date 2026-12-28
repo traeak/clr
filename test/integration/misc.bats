@@ -315,3 +315,13 @@ load test_helper
     run compile_and_run "$TEST_CASES/misc/constant_nested_slices.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no analyzer panic for @intCast of a runtime value" {
+    run compile_and_run "$TEST_CASES/misc/int_cast_runtime.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no analyzer panic for arguments from std.process.Init.Minimal" {
+    run compile_and_run "$TEST_CASES/std/args_minimal.zig"
+    [ "$status" -eq 0 ]
+}

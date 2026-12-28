@@ -513,3 +513,13 @@ load test_helper
     run compile_and_run "$TEST_CASES/undefined_safety/posix/valid_fd_operations.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no false positive for a buffer that posix.read filled" {
+    run compile_and_run "$TEST_CASES/undefined_safety/posix/read_defines_buffer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no false positive for a buffer that std.Io.File.readStreaming filled" {
+    run compile_and_run "$TEST_CASES/undefined_safety/posix/io_read_defines_buffer.zig"
+    [ "$status" -eq 0 ]
+}

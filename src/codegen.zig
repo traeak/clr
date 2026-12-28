@@ -171,8 +171,7 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         .set_union_tag => payloadSetUnionTag(info, datum),
         .get_union_tag => payloadGetUnionTag(info, datum),
         .@"try", .try_cold => payloadTry(info, datum),
-        // try_ptr and try_ptr_cold use ty_pl like try
-        .try_ptr, .try_ptr_cold => payloadTry(info, datum),
+        .try_ptr, .try_ptr_cold => payloadTryPtr(info, datum),
         .array_elem_val, .slice_elem_val, .legalize_vec_elem_val => payloadArrayElemVal(info, datum),
         // ptr_elem_val uses bin_op like array_elem_val
         .ptr_elem_val => payloadArrayElemVal(info, datum),
@@ -186,7 +185,7 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         // Additional ty_op operations that transfer properties
         .optional_payload_ptr_set, .unwrap_errunion_err_ptr => payloadTransferOp(info, datum),
         // Type conversion ops (ty_op)
-        .fpext, .fptrunc, .int_cast_safe, .addrspace_cast => payloadTransferOp(info, datum),
+        .fpext, .fptrunc, .int_cast, .int_cast_safe, .addrspace_cast => payloadTransferOp(info, datum),
         .int_from_float, .int_from_float_optimized, .int_from_float_safe, .int_from_float_optimized_safe => payloadTransferOp(info, datum),
         .float_from_int => payloadTransferOp(info, datum),
         // Math unary ops (un_op) - produce scalar result
@@ -262,6 +261,7 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         // Overflow ops (ty_pl with Bin payload)
         .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => payloadOverflowOp(info, datum),
         .aggregate_init => payloadAggregateInit(info, datum),
+        .union_init => payloadUnionInit(info, datum),
         else => ".{}",
     };
 }
@@ -402,6 +402,21 @@ fn payloadSliceFieldPtr(info: *const FnInfo, datum: Data) []const u8 {
     return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = {s} }}", .{ src_str, ty_str }, null);
 }
 
+/// Payload for union_init (ty_pl: field_index and init ref in extra)
+fn payloadUnionInit(info: *const FnInfo, datum: Data) []const u8 {
+    // Read the raw bytes, since accessing the extern union can crash in the plugin
+    const raw_ptr: [*]const u32 = @ptrCast(&datum);
+    const payload_index = raw_ptr[1];
+    const field_index = info.extra[payload_index];
+    const init_ref: Ref = @enumFromInt(info.extra[payload_index + 1]);
+    return clr_allocator.allocPrint(info.arena, ".{{ .field_index = {d}, .init = {s}, .ty = {s}, .type_id = {d} }}", .{
+        field_index,
+        srcString(info, init_ref),
+        instTypeString(info, datum.ty_pl.ty),
+        @intFromEnum(datum.ty_pl.ty.ip_index),
+    }, null);
+}
+
 /// Payload for wrap_errunion_payload - wraps a value in an error union (success case).
 /// Takes a payload value and creates an error union containing that value.
 fn payloadWrapErrunionPayload(info: *const FnInfo, datum: Data) []const u8 {
@@ -438,6 +453,13 @@ fn payloadTry(info: *const FnInfo, datum: Data) []const u8 {
     const operand = datum.pl_op.operand;
     const src_str = srcString(info, operand);
     return clr_allocator.allocPrint(info.arena, ".{{ .src = {s} }}", .{src_str}, null);
+}
+
+/// Payload for .try_ptr/.try_ptr_cold (ty_pl: the pointer is the first field of TryPtr in extra).
+fn payloadTryPtr(info: *const FnInfo, datum: Data) []const u8 {
+    const raw_ptr: [*]const u32 = @ptrCast(&datum);
+    const ptr_ref: Ref = @enumFromInt(info.extra[raw_ptr[1]]);
+    return clr_allocator.allocPrint(info.arena, ".{{ .src = {s} }}", .{srcString(info, ptr_ref)}, null);
 }
 
 /// Payload for bitcast - includes destination type for analysis.
@@ -699,6 +721,23 @@ pub fn extractFunctionReturnType(
 
     // Convert return type to string
     return typeToString(name_map, field_map, arena, ip, return_type_idx);
+}
+
+/// Type strings of a function's parameters, in order.
+pub fn extractFunctionParamTypes(
+    name_map: *std.AutoHashMapUnmanaged(u32, []const u8),
+    field_map: *FieldHashMap,
+    arena: std.mem.Allocator,
+    ip: *const InternPool,
+    func_ip_idx: InternPool.Index,
+) []const []const u8 {
+    const func_type = ip.indexToKey(ip.indexToKey(func_ip_idx).func.ty).func_type;
+    const param_types = func_type.param_types.get(ip);
+    const result = arena.alloc([]const u8, param_types.len) catch @panic("out of memory");
+    for (result, param_types) |*param_str, param_type| {
+        param_str.* = typeToString(name_map, field_map, arena, ip, param_type);
+    }
+    return result;
 }
 
 /// Extract the actual function InternPool index from a function pointer constant.
@@ -993,7 +1032,7 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
             // All allocator operations handled by runtime call filter in memory_safety.call():
             // - AllocCreate, AllocDestroy, AllocAlloc, AllocFree
             // - alignedAlloc, resize, realloc, remap
-            // - dupe, dupeZ
+            // - dupe, dupeSentinel
             // - ArenaAllocator.init, ArenaAllocator.deinit
             // MkAllocator is handled by extractFunctionReturnType emitting .allocator type
             // when the return type is std.mem.Allocator. Arena linking is done in memory_safety.call().
@@ -2845,10 +2884,10 @@ fn isAllocatorDupe(ip: *const InternPool, datum: Data) bool {
     return isAllocatorDupeFqn(fqn);
 }
 
-/// Check if an interned function reference is an Allocator.dupeZ call
-fn isAllocatorDupeZ(ip: *const InternPool, datum: Data) bool {
+/// Check if an interned function reference is an Allocator.dupeSentinel call
+fn isAllocatorDupeSentinel(ip: *const InternPool, datum: Data) bool {
     const fqn = getCallFqn(ip, datum) orelse return false;
-    return isAllocatorDupeZFqn(fqn);
+    return isAllocatorDupeSentinelFqn(fqn);
 }
 
 /// Check if an interned function reference is an ArenaAllocator.deinit call
@@ -3223,10 +3262,10 @@ pub fn isAllocatorDupeFqn(fqn: []const u8) bool {
     return std.mem.indexOf(u8, fqn, "mem.Allocator.dupe") != null;
 }
 
-/// Check if FQN is an Allocator.dupeZ call (testable without InternPool)
-/// dupeZ returns Error![:0]T - allocates copy with null terminator
-pub fn isAllocatorDupeZFqn(fqn: []const u8) bool {
-    return std.mem.indexOf(u8, fqn, "mem.Allocator.dupeZ") != null;
+/// Check if FQN is an Allocator.dupeSentinel call (testable without InternPool)
+/// dupeSentinel returns Error![:s]T - allocates copy with a terminator
+pub fn isAllocatorDupeSentinelFqn(fqn: []const u8) bool {
+    return std.mem.indexOf(u8, fqn, "mem.Allocator.dupeSentinel") != null;
 }
 
 /// Check if FQN is std.hash_map.HashMapUnmanaged.header. HashMapUnmanaged is an alias of `Custom`.
@@ -4033,6 +4072,47 @@ pub fn generateFunction(func_index: u32, fqn: []const u8, info: *const FnInfo, b
     return result;
 }
 
+/// All instruction indices, in the order in which a full function emits them: the body in execution
+/// order, with the bodies of blocks inlined, and the others, which become noops, before the first
+/// body instruction with a higher index. Indices alone don't give the execution order: the compiler
+/// expands some instructions into blocks in place, and appends the instructions of the expansion.
+fn emissionOrder(info: *const FnInfo, body_set: *const std.AutoHashMapUnmanaged(u32, void)) []const u32 {
+    var order: std.ArrayListUnmanaged(u32) = .empty;
+    var next_noop: u32 = 0;
+
+    const Frame = struct { body: []const u32, pos: usize = 0 };
+    var frames: std.ArrayListUnmanaged(Frame) = .empty;
+    const main_index = info.extra[0];
+    frames.append(info.arena, .{ .body = info.extra[main_index + 1 ..][0..info.extra[main_index]] }) catch @panic("out of memory");
+
+    while (frames.items.len > 0) {
+        const frame = &frames.items[frames.items.len - 1];
+        if (frame.pos == frame.body.len) {
+            _ = frames.pop();
+            continue;
+        }
+        const idx = frame.body[frame.pos];
+        frame.pos += 1;
+
+        while (next_noop < idx) : (next_noop += 1) {
+            if (!body_set.contains(next_noop)) order.append(info.arena, next_noop) catch @panic("out of memory");
+        }
+        order.append(info.arena, idx) catch @panic("out of memory");
+
+        const nested = switch (info.tags[idx]) {
+            .block => extractBlockBody(idx, info.data, info.extra),
+            .dbg_inline_block => extractDbgInlineBlockBody(idx, info.data, info.extra),
+            else => null,
+        };
+        // Blocks can be empty
+        if (nested) |body| frames.append(info.arena, .{ .body = body }) catch @panic("out of memory");
+    }
+    while (next_noop < info.tags.len) : (next_noop += 1) {
+        if (!body_set.contains(next_noop)) order.append(info.arena, next_noop) catch @panic("out of memory");
+    }
+    return order.items;
+}
+
 /// Generate a single function (full or sub) using backwards walk + stack approach
 fn generateOneFunction(
     info: *const FnInfo,
@@ -4131,10 +4211,11 @@ fn generateOneFunction(
     // For sub functions: only iterate body indices (no noops needed outside body)
     switch (item) {
         .full => {
-            var i: usize = info.tags.len;
+            const order = emissionOrder(info, &body_set);
+            var i: usize = order.len;
             while (i > 0) {
                 i -= 1;
-                const idx: u32 = @intCast(i);
+                const idx = order[i];
 
                 if (!body_set.contains(idx)) {
                     // Not in body - emit noop
@@ -4288,7 +4369,7 @@ fn generateOneFunction(
                 stack.append(info.arena, .{ .idx = idx, .tag = tag, .datum = datum, .is_noop = is_dotq_noop or is_union_tag_safety, .is_dotq_pattern = false, .remap_call_idx = remap_call_idx }) catch @panic("out of memory");
             }
         },
-        .sub => {
+        .sub => |sub_item| {
             // For sub functions, only process body_set indices (which includes block expansions)
             // No noops needed - parent function handles indices outside our body
 
@@ -4333,19 +4414,12 @@ fn generateOneFunction(
                 }
             }
 
-            // Collect body_set keys, EXCLUDING block bodies (they'll be inlined with their blocks)
-            var body_indices_list: std.ArrayListUnmanaged(u32) = .empty;
-            var it = body_set.iterator();
-            while (it.next()) |entry| {
-                const idx = entry.key_ptr.*;
-                // Skip if this is a block body - it will be inlined after its parent block
-                if (block_body_set.contains(idx)) continue;
-                body_indices_list.append(info.arena, idx) catch @panic("out of memory");
-            }
-            // Sort in descending order for stack (will be reversed when popped)
-            std.mem.sort(u32, body_indices_list.items, {}, std.sort.desc(u32));
-
-            for (body_indices_list.items) |idx| {
+            // The bodies of blocks are inlined with their blocks, so only the sub function's own body is
+            // left. The stack reverses it again.
+            var body_pos = sub_item.body_indices.len;
+            while (body_pos > 0) {
+                body_pos -= 1;
+                const idx = sub_item.body_indices[body_pos];
                 const tag = info.tags[idx];
                 const datum = info.data[idx];
 
@@ -5042,7 +5116,7 @@ fn formatChildInfo(children: clr.ChildInfo) []const u8 {
 }
 
 /// Generate epilogue with imports and main function
-pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8) []u8 {
+pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []const []const u8) []u8 {
     // Generate the global_defs array from registered globals
     const globals_count = clr.getGlobalsCount();
     var global_defs_str: std.ArrayListUnmanaged(u8) = .empty;
@@ -5079,6 +5153,18 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8) []u8 {
         , .{rt}, null)
     else
         @panic("entrypoint must have return type");
+
+    // The entrypoint can take the process's initial state, which nothing in the program creates
+    var args_init: std.ArrayListUnmanaged(u8) = .empty;
+    if (param_types.len > 0) {
+        args_init.appendSlice(clr_allocator.allocator(), "\n    const args = [_]Gid{\n") catch @panic("out of memory");
+        for (param_types) |param_type| {
+            const arg = clr_allocator.allocPrint(clr_allocator.allocator(), "        clr.initEntrypointArg(&refinements, {s}),\n", .{param_type}, param_type.len + 64);
+            args_init.appendSlice(clr_allocator.allocator(), arg) catch @panic("out of memory");
+        }
+        args_init.appendSlice(clr_allocator.allocator(), "    };") catch @panic("out of memory");
+    }
+    const args_ref = if (param_types.len > 0) "&args" else "&.{}";
 
     // Choose init function based on whether we have globals
     const init_call = if (globals_count > 0)
@@ -5118,9 +5204,9 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8) []u8 {
         \\
         \\{s}
         \\    defer refinements.deinit();
-        \\{s}
+        \\{s}{s}
         \\
-        \\    _ = fn_{d}(&ctx, &refinements, return_gid, &.{{}}) catch |err| {{
+        \\    _ = fn_{d}(&ctx, &refinements, return_gid, {s}) catch |err| {{
         \\        std.debug.print("Error: {{}}\\n", .{{err}});
         \\        file_writer.interface.flush() catch {{}};
         \\        std.process.exit(1);
@@ -5133,7 +5219,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8) []u8 {
         \\    }};
         \\}}
         \\
-    , .{ global_defs_str.items, init_call, return_slot_init, entrypoint_index }, null);
+    , .{ global_defs_str.items, init_call, return_slot_init, args_init.items, entrypoint_index, args_ref }, global_defs_str.items.len + return_slot_init.len + args_init.items.len + 4096);
 }
 
 /// Generate a stub function for a missing call target
@@ -5177,6 +5263,34 @@ fn containsPattern(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// Functions on file descriptors that fd_safety always intercepts. These are whole names, because
+/// `Io.File.close` is intercepted but `Io.File.closeMany` isn't. Keep in sync with lib/analysis/gates.zig.
+/// Functions of libc aren't listed: they have no body to replace.
+const intercepted_fd_functions = [_][]const u8{
+    "posix.openat",              "posix.openatZ",              "posix.read",
+    "os.linux.open",             "os.linux.openat",            "os.linux.close",
+    "os.linux.read",             "os.linux.write",             "os.linux.pread",
+    "os.linux.pwrite",           "os.linux.socket",            "os.linux.accept",
+    "os.linux.accept4",          "os.linux.pipe",              "os.linux.pipe2",
+    "os.linux.dup",              "os.linux.dup2",              "os.linux.dup3",
+    "os.linux.epoll_create",     "os.linux.epoll_create1",     "os.linux.flock",
+    "os.linux.errno",            "Io.Threaded.closeFd",        "Io.Threaded.dup2",
+    "Io.Threaded.pipe2",         "Io.Dir.openFile",            "Io.Dir.createFile",
+    "Io.Dir.openDir",            "Io.Dir.createDirPathOpen",   "Io.Dir.close",
+    "Io.File.close",             "Io.net.Socket.close",        "Io.net.Stream.close",
+    "Io.net.IpAddress.bind",     "Io.net.IpAddress.listen",    "Io.net.IpAddress.connect",
+    "Io.net.UnixAddress.listen", "Io.net.UnixAddress.connect", "Io.net.Server.accept",
+};
+
+fn isInterceptedFdFunction(fqn: []const u8) bool {
+    // Generic functions, like errno, have a suffix for each instance
+    const name = stripAnonSuffix(fqn);
+    for (intercepted_fd_functions) |intercepted| {
+        if (std.mem.eql(u8, name, intercepted)) return true;
+    }
+    return false;
+}
+
 /// Check if a function FQN matches patterns that will be intercepted at runtime.
 pub fn shouldIntercept(fqn: []const u8) bool {
     // Allocator operations
@@ -5194,18 +5308,7 @@ pub fn shouldIntercept(fqn: []const u8) bool {
     if (containsPattern(fqn, "ArenaAllocator.deinit")) return true;
     if (containsPattern(fqn, "ArenaAllocator.allocator")) return true;
     // Posix operations (dive into syscalls)
-    if (containsPattern(fqn, "posix.open")) return true;
-    if (containsPattern(fqn, "posix.close")) return true;
-    if (containsPattern(fqn, "posix.read")) return true;
-    if (containsPattern(fqn, "posix.write")) return true;
-    if (containsPattern(fqn, "posix.socket")) return true;
-    if (containsPattern(fqn, "posix.accept")) return true;
-    if (containsPattern(fqn, "posix.pipe")) return true;
-    if (containsPattern(fqn, "posix.dup")) return true;
-    if (containsPattern(fqn, "posix.epoll_create")) return true;
-    if (containsPattern(fqn, "posix.pread")) return true;
-    if (containsPattern(fqn, "posix.pwrite")) return true;
-    if (containsPattern(fqn, "posix.flock")) return true;
+    if (isInterceptedFdFunction(fqn)) return true;
     // Formatter functions (comptime format string pattern)
     if (containsPattern(fqn, "fmt.format")) return true;
     if (containsPattern(fqn, "fmt.bufPrint")) return true;

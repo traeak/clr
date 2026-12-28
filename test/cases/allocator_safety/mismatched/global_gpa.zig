@@ -1,7 +1,7 @@
 const std = @import("std");
 
-// Global GeneralPurposeAllocator
-var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+// Global DebugAllocator
+var gpa: std.heap.DebugAllocator(.{}) = .init;
 const alloc = gpa.allocator();
 
 pub fn main() u8 {

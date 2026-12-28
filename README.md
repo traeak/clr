@@ -35,22 +35,22 @@ state visible in the type and control-flow structure.
 For example, avoid conditionally closing a non-optional file descriptor:
 
 ```zig
-const file = try std.fs.cwd().openFile(path, .{});
+const file = try std.Io.Dir.cwd().openFile(io, path, .{});
 if (should_close) {
-    file.close(); // Bad: file is ambiguously open after this branch.
+    file.close(io); // Bad: file is ambiguously open after this branch.
 }
 ```
 
 Prefer representing conditional ownership with an optional:
 
 ```zig
-var file: ?std.fs.File = null;
+var file: ?std.Io.File = null;
 if (should_open) {
-    file = try std.fs.cwd().openFile(path, .{});
+    file = try std.Io.Dir.cwd().openFile(io, path, .{});
 }
 
 if (file) |open_file| {
-    open_file.close();
+    open_file.close(io);
 }
 ```
 
@@ -123,12 +123,13 @@ Currently implemented:
 - Loop analysis (for, while, for-else, while-else with fixed-point iteration)
 - Global variable tracking (undefined, variant, and memory safety)
 - Recursive datatypes (linked lists, trees, recursive unions)
-- Stdlib boundary reductions for common patterns such as `std.process.args`,
+- Stdlib boundary reductions for common patterns such as `std.process.Args`,
   `std.mem.asBytes`, `std.HashMap`, and allocator/file APIs
 - Privileged `std.HashMap` refinements with canonical metadata/key/value storage
   identity across `put`, `get`, `getPtr`, and value iteration
 - File descriptor safety:
-  - `posix.open`/`close`/`dup`/`dup2`/`socket`/`accept`/`epoll_create`/`pipe` tracking
+  - Files, directories and sockets from `std.Io`, `std.posix.openat`, and the
+    `std.os.linux` and libc calls `open`/`openat`/`close`/`dup`/`dup2`/`socket`/`accept`/`epoll_create`
   - Use-after-close detection (read/write/dup on closed fd)
   - Double-close detection
   - Fd leak detection at function exit and module finalization
@@ -148,7 +149,7 @@ Planned (see LIMITATIONS.md for details):
 
 ## Prerequisites
 
-- Zig 0.15.2 (system installation with LLVM support)
+- Zig 0.17.1 (system installation with LLVM support)
 - Linux (currently Linux-only due to direct syscall usage)
 - BATS (for integration tests): `sudo apt install bats`
 
