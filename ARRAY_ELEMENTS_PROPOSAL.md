@@ -2,8 +2,9 @@
 
 ## Status
 
-Steps 1 to 3 are implemented. All four type changes are approved and made. Step 4 is
-implemented for heap slices with a constant length of up to 16, and open for the others. The tables below show the state before step 2.
+Steps 1 to 4 are implemented. All four type changes are approved and made. Step 5, for
+arrays with more than 16 elements and slices with a runtime length, is approved with its
+two type changes. The tables below show the state before step 2.
 
 Step 1 needed one more type change, which was approved later: the state
 `proven_non_null` in `NullSafety`. The existing `non_null` is also set by stores
@@ -235,17 +236,11 @@ as decided in `HASHMAP_PROPOSAL.md`. A store adds the new pointer as a candidate
 to every element and removes nothing. For `i` and `j` unknown, freeing `a[i]`
 and then `a[j]` is therefore reported as a double free even if they differ.
 
-### Uniform arrays
+### Long arrays and runtime lengths
 
-Step 4 applies the sweep rule to the one shared element, for heap slices and
-arrays over the limit:
-
-- a freeing sweep frees the shared element once, not once per run;
-- a filling sweep does not count as overwriting what earlier runs stored.
-
-This is where fills with a runtime length start to work. It is the least certain
-part: the shared element then stands for several allocations made at the same
-place, and leaks must still be found on it.
+The first version of this proposal applied the sweep rule to the one shared element. That
+is replaced by "Sampled arrays" below. With one element, freeing one would count as
+freeing all of them, so real leaks would be missed.
 
 ### Other operations
 
@@ -266,6 +261,108 @@ can still be found.
 
 Null tracking currently gives up on values in a region. With a constant index it
 can treat the element like a struct field. For the other indices it stays as is.
+
+## Sampled arrays (step 5)
+
+This covers arrays of pointers with more than 16 elements, and `alloc(T, n)` if `n` is
+only known at runtime. Today, filling one in a loop is reported as a leak.
+
+### Idea
+
+CLR keeps three elements for such an array, whatever its length:
+
+| Element | Stands for | Used by |
+|---|---|---|
+| 0 | `items[0]` | constant index 0, first run |
+| 1 | `items[1]` | constant index 1, second run |
+| rest | everything after that | third run only |
+
+A loop over the whole array has three runs and uses each element once. Everything else
+stays as it is for tracked arrays: leaks, double frees and merges need no new rules.
+
+- A constant index of 2 or more, and an index that isn't known, refer to all elements.
+- A loop is only run this way if codegen proves that it covers the whole array: the number
+  of runs is the length of the array type, or the length of the slice that is indexed.
+- A part of the array, such as `items[0..2]` or `items[0..n]`, has an unknown length. It
+  must not have three elements as well, or freeing it would count as freeing the rest.
+- Freeing or returning the slice, struct fields, globals and calls work as in step 4.
+
+### Why three elements
+
+These programs were run at commit `2d4222f` with a constant length of 2 and 3, where CLR
+tracks every element. That shows what a sample of that size would report. "Today" is a
+runtime length of 30. In a sample, freeing the part `items[0..2]` in a loop would be reported
+as a DoubleFree instead of the MemoryLeak shown for 3, because its length is unknown.
+
+| Program | Right answer | Today | 2 | 3 |
+|---|---|---|---|---|
+| fill, free | passes | MemoryLeak | passes | passes |
+| fill, read, free | passes | MemoryLeak | passes | passes |
+| two slices in one loop | passes | MemoryLeak | passes | passes |
+| fill, free only the slice | MemoryLeak | MemoryLeak, wrong place | MemoryLeak | MemoryLeak |
+| free only `items[0]` | MemoryLeak | MemoryLeak, wrong place | MemoryLeak | MemoryLeak |
+| `break` or `continue` before freeing | MemoryLeak | MemoryLeak, wrong place | MemoryLeak | MemoryLeak |
+| fill twice | MemoryLeak | MemoryLeak | MemoryLeak | MemoryLeak |
+| free all twice | DoubleFree | MemoryLeak | DoubleFree | DoubleFree |
+| use after free | UseAfterFree | MemoryLeak | UseAfterFree | UseAfterFree |
+| the same pointer in every element | DoubleFree | InvalidReallocInput | DoubleFree | DoubleFree |
+| free only `items[0..2]` | MemoryLeak | MemoryLeak, wrong place | **passes** | MemoryLeak |
+| free only `items[0]` and `items[1]` | MemoryLeak | MemoryLeak, wrong place | **passes** | MemoryLeak |
+
+With two elements, the last two leaks would be missed. The rest element prevents that,
+because no constant index refers to it alone. One element would miss even more.
+
+### What would be missed
+
+- **Length 0.** CLR would assume that a loop over the array runs. Example: a variable that
+  only the loop sets is used after it. A run with no elements can't simply be added,
+  because then the filling loop could run while the freeing loop doesn't, which is a
+  false leak.
+- **Freeing through an unknown index** counts as freeing all elements, as for short arrays.
+- Errors that need more than three elements to happen.
+
+The first one is new: today both ways of leaving the loop are considered. It only affects
+arrays of pointers.
+
+### What would still be a false error
+
+These fail at a constant length too, so a sample doesn't help:
+
+- a loop that runs backwards (DoubleFree);
+- `errdefer for (items[0..done])`, the usual cleanup after a partly filled slice
+  (InvalidReallocInput);
+- replacing an element while a variable still holds the old pointer (MemoryLeak). The check
+  for overwritten allocations doesn't look at other variables;
+- `realloc` and `dupe`.
+
+`for (0..n) |i| items[i] = ...` works with a constant `n`. With a runtime `n`, codegen would
+have to prove that `n` is the length given to `alloc`. The first version wouldn't do that.
+
+### Type changes
+
+1. **`Type.array` in `lib/core.zig`**: a new field `is_sample: bool = false`. Codegen emits
+   it with `len = 3`.
+2. **`Refinement.Struct` in `lib/Refinements.zig`**: a new field `is_sample: bool = false`.
+   It marks that the last element stands for the rest. Copies, hashes and merges have to
+   keep it.
+
+`PointerInfo.len` needs no change. For a sampled array it is 3 if the pointer covers all of
+it, and null for any part. The index needs no change either.
+
+### Steps
+
+1. Write the table above as failing tests, with the exact error and line, and add tests
+   for the parts `items[0..2]`, `items[0..n]` and `items[1..]`, which must all still fail.
+2. Heap slices with a runtime length.
+3. Arrays with more than 16 elements.
+4. Compare all earlier test programs. No program that is wrong may start to pass, except
+   for the cases listed under "What would be missed".
+
+### Alternatives
+
+- **The rule of the HashMap iterators on one shared element.** Freeing one element frees all, so the leaks
+  after `break`, `continue` and `items[0]` would be missed.
+- **Leave it as it is.** Every program that fills such an array keeps its false error.
 
 ## Changes that need approval
 
@@ -292,7 +389,8 @@ Each step starts with failing tests and can be committed alone.
      known. If the fix needs a type change, it comes back for approval.
 2. **Elements and constant indices.** Changes 1 to 3.
 3. **Sweeps over tracked elements.** Change 4. Measure the cost for 16 elements.
-4. **Sweeps over uniform arrays.** Covers heap slices.
+4. **Heap slices with a short constant length.** Done, without a type change.
+5. **Sampled arrays.** Runtime lengths and more than 16 elements.
 
 Every program in the tables becomes an integration test in the step named there.
 The wrong programs check the exact error, not only the exit code.
@@ -315,9 +413,6 @@ Found while measuring. Each needs its own fix:
 
 - A struct type used twice in one type becomes `.recursive` and panics in
   `struct_field_ptr` or `struct_field_val`.
-- A heap slice of pointers reports `FreeStackMemory` when an element is stored
-  and the pointer freed later. (Arrays of structs holding a pointer did too, and
-  work since step 2.)
 - Swapping two owned pointers through a temporary variable reports a leak, also
   without an array.
 - `allocator.create([4]u8)` followed by `destroy` reports MethodMismatch.
