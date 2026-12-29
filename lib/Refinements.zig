@@ -919,6 +919,24 @@ global_map: std.AutoHashMap(u32, Gid),
 /// Set at the end of initWithGlobals, null if no globals.
 global_cutoff: ?Gid = null,
 
+/// The loops that are run a fixed number of times, with the number of their current run.
+/// The innermost one is last. Every run of the loop body has its own copy of the table, so
+/// an entry is only ever added for the run it belongs to.
+counted_runs: std.ArrayListUnmanaged(CountedRun) = .empty,
+
+pub const CountedRun = struct {
+    /// Index of the loop instruction in the function that is running it
+    loop: usize,
+    /// From 0
+    run: usize,
+};
+
+/// The current run of a loop. It has to be one that this function is running with `Inst.counted_loop`.
+pub fn currentRun(self: *const Refinements, loop: usize) usize {
+    for (self.counted_runs.items) |counted| if (counted.loop == loop) return counted.run;
+    std.debug.panic("loop {d} isn't running", .{loop});
+}
+
 pub fn init(allocator: Allocator) Refinements {
     return .{
         .list = std.array_list.AlignedManaged(Refinement, null).init(allocator),
@@ -1132,6 +1150,7 @@ pub fn deinit(self: *Refinements) void {
             .void, .noreturn, .unimplemented => {},
         }
     }
+    self.counted_runs.deinit(allocator);
     self.list.deinit();
     self.global_map.deinit();
 }
@@ -1251,6 +1270,7 @@ pub fn clone(self: *Refinements, allocator: Allocator) !Refinements {
     }
     // Copy global_cutoff
     new.global_cutoff = self.global_cutoff;
+    try new.counted_runs.appendSlice(allocator, self.counted_runs.items);
     return new;
 }
 

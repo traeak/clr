@@ -1024,6 +1024,37 @@ rules out null. C pointers and `allowzero` pointers stay a bitcast.
 
 ---
 
+## Fix: Run loops over short pointer arrays exactly
+
+**Date:** 2026-12-28
+
+**Symptom:** `for (items) |item| allocator.destroy(item);` was reported as a double
+free. Filling an array in a loop and reading one element was reported as
+InconsistentBranches.
+
+**Root Cause:** The body of a loop runs until the state repeats, and the index of an
+element that is only known at runtime stood for every element.
+
+**The Fix:** Codegen (`src/counted_loops.zig`) finds loops whose counter takes the
+values 0 to N-1, once each. `Inst.counted_loop` runs them N times, and
+`Inst.counted_cond_br` takes the branch that really runs. The number of the current run
+is kept in `Refinements.counted_runs`, because it has to be cloned with the table. The
+paths that start the next run are merged at the end of the run, so nothing after a
+`continue` applies to them. An index that is such a counter selects one element.
+
+Two related changes:
+
+- Pointers that a loop or a branch stores in a local array of pointers are now checked
+  for leaks when the function returns. No instruction result holds them.
+- What is known about the null state of an element is kept if the index selects one.
+
+**Unit Tests:** `src/counted_loops_test.zig`,
+`Inst.test.a counted loop uses one element per run and exits after the last`
+
+**Integration Tests:** `test/integration/array_elements.bats`, "Loops over tracked arrays"
+
+---
+
 ## Fix: Track the elements of short pointer arrays separately
 
 **Date:** 2026-12-28

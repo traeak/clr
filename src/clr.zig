@@ -1,5 +1,6 @@
 const std = @import("std");
 const compiler = @import("compiler");
+const counted_loops = @import("counted_loops.zig");
 const Zcu = compiler.Zcu;
 const Air = compiler.Air;
 const InternPool = compiler.InternPool;
@@ -72,6 +73,8 @@ pub const FnInfo = struct {
     root_name: []const u8 = "",
     /// Accumulated call targets (direct calls + function pointer references)
     call_targets: *std.ArrayListUnmanaged(CallTarget) = undefined,
+    /// Loops that the runtime runs exactly, and the values of their counters
+    counted: counted_loops.Result = .{},
 };
 
 pub const FuncMir = struct {

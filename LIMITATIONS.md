@@ -88,6 +88,30 @@ and `next` only require the compiler-lowered self argument to exist.
 
 ## Current Active Gaps (planned to be addressed)
 
+### Counted Loops
+
+A loop that uses its counter to index a short array of pointers is run exactly: run 0
+uses element 0, and the loop ends after the last run. The counter has to start at 0, be
+raised by 1 at the end of every run, be changed nowhere else, and be compared with a
+constant of at most 16. Every `for` over an array has this form. If codegen can't
+prove it, the index stands for every element, so:
+
+- Freeing the elements of a slice in a loop is reported as a double free, also if the
+  slice covers the whole array or has a constant length. A function that frees the
+  elements can take a pointer to the array instead.
+- A `while` loop with another start or step is reported as a double free as well.
+- In a `while` loop, a leak is missed if `continue` skips freeing the element. The same
+  happens when a labeled block is left early, with or without a loop.
+
+Nested counted loops multiply: three nested loops over 16 elements take about ten
+seconds in a debug build of the analyzer.
+
+An allocation that a local variable gets only in a branch or a loop isn't checked for
+leaks at the end of the function, unless it is an element of such an array and not
+optional. For example, `var p: ?*u8 = null; if (c) p = create();` isn't reported.
+
+Leaks on the error path of `try` are missed.
+
 ### Loop Control-Flow Coverage
 
 Before changing loop semantics, add focused integration coverage for `while`
@@ -327,10 +351,10 @@ problems if Zig's stdlib (or user code) uses an array instead of a tuple.
 For example, Zig's stdlib generates stdout/stdin as a pair using an array.
 
 Arrays of 1 to 16 elements that hold pointers are the exception. Their elements
-are tracked separately while they are accessed with constant indices. An index
-that is only known at runtime refers to all of them, so freeing through it counts
-as freeing every element. That includes loops: freeing each element in a `for`
-loop is reported as a double free. See `ARRAY_ELEMENTS_PROPOSAL.md`.
+are tracked separately while they are accessed with constant indices, or with the
+counter of a loop that is run exactly (see "Counted Loops"). An index that is only
+known at runtime refers to all of them, so freeing through it counts as freeing
+every element. See `ARRAY_ELEMENTS_PROPOSAL.md`.
 
 ### Bounds Checking
 

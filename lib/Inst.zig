@@ -167,6 +167,14 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
         state.ctx.loop_stack = caller_loops;
     }
 
+    // The same goes for the current runs of counted loops
+    const caller_runs = state.refinements.counted_runs;
+    state.refinements.counted_runs = .empty;
+    defer {
+        state.refinements.counted_runs.deinit(state.refinements.list.allocator);
+        state.refinements.counted_runs = caller_runs;
+    }
+
     // Handle indirect calls through function pointers
     if (@TypeOf(called) == IndirectCall) {
         // Get the fnptr refinement to access possible function targets
@@ -307,6 +315,60 @@ pub fn cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
+    return runCondBr(state, index, true_fn, false_fn, null);
+}
+
+/// The `cond_br` that decides whether a counted loop does another run. Unlike for other conditions,
+/// it is known which branch runs.
+pub fn counted_cond_br(
+    state: State,
+    comptime index: usize,
+    comptime loop_index: usize,
+    comptime block_index: usize,
+    comptime runs: usize,
+    comptime true_fn: fn (State) anyerror!void,
+    comptime false_fn: fn (State) anyerror!void,
+) !void {
+    if (state.refinements.currentRun(loop_index) >= runs) return runCondBr(state, index, true_fn, false_fn, false);
+
+    // Several paths can end the run, e.g. with `continue`. Each skips what follows it, so their
+    // states are collected and merged here, like those of the paths that leave a loop.
+    const ctx = state.ctx;
+    const base_len: Gid = @intCast(state.refinements.list.items.len);
+    try ctx.loop_stack.append(ctx.allocator, .{
+        .block_idx = block_index,
+        .br_states = .empty,
+        .deferred_region_gids = .empty,
+        .pre_loop_refinements = null, // nothing looks at it
+    });
+    try runCondBr(state, index, true_fn, false_fn, true);
+    var frame = ctx.loop_stack.pop().?;
+    defer frame.deinit(ctx.allocator);
+
+    const ends = frame.br_states.get(block_index) orelse {
+        // Every path leaves the loop
+        state.branch_returns.?.* = true;
+        return;
+    };
+    var states: std.ArrayListUnmanaged(State) = .empty;
+    defer states.deinit(ctx.allocator);
+    for (ends.items) |end| try states.append(ctx.allocator, .{
+        .ctx = ctx,
+        .results = end.results,
+        .refinements = end.refinements,
+        .return_gid = state.return_gid,
+    });
+    try tag.splatMerge(.loop, state.results, ctx, state.refinements, states.items, null, base_len, state.copied_gids);
+}
+
+/// `condition` is null unless only one of the branches runs.
+fn runCondBr(
+    state: State,
+    comptime index: usize,
+    comptime true_fn: fn (State) anyerror!void,
+    comptime false_fn: fn (State) anyerror!void,
+    condition: ?bool,
+) !void {
     const ctx = state.ctx;
     const results = state.results;
     const return_gid = state.return_gid;
@@ -378,8 +440,16 @@ pub fn cond_br(
     const saved_trace = ctx.captureTrace();
 
     // Execute both branches (they modify their cloned state)
-    const true_ran = try runBranch(true_fn, true_state);
-    const false_ran = try runBranch(false_fn, false_state);
+    var true_ran = true;
+    var false_ran = true;
+    if (condition) |is_true| {
+        if (is_true) try true_fn(true_state) else try false_fn(false_state);
+        // Leave the other branch out of the merge
+        if (is_true) false_returns = true else true_returns = true;
+    } else {
+        true_ran = try runBranch(true_fn, true_state);
+        false_ran = try runBranch(false_fn, false_state);
+    }
     if (!true_ran or !false_ran) {
         ctx.restoreExecutionPoint(saved_meta, saved_trace);
         if (!true_ran) try skipBranch(state, true_fn, true_state, false_state);
@@ -512,8 +582,12 @@ fn continuesAfter(state: State, branch: State, block_idx: ?usize) bool {
 /// follows the branches, so nothing uses what a skipped body would produce.
 /// The loop's exit block, the loop and its body block have consecutive indices.
 fn isWhileBody(state: State, block_idx: ?usize) bool {
-    const frame = state.ctx.loop_stack.getLastOrNull() orelse return false; // not in a loop
-    return block_idx != null and block_idx.? == frame.block_idx + 2;
+    const frames = state.ctx.loop_stack.items;
+    if (frames.len == 0) return false; // not in a loop
+    // A counted loop also has a frame for the block of the current run
+    const counted = state.refinements.counted_runs.getLastOrNull();
+    if (frames.len > 1 and counted != null and counted.?.loop == frames[frames.len - 2].block_idx + 1) return false;
+    return block_idx != null and block_idx.? == frames[frames.len - 1].block_idx + 2;
 }
 
 /// Parameters for remap_br - passed from codegen to set up both branches
@@ -1056,6 +1130,27 @@ pub fn loop(
     comptime index: usize,
     comptime body_fn: fn (State) anyerror!void,
 ) !void {
+    return runLoop(state, index, body_fn, null);
+}
+
+/// Execute a loop that is known to end after `runs` runs, unless something in it leaves the loop.
+/// `counted_cond_br` takes the exit when it is reached once more after the last run.
+pub fn counted_loop(
+    state: State,
+    comptime index: usize,
+    comptime runs: usize,
+    comptime body_fn: fn (State) anyerror!void,
+) !void {
+    return runLoop(state, index, body_fn, runs);
+}
+
+/// `runs` is null unless the number of runs is known.
+fn runLoop(
+    state: State,
+    comptime index: usize,
+    comptime body_fn: fn (State) anyerror!void,
+    runs: ?usize,
+) !void {
     const ctx = state.ctx;
     const results = state.results;
     const return_gid = state.return_gid;
@@ -1131,11 +1226,14 @@ pub fn loop(
             .loop_completed = &loop_completed,
         };
 
+        if (runs != null) try iter_refinements_ptr.counted_runs.append(allocator, .{ .loop = index, .run = iteration });
+
         // Execute loop body
         try body_fn(iter_state);
 
         // If body didn't complete (early return/break), exit iteration loop
-        if (!loop_completed) {
+        const is_last_run = runs != null and (iteration == runs.? or iter_returns);
+        if (!loop_completed or is_last_run) {
             // Propagate early_returns to parent
             if (state.early_returns) |parent_early| {
                 try parent_early.appendSlice(allocator, iter_early_returns.items);
@@ -1157,8 +1255,8 @@ pub fn loop(
         // Hash post-iteration analysis state for convergence detection
         const hash = iter_refinements_ptr.hash();
 
-        // Check for convergence or cycle
-        if (seen_hashes.get(hash)) |_| {
+        // Check for convergence or cycle. A counted loop goes on, because another run uses other elements.
+        if (runs == null and seen_hashes.contains(hash)) {
             // Seen this state before - converged or cycle detected
             // Propagate early_returns and clean up
             if (state.early_returns) |parent_early| {
@@ -1184,7 +1282,11 @@ pub fn loop(
         // Discard early_returns from intermediate iterations - they have GIDs that
         // are only valid for this iteration's refinements. Only propagate early_returns
         // from the final iteration (when converged or loop exits).
-        for (iter_early_returns.items) |s| {
+        // The final iteration of a counted loop only takes the exit, and no earlier one is
+        // repeated by a later one, so all of them count. Merging uses only what existed before the function.
+        if (runs != null and state.early_returns != null) {
+            try state.early_returns.?.appendSlice(allocator, iter_early_returns.items);
+        } else for (iter_early_returns.items) |s| {
             s.refinements.deinit();
             allocator.destroy(s.refinements);
         }
@@ -1217,6 +1319,7 @@ pub fn loop(
         // Update current_refinements for next iteration (use this iteration's output as next input)
         current_refinements_ptr.deinit();
         current_refinements_ptr.* = try iter_refinements_ptr.clone(allocator);
+        if (runs != null) _ = current_refinements_ptr.counted_runs.pop();
     }
 
     // Pop loop frame and collect br_states for merge
@@ -1413,11 +1516,15 @@ fn calleeWithBreak(ctx_ptr: *Context, refinements: *Refinements, return_gid: Gid
     try Inst.apply(state, 1, .{ .br = .{ .block = 0, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
     // The break stays in this function, so it doesn't leave the loop of the caller
     try std.testing.expect(!exits);
+    // Loops are numbered per function as well
+    try std.testing.expectEqual(0, refinements.counted_runs.items.len);
     return return_gid;
 }
 
 fn loopBodyThatCalls(state: State) anyerror!void {
+    try state.refinements.counted_runs.append(state.ctx.allocator, .{ .loop = 1, .run = 4 });
     try Inst.call(state, 2, calleeWithBreak, .{ .void = {} }, &.{}, "test.callee");
+    try std.testing.expectEqual(4, state.refinements.currentRun(1));
     const frames = state.ctx.loop_stack.items;
     try std.testing.expectEqual(1, frames.len);
     try std.testing.expectEqual(0, frames[0].br_states.count());
@@ -1734,4 +1841,62 @@ test "mem.asBytes call rewrite creates valid raw-byte pointer view" {
     try std.testing.expect(result_ref.pointer.analyte.undefined_safety != null);
     try std.testing.expect(result_ref.pointer.analyte.memory_safety != null);
     refinements.testValid(state.base_gid);
+}
+
+fn countedBodyRuns(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = true, .condition_idx = null } });
+    // Different states in each run: run 0 sets element 0
+    const run = state.refinements.currentRun(1);
+    try std.testing.expect(run < 2);
+    try Inst.apply(state, 4, .{ .ptr_elem_ptr = .{ .base = .{ .inst = 2 }, .index = .{ .sweep = 1 } } });
+    const array = state.refinements.at(state.results[3].refinement.?).@"struct";
+    try std.testing.expectEqual(array.fields[run], state.refinements.at(state.results[4].refinement.?).pointer.info.to);
+    try Inst.apply(state, 3, .{ .br = .{ .block = 5, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+    runs_seen += 1;
+}
+
+fn countedBodyExits(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = null } });
+    try std.testing.expectEqual(2, state.refinements.currentRun(1));
+    try Inst.apply(state, 3, .{ .br = .{ .block = 0, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+    exits_seen += 1;
+}
+
+var runs_seen: usize = 0;
+var exits_seen: usize = 0;
+
+fn countedLoopBody(state: State) anyerror!void {
+    try Inst.apply(state, 5, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.counted_cond_br(state, 6, 1, 5, 2, countedBodyRuns, countedBodyExits);
+    try Inst.apply(state, 7, .{ .repeat = .{ .loop_inst = 1 } });
+}
+
+test "a counted loop uses one element per run and exits after the last" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 8);
+    defer clear_results_list(results, allocator);
+
+    const first = try refinements.appendEntity(.{ .scalar = .{} });
+    const second = try refinements.appendEntity(.{ .scalar = .{} });
+    const fields = try allocator.dupe(Gid, &.{ first, second });
+    const array_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .is_array = true, .multiplicity = .region, .type_id = 0 } });
+    results[3].refinement = array_gid;
+    results[2].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid } } });
+    tag.splatInit(&refinements, array_gid, &ctx, .defined);
+    tag.splatInit(&refinements, results[2].refinement.?, &ctx, .defined);
+
+    const state = testState(&ctx, results, &refinements);
+    runs_seen = 0;
+    exits_seen = 0;
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.counted_loop(state, 1, 2, countedLoopBody);
+    try std.testing.expectEqual(2, runs_seen);
+    try std.testing.expectEqual(1, exits_seen);
+    try std.testing.expectEqual(0, refinements.counted_runs.items.len);
 }

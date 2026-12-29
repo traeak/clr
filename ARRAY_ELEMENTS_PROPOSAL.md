@@ -2,8 +2,8 @@
 
 ## Status
 
-Steps 1 and 2 are implemented. Type changes 1 to 3 are approved and made. Change 4 is approved and not needed before step 3. Steps 3
-and 4 are open. The tables below show the state before step 2.
+Steps 1 and 2 are implemented, and step 3 for loops with a constant length. All four type changes are
+approved and made. Step 4 is open. The tables below show the state before step 2.
 
 Step 1 needed one more type change, which was approved later: the state
 `proven_non_null` in `NullSafety`. The existing `non_null` is also set by stores
@@ -24,12 +24,14 @@ What differs from the design below:
   after it reports UseBeforeAssign, as before.
 - Arrays whose elements contain unions, function pointers, allocators, HashMaps
   or packed structs stay uniform.
-- Until step 3, freeing the elements of a tracked array in a loop reports
-  DoubleFree. It was MemoryLeak or InvalidReallocInput before.
-- Filling an array in a `for` loop and reading one element by index reports
-  InconsistentBranches, because CLR also considers leaving the loop before the
-  first run. Arrays of plain values already behaved like that. Rule 6 of step 3
-  is meant to solve it.
+- A sweep doesn't use the rule of the HashMap iterators. A tracked array has at most
+  16 elements, so the loop is run exactly instead: run `i` uses element `i`, and the
+  exit is taken after the last run. With the rule, freeing one element and leaving the
+  loop would have counted as freeing all of them.
+- The recorded progress (change 4) is only the number of the current run.
+- A sweep over a slice isn't supported if its length isn't constant. Freeing the
+  elements in a function that takes a slice still reports DoubleFree. This needs the
+  length of the slice at runtime, which is another type change.
 
 This proposal revises a documented decision. `LIMITATIONS.md` ("Per-Element
 Region Tracking") lists per-element tracking as a deliberate non-goal, because
@@ -149,7 +151,9 @@ analyze (whole run of the analyzer, one measurement each):
 |---|---|---|---|---|
 | Seconds | 0.016 | 0.025 | 0.036 | 0.075 |
 
-Loops that free through a runtime index are not measured; step 3 must do that.
+Step 3, as CPU time of the analyzer in a debug build: a loop that frees 16 elements takes
+0.1 seconds, two nested loops over 16 elements take 1.4, and 2.2 with two branches in
+the inner loop.
 
 ### How elements are stored
 

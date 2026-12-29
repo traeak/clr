@@ -2552,7 +2552,13 @@ pub const UnionInit = struct {
 pub const ElementIndex = union(enum) {
     /// Known at compile time
     constant: usize,
+    /// The counter of this loop, which is run with `Inst.counted_loop`. Run 0 uses element 0.
+    sweep: usize,
     unknown,
+
+    fn resolve(self: @This(), refinements: *const Refinements) ElementIndex {
+        return if (self == .sweep) .{ .constant = refinements.currentRun(self.sweep) } else self;
+    }
 
     /// The field for this element, if it can only be that one.
     fn fieldOf(self: @This(), fields: []const Gid) ?Gid {
@@ -2560,6 +2566,7 @@ pub const ElementIndex = union(enum) {
         return switch (self) {
             // The sentinel comes after the last element
             .constant => |i| if (i < fields.len) fields[i] else null,
+            .sweep => @panic("the index has to be resolved first"),
             .unknown => null,
         };
     }
@@ -2631,7 +2638,8 @@ pub const ArrayElemVal = struct {
         if (array_gid) |gid| {
             const fields = state.refinements.at(gid).@"struct".fields;
             if (fields.len == 0) @panic("ArrayElemVal: array has no elements");
-            const element_gid = self.index.fieldOf(fields);
+            const element_index = self.index.resolve(state.refinements);
+            const element_gid = element_index.fieldOf(fields);
             const new_gid = try state.refinements.valueCopy(element_gid orelse fields[0]);
             if (element_gid == null) {
                 for (fields[1..]) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
@@ -2644,7 +2652,7 @@ pub const ArrayElemVal = struct {
                     continue;
                 };
                 const member_fields = state.refinements.at(member_gid).@"struct".fields;
-                if (self.index.fieldOf(member_fields)) |field_gid| {
+                if (element_index.fieldOf(member_fields)) |field_gid| {
                     absorbValue(state.refinements, new_gid, field_gid);
                 } else for (member_fields) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
             };
@@ -2849,7 +2857,7 @@ pub const PtrElemPtr = struct {
             };
             const array = state.refinements.at(array_gid).@"struct";
             if (array.fields.len == 0) @panic("ptr_elem_ptr: array has no elements");
-            if (self.index.fieldOf(array.fields)) |field_gid| {
+            if (self.index.resolve(state.refinements).fieldOf(array.fields)) |field_gid| {
                 try elements.append(allocator, .{ .to = field_gid });
             } else if (!array.hasSeparateElements()) {
                 try elements.append(allocator, .{ .to = array.fields[0] });

@@ -819,14 +819,10 @@ pub const MemorySafety = union(enum) {
 
         // Iterate over local variables (results array) and check for unfreed allocations.
         // This ensures we only check reachable allocations, not ones inside null optionals.
-        for (results) |inst| {
-            const gid = inst.refinement orelse continue;
-            const ref = refinements.at(gid);
-
-            // Only check pointers - allocation state is on the pointee
-            if (ref.* != .pointer) continue;
-
-            const pointee_gid = ref.pointer.info.to;
+        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements);
+        defer ctx.allocator.free(local_pointers);
+        for (local_pointers) |gid| {
+            const pointee_gid = refinements.at(gid).pointer.info.to;
 
             // Skip if pointee is reachable from return value (will be marked as returned)
             if (returned_reachable.contains(pointee_gid)) continue;
@@ -1402,11 +1398,11 @@ pub const MemorySafety = union(enum) {
         var checked_pointees = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer checked_pointees.deinit();
 
-        for (results) |inst| {
+        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements);
+        defer ctx.allocator.free(local_pointers);
+        for (local_pointers) |idx| {
             if (locals_are_stale) break; // checked by ret_safe on every path
-            const idx = inst.refinement orelse continue;
             const refinement = refinements.at(idx);
-            if (refinement.* != .pointer) continue;
 
             // Get the pointee entity via ptr.info.to
             const pointee_idx = refinement.pointer.info.to;
@@ -1457,6 +1453,36 @@ pub const MemorySafety = union(enum) {
                     try checkGlobalAllocationLeaks(refinements, gid, ctx, orphan_ctx, &checked_pointees);
                 }
             }
+        }
+    }
+
+    /// The pointers that a function has to check for leaks: its results, and what its arrays of
+    /// pointers hold. If a loop or a branch filled an array, no result has these pointers.
+    fn collectLocalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements) ![]const Gid {
+        var pointers: std.ArrayListUnmanaged(Gid) = .empty;
+        errdefer pointers.deinit(allocator);
+        for (results) |inst| {
+            const gid = inst.refinement orelse continue; // an instruction without a result
+            const ref = refinements.at(gid);
+            if (ref.* != .pointer) continue; // allocation state is on the pointee
+            try pointers.append(allocator, gid);
+
+            if (inst.inst_tag == null or inst.inst_tag.? != .alloc) continue; // not a local variable
+            const local = refinements.at(ref.pointer.info.to);
+            if (local.* != .@"struct" or !local.@"struct".hasSeparateElements()) continue;
+            try appendHeldPointers(allocator, refinements, ref.pointer.info.to, &pointers);
+        }
+        return pointers.toOwnedSlice(allocator);
+    }
+
+    /// The pointers in this memory itself, not those in the memory they point to.
+    fn appendHeldPointers(allocator: std.mem.Allocator, refinements: *Refinements, gid: Gid, pointers: *std.ArrayListUnmanaged(Gid)) !void {
+        switch (refinements.at(gid).*) {
+            .pointer => try pointers.append(allocator, gid),
+            .@"struct" => |s| for (s.fields) |field_gid| try appendHeldPointers(allocator, refinements, field_gid, pointers),
+            // An optional can be null on the path that didn't free it, and it isn't known which
+            // pointer a pointer union holds. The others aren't in tracked arrays.
+            else => {},
         }
     }
 

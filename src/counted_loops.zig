@@ -1,0 +1,327 @@
+//! Finds loops that run a fixed number of times with a counter that starts at 0 and is raised by 1
+//! at the end of every run: every `for` over an array or a constant range, and a `while` that is
+//! written like that. The runtime runs such a loop exactly, and the counter then tells which array
+//! element a run uses. Everything that isn't proven here is left out.
+
+const std = @import("std");
+const compiler = @import("compiler");
+const Air = compiler.Air;
+const Ref = Air.Inst.Ref;
+const Tag = Air.Inst.Tag;
+const Data = Air.Inst.Data;
+
+/// Longer loops aren't run exactly. No array with more elements is tracked element by element.
+pub const max_runs = 16;
+
+pub const CountedLoop = struct {
+    loop: u32,
+    /// Around the condition and the body. A break from it starts the next run.
+    block: u32,
+    /// Decides between another run (true) and the exit
+    cond_br: u32,
+    runs: u32,
+};
+
+/// The value of an integer variable where it is loaded.
+pub const Counter = union(enum) {
+    /// The variable is only ever set to this value, before a loop that uses it
+    constant: u64,
+    /// The number of the current run of this loop, from 0
+    run_of: u32,
+};
+
+pub const Result = struct {
+    loops: std.ArrayListUnmanaged(CountedLoop) = .empty,
+    /// By the index of the load instruction
+    counters: std.AutoHashMapUnmanaged(u32, Counter) = .empty,
+
+    pub fn counterOf(self: *const Result, tags: []const Tag, data: []const Data, index_ref: Ref) ?Counter {
+        if (self.counters.count() == 0) return null;
+        return self.counters.get(strip(tags, data, index_ref) orelse return null);
+    }
+
+    pub fn byLoop(self: *const Result, loop: u32) ?CountedLoop {
+        for (self.loops.items) |counted| if (counted.loop == loop) return counted;
+        return null;
+    }
+
+    pub fn byCondBr(self: *const Result, cond_br: u32) ?CountedLoop {
+        for (self.loops.items) |counted| if (counted.cond_br == cond_br) return counted;
+        return null;
+    }
+};
+
+/// A body on the way to the current instruction, and the position of the next one in it.
+const Frame = struct {
+    body: []const u32,
+    position: usize,
+    is_loop_body: bool,
+};
+
+/// `constants.get(ref)` returns the value of an integer constant.
+pub fn find(arena: std.mem.Allocator, constants: anytype, tags: []const Tag, data: []const Data, extra: []const u32) Result {
+    const body_start = extra[0];
+    var finder: Finder(@TypeOf(constants)) = .{
+        .arena = arena,
+        .constants = constants,
+        .tags = tags,
+        .data = data,
+        .extra = extra,
+    };
+    finder.walk(extra[body_start + 1 ..][0..extra[body_start]], false);
+    return finder.result;
+}
+
+fn Finder(comptime Constants: type) type {
+    return struct {
+        arena: std.mem.Allocator,
+        constants: Constants,
+        tags: []const Tag,
+        data: []const Data,
+        extra: []const u32,
+        frames: std.ArrayListUnmanaged(Frame) = .empty,
+        result: Result = .{},
+
+        const Self = @This();
+
+        fn walk(self: *Self, body: []const u32, is_loop_body: bool) void {
+            self.frames.append(self.arena, .{ .body = body, .position = 0, .is_loop_body = is_loop_body }) catch @panic("out of memory");
+            const depth = self.frames.items.len - 1;
+            for (body, 0..) |inst, i| {
+                self.frames.items[depth].position = i;
+                if (self.tags[inst] == .loop) self.checkLoop(inst);
+                if (self.tags[inst] == .alloc) self.checkConstant(inst, body[i + 1 ..]);
+                const bodies = self.bodiesOf(inst);
+                for (bodies) |inner| self.walk(inner, self.tags[inst] == .loop or self.tags[inst] == .loop_switch_br);
+            }
+            _ = self.frames.pop();
+        }
+
+        /// The bodies inside an instruction. Those of `try` and `switch` are left out, so nothing is
+        /// proven about what is in them.
+        fn bodiesOf(self: *Self, inst: u32) [2][]const u32 {
+            const payload = switch (self.tags[inst]) {
+                .block, .loop, .dbg_inline_block => self.data[inst].ty_pl.payload,
+                .cond_br => self.data[inst].pl_op.payload,
+                else => return .{ &.{}, &.{} },
+            };
+            switch (self.tags[inst]) {
+                .block, .loop => return .{ self.extra[payload + 1 ..][0..self.extra[payload]], &.{} },
+                .dbg_inline_block => return .{ self.extra[payload + 2 ..][0..self.extra[payload + 1]], &.{} },
+                else => { // cond_br: two lengths and the branch hints, then the bodies
+                    const then_len = self.extra[payload];
+                    const else_len = self.extra[payload + 1];
+                    return .{ self.extra[payload + 3 ..][0..then_len], self.extra[payload + 3 + then_len ..][0..else_len] };
+                },
+            }
+        }
+
+        /// A variable that is set once, right in the body that creates it, and used in a loop. This is
+        /// what is left of a counter if the loop never starts a second run.
+        fn checkConstant(self: *Self, variable: u32, rest: []const u32) void {
+            const uses = self.usesOf(variable) orelse return;
+            if (uses.second_store != null) return;
+            const store = uses.first_store orelse return;
+            const position = std.mem.indexOfScalar(u32, rest, store) orelse return;
+            const value = self.constants.get(self.data[store].bin_op.rhs) orelse return;
+            for (uses.loads.items) |load| {
+                if (!self.isInLoop(rest[position + 1 ..], load)) continue;
+                self.result.counters.put(self.arena, load, .{ .constant = value }) catch @panic("out of memory");
+            }
+        }
+
+        fn checkLoop(self: *Self, loop: u32) void {
+            const body = self.bodiesOf(loop)[0];
+            if (body.len == 0 or !self.isRepeat(body[body.len - 1], loop) or self.countTargets(.repeat, loop) != 1) return;
+
+            // The check whether there is another run: a block that ends with `if (counter < runs)`
+            for (body, 0..) |block, block_position| {
+                if (self.tags[block] != .block) continue;
+                const block_body = self.bodiesOf(block)[0];
+                if (block_body.len == 0) continue;
+                const cond_br = block_body[block_body.len - 1];
+                if (self.tags[cond_br] != .cond_br) continue;
+                const condition = (self.data[cond_br].pl_op.operand.toIndex() orelse continue);
+                if (self.tags[@intFromEnum(condition)] != .cmp_lt) continue;
+                const compared = self.data[@intFromEnum(condition)].bin_op;
+                const runs = self.constants.get(compared.rhs) orelse return;
+                if (runs == 0 or runs > max_runs) return;
+                const variable = self.loadedVariable(compared.lhs, body) orelse return;
+                const uses = self.usesOf(variable) orelse return;
+
+                const branches = self.bodiesOf(cond_br);
+                if (self.countTargetsIn(branches[1], .br, block) != 0) return; // the exit has to leave the loop
+                const breaks = self.countTargets(.br, block);
+                if (breaks == 0) return; // there is no second run
+
+                // `for` raises the counter after the block. `while` does it at the end of the run.
+                const first = uses.first_store orelse return;
+                const second = uses.second_store orelse return;
+                const start, const step = for ([2]u32{ first, second }, [2]u32{ second, first }) |step, start| {
+                    if (self.endsWith(body[block_position + 1 ..], step)) break .{ start, step };
+                    if (breaks == 1 and self.endsWith(branches[0], step) and
+                        self.jumpsTo(branches[0][branches[0].len - 1], .br, block)) break .{ start, step };
+                } else return;
+                if (!self.isIncrement(self.data[step].bin_op.rhs, variable, body)) return;
+                if (self.constants.get(self.data[start].bin_op.rhs) != 0 or !self.runsBeforeLoop(start)) return;
+
+                self.result.loops.append(self.arena, .{ .loop = loop, .block = block, .cond_br = cond_br, .runs = @intCast(runs) }) catch @panic("out of memory");
+                for (uses.loads.items) |load| {
+                    // The step is the last thing a run does, so every load in the loop comes before it
+                    if (!self.contains(body, load)) continue;
+                    self.result.counters.put(self.arena, load, .{ .run_of = loop }) catch @panic("out of memory");
+                }
+                return;
+            }
+        }
+
+        const Uses = struct {
+            first_store: ?u32 = null,
+            second_store: ?u32 = null,
+            loads: std.ArrayListUnmanaged(u32) = .empty,
+        };
+
+        /// Null if the variable is used for anything but loads and at most two stores, e.g. if its
+        /// address is taken.
+        fn usesOf(self: *Self, variable: u32) ?Uses {
+            const ref = @as(Air.Inst.Index, @enumFromInt(variable)).toRef();
+            const raw: u32 = @intFromEnum(ref);
+            // A number that only looks like the reference makes this give up, which is safe
+            if (std.mem.indexOfScalar(u32, self.extra, raw) != null) return null;
+            var uses: Uses = .{};
+            for (self.tags, self.data, 0..) |tag, *datum, i| {
+                const words: *const [@sizeOf(Data) / 4]u32 = @ptrCast(@alignCast(datum));
+                if (std.mem.indexOfScalar(u32, words, raw) == null) continue;
+                const inst: u32 = @intCast(i);
+                switch (tag) {
+                    .load => uses.loads.append(self.arena, inst) catch @panic("out of memory"),
+                    .store, .store_safe => {
+                        if (datum.bin_op.lhs != ref or datum.bin_op.rhs == ref) return null;
+                        if (uses.first_store == null) {
+                            uses.first_store = inst;
+                        } else if (uses.second_store == null) {
+                            uses.second_store = inst;
+                        } else return null;
+                    },
+                    .dbg_var_ptr => {},
+                    else => return null,
+                }
+            }
+            return uses;
+        }
+
+        /// The variable whose value this is, if it is loaded in `body`.
+        fn loadedVariable(self: *Self, ref: Ref, body: []const u32) ?u32 {
+            const load = strip(self.tags, self.data, ref) orelse return null;
+            if (self.tags[load] != .load or !self.contains(body, load)) return null;
+            const variable: u32 = @intFromEnum(self.data[load].ty_op.operand.toIndex() orelse return null);
+            return if (self.tags[variable] == .alloc) variable else null;
+        }
+
+        /// Whether `inst` is in `rest`, and nothing but the jump at the end follows it.
+        fn endsWith(self: *Self, rest: []const u32, inst: u32) bool {
+            const position = std.mem.indexOfScalar(u32, rest, inst) orelse return false;
+            for (rest[position + 1 ..], position + 2..) |next, end| switch (self.tags[next]) {
+                .dbg_stmt, .dbg_empty_stmt => {},
+                .br, .repeat => if (end != rest.len) return false,
+                else => return false,
+            };
+            return true;
+        }
+
+        /// Whether this is `variable + 1`. With safety checks the sum is the value of a block:
+        /// { x = add_with_overflow(variable, 1); if (overflow) panic else break x[0]; }
+        fn isIncrement(self: *Self, ref: Ref, variable: u32, body: []const u32) bool {
+            const inst: u32 = @intFromEnum(ref.toIndex() orelse return false);
+            const sum: Air.Bin = switch (self.tags[inst]) {
+                .add, .add_safe => .{ .lhs = self.data[inst].bin_op.lhs, .rhs = self.data[inst].bin_op.rhs },
+                .block => blk: {
+                    if (self.countTargets(.br, inst) != 1) return false;
+                    const value = for (self.tags, self.data) |tag, datum| {
+                        if (tag == .br and @intFromEnum(datum.br.block_inst) == inst) break datum.br.operand;
+                    } else unreachable; // counted above
+                    const field: u32 = @intFromEnum(value.toIndex() orelse return false);
+                    if (self.tags[field] != .agg_field_val) return false;
+                    const field_payload = self.data[field].ty_pl.payload;
+                    if (self.extra[field_payload + 1] != 0) return false; // field 1 is the overflow bit
+                    const operand: Ref = @enumFromInt(self.extra[field_payload]);
+                    const add: u32 = @intFromEnum(operand.toIndex() orelse return false);
+                    if (self.tags[add] != .add_with_overflow) return false;
+                    const payload = self.data[add].ty_pl.payload;
+                    break :blk .{ .lhs = @enumFromInt(self.extra[payload]), .rhs = @enumFromInt(self.extra[payload + 1]) };
+                },
+                else => return false,
+            };
+            return self.loadedVariable(sum.lhs, body) == variable and self.constants.get(sum.rhs) == 1;
+        }
+
+        /// Whether `store` runs every time before the loop that is being walked is entered.
+        fn runsBeforeLoop(self: *Self, store: u32) bool {
+            var i = self.frames.items.len;
+            while (i > 0) {
+                i -= 1;
+                const frame = self.frames.items[i];
+                if (std.mem.indexOfScalar(u32, frame.body[0..frame.position], store) != null) return true;
+                if (frame.is_loop_body) return false; // set before an outer loop, so only once
+            }
+            return false;
+        }
+
+        /// Whether `wanted` is in a loop in `body`.
+        fn isInLoop(self: *Self, body: []const u32, wanted: u32) bool {
+            for (body) |inst| for (self.bodiesOf(inst)) |inner| {
+                const found = if (self.tags[inst] == .loop) self.contains(inner, wanted) else self.isInLoop(inner, wanted);
+                if (found) return true;
+            };
+            return false;
+        }
+
+        fn contains(self: *Self, body: []const u32, wanted: u32) bool {
+            for (body) |inst| {
+                if (inst == wanted) return true;
+                for (self.bodiesOf(inst)) |inner| if (self.contains(inner, wanted)) return true;
+            }
+            return false;
+        }
+
+        fn isRepeat(self: *Self, inst: u32, loop: u32) bool {
+            return self.tags[inst] == .repeat and @intFromEnum(self.data[inst].repeat.loop_inst) == loop;
+        }
+
+        const Jump = enum { br, repeat };
+
+        fn jumpsTo(self: *Self, inst: u32, jump: Jump, target: u32) bool {
+            return switch (jump) {
+                .br => self.tags[inst] == .br and @intFromEnum(self.data[inst].br.block_inst) == target,
+                .repeat => self.isRepeat(inst, target),
+            };
+        }
+
+        fn countTargets(self: *Self, jump: Jump, target: u32) usize {
+            var count: usize = 0;
+            for (0..self.tags.len) |i| {
+                if (self.jumpsTo(@intCast(i), jump, target)) count += 1;
+            }
+            return count;
+        }
+
+        fn countTargetsIn(self: *Self, body: []const u32, jump: Jump, target: u32) usize {
+            var count: usize = 0;
+            for (body) |inst| {
+                if (self.jumpsTo(inst, jump, target)) count += 1;
+                for (self.bodiesOf(inst)) |inner| count += self.countTargetsIn(inner, jump, target);
+            }
+            return count;
+        }
+    };
+}
+
+/// The instruction that produces a value, without casts that keep it the same.
+fn strip(tags: []const Tag, data: []const Data, ref: Ref) ?u32 {
+    var inst: u32 = @intFromEnum(ref.toIndex() orelse return null);
+    while (true) switch (tags[inst]) {
+        // A cast to a smaller type isn't checked in every mode, but a counter is small
+        .bit_cast, .bit_cast_safe, .int_cast, .int_cast_safe => inst = @intFromEnum(data[inst].ty_op.operand.toIndex() orelse return null),
+        else => return inst,
+    };
+}

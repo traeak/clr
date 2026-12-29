@@ -3,6 +3,7 @@ const clr = @import("clr.zig");
 const debug = @import("debug.zig");
 const InternPoolIndexSet = @import("InternPoolIndexSet.zig");
 const compiler = @import("compiler");
+const counted_loops = @import("counted_loops.zig");
 const Air = compiler.Air;
 const InternPool = compiler.InternPool;
 const Tag = Air.Inst.Tag;
@@ -532,6 +533,10 @@ fn elementPayload(info: *const FnInfo, base_str: []const u8, index_ref: Ref) []c
     if (constantIndex(info, index_ref)) |i| {
         return clr_allocator.allocPrint(info.arena, ".{{ .base = {s}, .index = .{{ .constant = {d} }} }}", .{ base_str, i }, null);
     }
+    if (info.counted.counterOf(info.tags, info.data, index_ref)) |counter| switch (counter) {
+        .constant => |i| return clr_allocator.allocPrint(info.arena, ".{{ .base = {s}, .index = .{{ .constant = {d} }} }}", .{ base_str, i }, null),
+        .run_of => |loop| return clr_allocator.allocPrint(info.arena, ".{{ .base = {s}, .index = .{{ .sweep = {d} }} }}", .{ base_str, loop }, null),
+    };
     return clr_allocator.allocPrint(info.arena, ".{{ .base = {s} }}", .{base_str}, null);
 }
 
@@ -554,6 +559,83 @@ fn payloadPtrElemPtr(info: *const FnInfo, datum: Data) []const u8 {
     const lhs_ref: Ref = @enumFromInt(lhs_raw);
     const base_str = srcString(info, lhs_ref);
     return elementPayload(info, base_str, @enumFromInt(info.extra[payload_index + 1]));
+}
+
+/// The loops whose counter is used as the index of an array that is tracked element by element.
+/// Running the others exactly would only cost time.
+fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
+    var accesses: std.ArrayListUnmanaged(Ref) = .empty; // the index of each access
+    for (info.tags, info.data) |tag, datum| {
+        const base: Ref, const index: Ref = switch (tag) {
+            .array_elem_val, .slice_elem_val, .ptr_elem_val => .{ datum.bin_op.lhs, datum.bin_op.rhs },
+            .ptr_elem_ptr, .slice_elem_ptr => .{
+                @enumFromInt(info.extra[datum.ty_pl.payload]),
+                @enumFromInt(info.extra[datum.ty_pl.payload + 1]),
+            },
+            else => continue,
+        };
+        if (index.toIndex() == null or !holdsPointers(info, base)) continue;
+        accesses.append(info.arena, index) catch @panic("out of memory");
+    }
+    if (accesses.items.len == 0) return .{};
+
+    const Constants = struct {
+        info: *const FnInfo,
+
+        pub fn get(self: @This(), ref: Ref) ?u64 {
+            return constantIndex(self.info, ref);
+        }
+    };
+    const found = counted_loops.find(info.arena, Constants{ .info = info }, info.tags, info.data, info.extra);
+    var result: counted_loops.Result = .{};
+    for (found.loops.items) |counted| {
+        const is_used = for (accesses.items) |index| {
+            const counter = found.counterOf(info.tags, info.data, index) orelse continue; // not a counter
+            if (counter == .run_of and counter.run_of == counted.loop) break true;
+        } else false;
+        if (is_used) result.loops.append(info.arena, counted) catch @panic("out of memory");
+    }
+    // Without its loop being counted, the run isn't known either
+    var it = found.counters.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .run_of and result.byLoop(entry.value_ptr.run_of) == null) continue;
+        result.counters.put(info.arena, entry.key_ptr.*, entry.value_ptr.*) catch @panic("out of memory");
+    }
+    return result;
+}
+
+/// Whether this is an array of elements that hold pointers, or a pointer or slice to such elements.
+fn holdsPointers(info: *const FnInfo, base: Ref) bool {
+    const element = elementType(info, base) orelse return false; // unknown, so nothing is proven
+    return element.len <= max_array_elements and elementContent(info.ip, element.ty, 0) == .pointers;
+}
+
+const ElementType = struct {
+    ty: InternPool.Index,
+    /// 0 if the type doesn't tell the length, e.g. for a slice
+    len: u64,
+};
+
+/// The type of what an array, or a pointer or slice to its elements, holds.
+fn elementType(info: *const FnInfo, base: Ref) ?ElementType {
+    const ty = if (base.toInterned()) |value| info.ip.typeOf(value) else blk: {
+        const inst: u32 = @intFromEnum(base.toIndex().?);
+        break :blk switch (info.tags[inst]) {
+            // An element that is an array again
+            .array_elem_val, .slice_elem_val, .ptr_elem_val => (elementType(info, info.data[inst].bin_op.lhs) orelse return null).ty,
+            else => operandType(info, inst) orelse return null,
+        };
+    };
+    if (ty == .none or isWellKnownType(ty)) return null; // slices of u8 are the only ones that can be indexed
+    const child = switch (info.ip.indexToKey(ty)) {
+        .array_type => |arr| return .{ .ty = arr.child, .len = arr.len },
+        .ptr_type => |ptr| ptr.child,
+        else => return null, // e.g. a vector
+    };
+    if (isWellKnownType(child)) return .{ .ty = child, .len = 0 };
+    const child_key = info.ip.indexToKey(child);
+    if (child_key == .array_type) return .{ .ty = child_key.array_type.child, .len = child_key.array_type.len };
+    return .{ .ty = child, .len = 0 };
 }
 
 /// Payload for slice_ptr - extracts the pointer from a slice.
@@ -4174,8 +4256,11 @@ fn isUnionTagSafetyPattern(ip: *const InternPool, idx: usize, tags: []const Tag,
 /// Generate Zig source code for a function from AIR instructions using worklist algorithm.
 /// This processes the main function and any nested conditionals, outputting branch functions
 /// first (so they're in scope) followed by the main function.
-pub fn generateFunction(func_index: u32, fqn: []const u8, info: *const FnInfo, base_line: u32, file_path: []const u8) []u8 {
-    if (info.tags.len == 0) @panic("function with no instructions encountered");
+pub fn generateFunction(func_index: u32, fqn: []const u8, fn_info: *const FnInfo, base_line: u32, file_path: []const u8) []u8 {
+    if (fn_info.tags.len == 0) @panic("function with no instructions encountered");
+    var with_loops = fn_info.*;
+    with_loops.counted = findCountedLoops(fn_info);
+    const info: *const FnInfo = &with_loops;
 
     // Count args and build parameter list (only for full functions)
     // buildParamList returns ", _: []const Src" or ", args: []const Src"
@@ -4896,7 +4981,7 @@ fn generateOneFunction(
                 line = generateDotQCondBrLine(info.arena, instr.idx, condition_idx);
             } else {
                 // Generate Inst.cond_br call with function references
-                line = generateCondBrLine(info.arena, instr.idx, func_index);
+                line = generateCondBrLine(info, instr.idx, func_index);
             }
         } else if (instr.tag == .switch_br) {
             // Generate Inst.switch_br call with all case function references
@@ -4920,7 +5005,7 @@ fn generateOneFunction(
             }
         } else if (instr.tag == .loop) {
             // Generate Inst.loop call with body function reference
-            line = generateLoopLine(info.arena, instr.idx, func_index);
+            line = generateLoopLine(info, instr.idx, func_index);
         } else {
             line = _instLine(info, instr.tag, instr.datum, instr.idx, &arg_counter);
         }
@@ -4965,7 +5050,14 @@ fn generateOneFunction(
 }
 
 /// Generate the Inst.cond_br call line with new naming scheme
-fn generateCondBrLine(arena: std.mem.Allocator, cond_br_idx: u32, func_index: u32) []const u8 {
+fn generateCondBrLine(info: *const FnInfo, cond_br_idx: u32, func_index: u32) []const u8 {
+    const arena = info.arena;
+    if (info.counted.byCondBr(cond_br_idx)) |counted| {
+        return clr_allocator.allocPrint(arena,
+            \\    try Inst.counted_cond_br(state, {d}, {d}, {d}, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d});
+            \\
+        , .{ cond_br_idx, counted.loop, counted.block, counted.runs, func_index, cond_br_idx, func_index, cond_br_idx }, null);
+    }
     return clr_allocator.allocPrint(arena,
         \\    try Inst.cond_br(state, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d});
         \\
@@ -5019,7 +5111,14 @@ fn generateDotQCondBrLine(arena: std.mem.Allocator, cond_br_idx: u32, condition_
 }
 
 /// Generate the Inst.loop call line with body function reference
-fn generateLoopLine(arena: std.mem.Allocator, loop_idx: u32, func_index: u32) []const u8 {
+fn generateLoopLine(info: *const FnInfo, loop_idx: u32, func_index: u32) []const u8 {
+    const arena = info.arena;
+    if (info.counted.byLoop(loop_idx)) |counted| {
+        return clr_allocator.allocPrint(arena,
+            \\    try Inst.counted_loop(state, {d}, {d}, fn_{d}_loop_body_{d});
+            \\
+        , .{ loop_idx, counted.runs, func_index, loop_idx }, null);
+    }
     return clr_allocator.allocPrint(arena,
         \\    try Inst.loop(state, {d}, fn_{d}_loop_body_{d});
         \\
@@ -5504,6 +5603,7 @@ const CallTarget = @import("clr.zig").CallTarget;
 
 test {
     @import("std").testing.refAllDecls(@import("codegen_test.zig"));
+    @import("std").testing.refAllDecls(@import("counted_loops_test.zig"));
     @import("std").testing.refAllDecls(@import("InternPoolIndexSet_test.zig"));
     @import("std").testing.refAllDecls(@import("allocator.zig"));
 }
