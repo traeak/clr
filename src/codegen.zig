@@ -564,11 +564,11 @@ fn payloadPtrElemPtr(info: *const FnInfo, datum: Data) []const u8 {
 /// The loops whose counter is used as the index of an array that is tracked element by element.
 /// Running the others exactly would only cost time.
 fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
-    var accesses: std.ArrayListUnmanaged(Ref) = .empty; // the index of each access
+    var accesses: std.ArrayListUnmanaged(struct { base: Ref, index: Ref }) = .empty;
     for (info.tags, info.data) |tag, datum| {
         const base, const index = elementAccess(info, tag, datum) orelse continue; // does something else
         if (index.toIndex() == null or !holdsPointers(info, base)) continue;
-        accesses.append(info.arena, index) catch @panic("out of memory");
+        accesses.append(info.arena, .{ .base = base, .index = index }) catch @panic("out of memory");
     }
     if (accesses.items.len == 0) return .{};
 
@@ -582,9 +582,11 @@ fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
     const found = counted_loops.find(info.arena, Constants{ .info = info }, info.tags, info.data, info.extra);
     var result: counted_loops.Result = .{};
     for (found.loops.items) |counted| {
-        const is_used = for (accesses.items) |index| {
-            const counter = found.counterOf(info.tags, info.data, index) orelse continue; // not a counter
-            if (counter == .run_of and counter.run_of == counted.loop) break true;
+        const is_used = for (accesses.items) |access| {
+            const counter = found.counterOf(info.tags, info.data, access.index) orelse continue; // not a counter
+            if (counter != .run_of or counter.run_of != counted.loop) continue;
+            // A longer loop is only run if it covers a whole array, see `Inst.sampled_loop`
+            if (!isLong(counted) or arrayLength(info, access.base) == counted.runs.constant) break true;
         } else false;
         if (is_used) result.loops.append(info.arena, counted) catch @panic("out of memory");
     }
@@ -595,6 +597,16 @@ fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
         result.counters.put(info.arena, entry.key_ptr.*, entry.value_ptr.*) catch @panic("out of memory");
     }
     return result;
+}
+
+fn isLong(counted: counted_loops.CountedLoop) bool {
+    return counted.runs == .constant and counted.runs.constant > counted_loops.max_runs;
+}
+
+/// The number of elements of an array, or of the array that a pointer points to. Null for a slice.
+fn arrayLength(info: *const FnInfo, base: Ref) ?u64 {
+    const element = elementType(info, base) orelse return null; // not known
+    return if (element.len == 0) null else element.len;
 }
 
 /// The array, or the pointer or slice to it, and the index of an access to an element.
@@ -609,23 +621,38 @@ fn elementAccess(info: *const FnInfo, tag: Tag, datum: Data) ?struct { Ref, Ref 
     };
 }
 
-/// The instructions that make what a loop indexes with its counter, e.g. "2, 7".
-fn sweptBases(info: *const FnInfo, loop: u32) []const u8 {
+/// The instructions that make what a loop indexes with its counter, e.g. "2, 7". Lists only those
+/// that are proven to have as many elements as there are runs, or only the others.
+fn sweptBases(info: *const FnInfo, loop: u32, which: enum { all, same_length, others }) []const u8 {
+    const counted = info.counted.byLoop(loop).?;
     var list: []const u8 = "";
     for (info.tags, info.data) |tag, datum| {
         const base, const index = elementAccess(info, tag, datum) orelse continue; // does something else
         const base_inst = base.toIndex() orelse continue; // a constant, whose elements are never merged
         const counter = info.counted.counterOf(info.tags, info.data, index) orelse continue; // not a counter
         if (counter != .run_of or counter.run_of != loop) continue;
+        if (which != .all) {
+            const is_same = switch (counted.runs) {
+                .constant => |runs| arrayLength(info, base) == runs,
+                .slice => std.mem.indexOfScalar(u32, counted.same_length, @intFromEnum(sliceOfPointer(info, base_inst))) != null,
+            };
+            if (is_same != (which == .same_length)) continue;
+        }
         list = clr_allocator.allocPrint(info.arena, "{s}{s}{d}", .{ list, if (list.len == 0) "" else ", ", @intFromEnum(base_inst) }, null);
     }
     return list;
 }
 
+/// The slice, if this is the pointer in it. Otherwise the instruction itself.
+fn sliceOfPointer(info: *const FnInfo, inst: Air.Inst.Index) Air.Inst.Index {
+    if (info.tags[@intFromEnum(inst)] != .slice_ptr) return inst;
+    return info.data[@intFromEnum(inst)].ty_op.operand.toIndex() orelse inst; // a constant slice
+}
+
 /// Whether this is an array of elements that hold pointers, or a pointer or slice to such elements.
 fn holdsPointers(info: *const FnInfo, base: Ref) bool {
     const element = elementType(info, base) orelse return false; // unknown, so nothing is proven
-    return element.len <= max_array_elements and elementContent(info.ip, element.ty, 0) == .pointers;
+    return elementContent(info.ip, element.ty, 0) == .pointers;
 }
 
 const ElementType = struct {
@@ -781,10 +808,15 @@ fn getAggregateElement(info: *const FnInfo, payload_index: usize, offset: usize)
 /// Payload for aggregate_init (creates struct/array/tuple)
 fn payloadAggregateInit(info: *const FnInfo, datum: Data) []const u8 {
     const result_type = datum.ty_pl.ty.toIntern();
-    const type_str = typeToString(info.name_map, info.field_map, info.arena, info.ip, result_type);
+    const type_key = info.ip.indexToKey(result_type);
+    const is_sampled = type_key == .array_type and isSampledArray(info.ip, type_key.array_type);
+    const type_str = if (is_sampled) blk: {
+        // `Inst.setSampled` merges the elements once all of them have their values
+        const child_str = typeToString(info.name_map, info.field_map, info.arena, info.ip, type_key.array_type.child);
+        break :blk clr_allocator.allocPrint(info.arena, "{s}{d}, .to = &{s} }} }}", .{ array_type_prefix, type_key.array_type.len, child_str }, null);
+    } else typeToString(info.name_map, info.field_map, info.arena, info.ip, result_type);
 
     // Get element count from the type
-    const type_key = info.ip.indexToKey(result_type);
     const elem_count: usize = switch (type_key) {
         .struct_type => blk: {
             const loaded = info.ip.loadStructType(result_type);
@@ -808,7 +840,7 @@ fn payloadAggregateInit(info: *const FnInfo, datum: Data) []const u8 {
 
     // lib/ gives long arrays one shared state and reads only the first element
     const emitted_count = switch (type_key) {
-        .array_type, .vector_type => if (elem_count > max_array_elements) 1 else elem_count,
+        .array_type, .vector_type => if (elem_count > max_array_elements and !is_sampled) 1 else elem_count,
         else => elem_count,
     };
     const elements = _aggregateElements(info, payload_index, emitted_count);
@@ -817,6 +849,9 @@ fn payloadAggregateInit(info: *const FnInfo, datum: Data) []const u8 {
 
 /// Longest array whose elements are all emitted.
 const max_array_elements = 16;
+
+/// How many elements lib/ keeps for a longer array: the first, the second and one for the rest.
+const sample_len = 3;
 
 /// Comma-separated sources of the first `count` elements of an aggregate.
 /// Exported for testing.
@@ -1195,10 +1230,10 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
                 // Every element gets an entity of its own, like those of a short array
                 const element_type = typeToString(info.name_map, info.field_map, info.arena, info.ip, elements.ty);
                 break :blk clr_allocator.allocPrint(info.arena,
-                    \\    try Inst.call(state, {d}, {s}, .{{ .errorunion = .{{ .to = &.{{ .pointer = .{{ .to = &.{{ .array = .{{ .len = {d}, .to = &{s} }} }} }} }} }} }}, {s}, "{s}");
+                    \\    try Inst.call(state, {d}, {s}, .{{ .errorunion = .{{ .to = &.{{ .pointer = .{{ .to = &.{{ .array = .{{ .len = {d}, .is_sample = {}, .to = &{s} }} }} }} }} }} }}, {s}, "{s}");
                     \\    Inst.setAllocatedLength(state, {d}, {d});
                     \\
-                , .{ inst_index, call_parts.called, elements.len, element_type, call_parts.args, fqn, inst_index, elements.len }, null);
+                , .{ inst_index, call_parts.called, elements.len, elements.is_sample, element_type, call_parts.args, fqn, inst_index, elements.len }, null);
             }
             break :blk clr_allocator.allocPrint(info.arena, "    try Inst.call(state, {d}, {s}, {s}, {s}, \"{s}\");\n", .{ inst_index, call_parts.called, call_parts.return_type, call_parts.args, fqn }, null);
         },
@@ -1256,14 +1291,23 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
                 else => altName(tag),
             };
             const result = clr_allocator.allocPrint(info.arena, "    try Inst.apply(state, {d}, .{{ .{s} = {s} }});\n", .{ inst_index, name, tag_payload }, null);
-            const length_line = sliceLengthLine(info, tag, datum, inst_index) orelse break :blk result;
-            break :blk clr_allocator.allocPrint(info.arena, "{s}{s}", .{ result, length_line }, null);
+            const merge_line = mergeLine(info, tag, datum) orelse "";
+            const length_line = sliceLengthLine(info, tag, datum, inst_index) orelse "";
+            break :blk clr_allocator.allocPrint(info.arena, "{s}{s}{s}", .{ merge_line, result, length_line }, null);
         },
     };
 }
 
-/// The elements of `allocator.alloc(T, n)`, if they hold pointers and n is a small constant.
-fn allocatedElements(info: *const FnInfo, datum: Data, fqn: []const u8) ?ElementType {
+const AllocatedElements = struct {
+    ty: InternPool.Index,
+    /// How many lib/ tracks
+    len: u64,
+    /// Whether there are more, or an unknown number
+    is_sample: bool,
+};
+
+/// The elements of `allocator.alloc(T, n)`, if they hold pointers.
+fn allocatedElements(info: *const FnInfo, datum: Data, fqn: []const u8) ?AllocatedElements {
     const name = "mem.Allocator.alloc";
     const start = std.mem.indexOf(u8, fqn, name) orelse return null;
     const rest = fqn[start + name.len ..];
@@ -1271,8 +1315,9 @@ fn allocatedElements(info: *const FnInfo, datum: Data, fqn: []const u8) ?Element
 
     const args_len = info.extra[datum.pl_op.payload];
     if (args_len == 0) return null; // not the function from std
-    const len = constantIndex(info, @enumFromInt(info.extra[datum.pl_op.payload + args_len])) orelse return null;
-    if (len == 0 or len > max_array_elements) return null;
+    const constant_len = constantIndex(info, @enumFromInt(info.extra[datum.pl_op.payload + args_len]));
+    if (constant_len == 0) return null;
+    const is_sample = constant_len == null or constant_len.? > max_array_elements;
 
     var func_type = info.ip.indexToKey(info.ip.typeOf(datum.pl_op.operand.toInterned() orelse return null));
     if (func_type == .ptr_type) func_type = info.ip.indexToKey(func_type.ptr_type.child);
@@ -1287,16 +1332,63 @@ fn allocatedElements(info: *const FnInfo, datum: Data, fqn: []const u8) ?Element
     if (slice_key != .ptr_type) return null;
     const element = slice_key.ptr_type.child;
     if (elementContent(info.ip, element, 0) != .pointers) return null;
-    return .{ .ty = element, .len = len };
+    return .{ .ty = element, .len = if (is_sample) sample_len else constant_len.?, .is_sample = is_sample };
+}
+
+/// A cast to a pointer to a long array, from anything but a pointer to an equally long one, e.g.
+/// for `items[0..20]`. The elements are merged, because the sample of what it points to isn't one of
+/// the first 20 elements.
+fn mergeLine(info: *const FnInfo, tag: Tag, datum: Data) ?[]const u8 {
+    switch (tag) {
+        .bit_cast, .bit_cast_safe, .ptr_cast => {},
+        else => return null,
+    }
+    const operand = datum.ty_op.operand;
+    if (operand.toIndex() == null) return null; // a constant
+    const array = pointedToArrayType(info.ip, datum.ty_op.ty.ip_index) orelse return null;
+    if (!isSampledArray(info.ip, array)) return null;
+    if (operandType(info, @intFromEnum(operand.toIndex().?))) |from| {
+        if (pointedToArrayType(info.ip, from)) |source| if (source.len == array.len and source.child == array.child) return null;
+    }
+    return clr_allocator.allocPrint(info.arena, "    Inst.mergeElements(state, {d});\n", .{@intFromEnum(operand.toIndex().?)}, null);
+}
+
+fn pointedToArrayType(ip: *const InternPool, ty: InternPool.Index) ?InternPool.Key.ArrayType {
+    if (ty == .none or isWellKnownType(ty)) return null; // these are pointers to u8
+    const key = ip.indexToKey(ty);
+    if (key != .ptr_type or key.ptr_type.child == .none or isWellKnownType(key.ptr_type.child)) return null;
+    const child = ip.indexToKey(key.ptr_type.child);
+    return if (child == .array_type) child.array_type else null;
+}
+
+/// Whether lib/ only keeps a sample of the elements.
+fn isSampledArray(ip: *const InternPool, array: InternPool.Key.ArrayType) bool {
+    return array.len > max_array_elements and elementContent(ip, array.child, 0) == .pointers;
 }
 
 /// What an instruction tells about the length of a slice of pointers. Loops over it depend on that.
 fn sliceLengthLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize) ?[]const u8 {
     switch (tag) {
+        .aggregate_init => {
+            const key = info.ip.indexToKey(datum.ty_pl.ty.toIntern());
+            if (key != .array_type or !isSampledArray(info.ip, key.array_type)) return null;
+            return clr_allocator.allocPrint(info.arena, "    try Inst.setSampled(state, {d});\n", .{inst_index}, null);
+        },
         .array_to_slice => {
             const array = datum.ty_op.operand;
             if (array.toIndex() == null or !holdsPointers(info, array)) return null;
+            if (elementType(info, array).?.len > max_array_elements) {
+                return clr_allocator.allocPrint(info.arena, "    Inst.setSampledLength(state, {d});\n", .{inst_index}, null);
+            }
             return clr_allocator.allocPrint(info.arena, "    Inst.setSliceLength(state, {d}, {d});\n", .{ inst_index, elementType(info, array).?.len }, null);
+        },
+        .load => {
+            const ty = datum.ty_op.ty.toIntern();
+            if (isWellKnownType(ty) or info.ip.indexToKey(ty) != .array_type) return null;
+            const array = info.ip.indexToKey(ty).array_type;
+            // Pointers to fewer elements know their length
+            if (array.len < sample_len or array.len > max_array_elements or elementContent(info.ip, array.child, 0) != .pointers) return null;
+            return clr_allocator.allocPrint(info.arena, "    try Inst.setLoadedLength(state, {d}, {d});\n", .{ inst_index, array.len }, null);
         },
         .ptr_slice_len_ptr => {
             if (isOnlyLoaded(info, inst_index)) return null;
@@ -1826,13 +1918,16 @@ pub fn typeToStringForGlobal(arena: std.mem.Allocator, ip: *const InternPool, ty
 
 const array_type_prefix = ".{ .array = .{ .len = ";
 
-/// Short arrays that hold pointers are tracked element by element, the others as one element that
-/// stands for all of them.
+/// Short arrays that hold pointers are tracked element by element, and longer ones with a sample of
+/// three. The others are one element that stands for all of them.
 fn arrayTypeString(arena: std.mem.Allocator, ip: *const InternPool, arr: InternPool.Key.ArrayType, child_str: []const u8) []const u8 {
-    const is_tracked = arr.len > 0 and arr.len <= max_array_elements and
+    const is_tracked = arr.len > 0 and
         !std.mem.startsWith(u8, child_str, deferred_type_prefix) and
         elementContent(ip, arr.child, 0) == .pointers;
     if (!is_tracked) return typeStringWithRegionMultiplicity(arena, child_str);
+    if (arr.len > max_array_elements) {
+        return clr_allocator.allocPrint(arena, "{s}{d}, .is_sample = true, .to = &{s} }} }}", .{ array_type_prefix, sample_len, child_str }, null);
+    }
     return clr_allocator.allocPrint(arena, "{s}{d}, .to = &{s} }} }}", .{ array_type_prefix, arr.len, child_str }, null);
 }
 
@@ -5139,7 +5234,7 @@ fn generateCondBrLine(info: *const FnInfo, cond_br_idx: u32, func_index: u32) []
     const arena = info.arena;
     if (info.counted.byCondBr(cond_br_idx)) |counted| {
         const name, const runs = switch (counted.runs) {
-            .constant => |n| .{ "counted_cond_br", n },
+            .constant => |n| .{ "counted_cond_br", if (isLong(counted)) sample_len else n },
             .slice => |inst| .{ "slice_cond_br", inst },
         };
         return clr_allocator.allocPrint(arena,
@@ -5204,14 +5299,17 @@ fn generateLoopLine(info: *const FnInfo, loop_idx: u32, func_index: u32) []const
     const arena = info.arena;
     if (info.counted.byLoop(loop_idx)) |counted| {
         switch (counted.runs) {
-            .constant => |runs| return clr_allocator.allocPrint(arena,
+            .constant => |runs| return if (isLong(counted)) clr_allocator.allocPrint(arena,
+                \\    try Inst.sampled_loop(state, {d}, &.{{ {s} }}, &.{{ {s} }}, fn_{d}_loop_body_{d});
+                \\
+            , .{ loop_idx, sweptBases(info, loop_idx, .same_length), sweptBases(info, loop_idx, .others), func_index, loop_idx }, null) else clr_allocator.allocPrint(arena,
                 \\    try Inst.counted_loop(state, {d}, {d}, &.{{ {s} }}, fn_{d}_loop_body_{d});
                 \\
-            , .{ loop_idx, runs, sweptBases(info, loop_idx), func_index, loop_idx }, null),
+            , .{ loop_idx, runs, sweptBases(info, loop_idx, .all), func_index, loop_idx }, null),
             .slice => |slice| return clr_allocator.allocPrint(arena,
-                \\    try Inst.slice_loop(state, {d}, {d}, fn_{d}_loop_body_{d});
+                \\    try Inst.slice_loop(state, {d}, {d}, &.{{ {s} }}, &.{{ {s} }}, fn_{d}_loop_body_{d});
                 \\
-            , .{ loop_idx, slice, func_index, loop_idx }, null),
+            , .{ loop_idx, slice, sweptBases(info, loop_idx, .same_length), sweptBases(info, loop_idx, .others), func_index, loop_idx }, null),
         }
     }
     return clr_allocator.allocPrint(arena,

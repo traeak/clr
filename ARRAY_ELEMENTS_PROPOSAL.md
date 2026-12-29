@@ -2,9 +2,7 @@
 
 ## Status
 
-Steps 1 to 4 are implemented. All four type changes are approved and made. Step 5, for
-arrays with more than 16 elements and slices with a runtime length, is approved with its
-two type changes. The tables below show the state before step 2.
+Steps 1 to 5 are implemented. All type changes are approved and made. The tables below show the state before step 2.
 
 Step 1 needed one more type change, which was approved later: the state
 `proven_non_null` in `NullSafety`. The existing `non_null` is also set by stores
@@ -265,7 +263,19 @@ can treat the element like a struct field. For the other indices it stays as is.
 ## Sampled arrays (step 5)
 
 This covers arrays of pointers with more than 16 elements, and `alloc(T, n)` if `n` is
-only known at runtime. Today, filling one in a loop is reported as a leak.
+only known at runtime. "Today" means before step 5, when filling one in a loop was reported
+as a leak.
+
+What differs from the design below:
+
+- The third run isn't number 2 but has a number of its own (`Refinements.rest_run`). Otherwise
+  `for (0..3) |i| destroy(items[i])` would free the element that stands for the rest.
+- `items[0..2]` keeps its length, because both elements have an entity. Only parts with three
+  or more elements have an unknown length.
+- If a loop also indexes another sampled array, that one has to be proven equally long. For
+  two slices, codegen looks for the check that Zig makes before `for (a, b)`.
+- A pointer to a part, like `*[20]T` to an array of 30, merges the elements.
+- A long array literal is created with all its elements, which are then merged into three.
 
 ### Idea
 
@@ -335,8 +345,9 @@ These fail at a constant length too, so a sample doesn't help:
   for overwritten allocations doesn't look at other variables;
 - `realloc` and `dupe`.
 
-`for (0..n) |i| items[i] = ...` works with a constant `n`. With a runtime `n`, codegen would
-have to prove that `n` is the length given to `alloc`. The first version wouldn't do that.
+`for (0..n) |i| items[i] = ...` works for an array of `n` elements, and for a heap slice if `n` is
+a constant of at most 16. For other heap slices, codegen would have to prove that `n` is the
+length given to `alloc`, which it doesn't.
 
 ### Type changes
 
@@ -360,8 +371,8 @@ it, and null for any part. The index needs no change either.
 
 ### Alternatives
 
-- **The rule of the HashMap iterators on one shared element.** Freeing one element frees all, so the leaks
-  after `break`, `continue` and `items[0]` would be missed.
+- **The rule of the HashMap iterators on one shared element.** Freeing one element frees
+  all, so the leaks after `break`, `continue` and `items[0]` would be missed.
 - **Leave it as it is.** Every program that fills such an array keeps its false error.
 
 ## Changes that need approval

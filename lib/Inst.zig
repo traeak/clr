@@ -344,7 +344,8 @@ pub fn counted_cond_br(
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
     if (!state.refinements.isCounted(loop_index)) return runCondBr(state, index, true_fn, false_fn, null);
-    if (state.refinements.currentRun(loop_index) >= runs) return runCondBr(state, index, true_fn, false_fn, false);
+    const run = state.refinements.currentRun(loop_index);
+    if (run != Refinements.rest_run and run >= runs) return runCondBr(state, index, true_fn, false_fn, false);
 
     // Several paths can end the run, e.g. with `continue`. Each skips what follows it, so their
     // states are collected and merged here, like those of the paths that leave a loop.
@@ -1145,7 +1146,7 @@ pub fn loop(
     comptime index: usize,
     comptime body_fn: fn (State) anyerror!void,
 ) !void {
-    return runLoop(state, index, body_fn, null);
+    return runLoop(state, index, body_fn, null, false);
 }
 
 /// Execute a loop that is known to end after `runs` runs, unless something in it leaves the loop.
@@ -1161,18 +1162,73 @@ pub fn counted_loop(
     const is_exact = for (bases) |base| {
         if (hasMergedElements(state, base)) break false;
     } else true;
-    return runLoop(state, index, body_fn, if (is_exact) runs else null);
+    return runLoop(state, index, body_fn, if (is_exact) runs else null, false);
 }
 
 /// A loop over the elements of a slice. It is a counted loop if the slice has a known length.
+/// `same_length` and `others` are what the loop indexes with its counter. The first ones are proven
+/// to have as many elements as the slice.
 pub fn slice_loop(
     state: State,
     comptime index: usize,
     comptime slice: usize,
+    comptime same_length: []const usize,
+    comptime others: []const usize,
     comptime body_fn: fn (State) anyerror!void,
 ) !void {
     // A single run would count as one over all elements if they share an entity
-    return runLoop(state, index, body_fn, if (hasMergedElements(state, slice)) null else runsOver(state, slice));
+    const runs = if (hasMergedElements(state, slice)) null else runsOver(state, slice);
+    if (runs == null or !refersToSample(state, slice) or runs.? < Refinements.sample_len) {
+        return runLoop(state, index, body_fn, runs, false);
+    }
+
+    // The last run stands for the rest of the slice. That can only be the rest of another sampled
+    // array if both are equally long.
+    const is_exact = for (same_length) |base| {
+        if (state.results[base].refinement == null) break false; // is only made in the loop
+        if (hasMergedElements(state, base)) break false;
+        if (refersToSample(state, base) and runsOver(state, base) != runs) break false; // a part of it
+    } else for (others) |base| {
+        if (state.results[base].refinement == null) break false; // is only made in the loop
+        if (refersToSample(state, base)) break false;
+    } else true;
+    return runLoop(state, index, body_fn, if (is_exact) runs else null, is_exact);
+}
+
+/// A loop with as many runs as the arrays in `same_length` have elements, which are more than CLR
+/// tracks. `others` is what else the loop indexes with its counter.
+pub fn sampled_loop(
+    state: State,
+    comptime index: usize,
+    comptime same_length: []const usize,
+    comptime others: []const usize,
+    comptime body_fn: fn (State) anyerror!void,
+) !void {
+    const is_exact = for (same_length) |base| {
+        if (state.results[base].refinement == null) break false; // is only made in the loop
+        if (!refersToSample(state, base) or hasMergedElements(state, base)) break false;
+    } else for (others) |base| {
+        if (state.results[base].refinement == null) break false; // is only made in the loop
+        if (refersToSample(state, base)) break false;
+    } else true;
+    return runLoop(state, index, body_fn, if (is_exact) Refinements.sample_len else null, is_exact);
+}
+
+/// Whether this is, or can refer to, an array with more elements than CLR tracks.
+fn refersToSample(state: State, base: usize) bool {
+    const gid = state.results[base].refinement.?; // checked by the caller
+    const members: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(gid).*) {
+        .pointer => |*p| (&p.info)[0..1],
+        .pointer_union => |p| p.members,
+        else => return isSample(state, gid),
+    };
+    for (members) |member| if (isSample(state, member.to)) return true;
+    return false;
+}
+
+fn isSample(state: State, gid: Gid) bool {
+    const ref = state.refinements.at(gid);
+    return ref.* == .@"struct" and ref.@"struct".is_sample;
 }
 
 /// Longer loops aren't run exactly. No array with more elements is tracked element by element.
@@ -1189,6 +1245,7 @@ fn runsOver(state: State, slice: usize) ?usize {
     const first: ?usize = if (members[0].empty) 0 else members[0].len;
     for (members[1..]) |member| {
         if ((if (member.empty) 0 else member.len) != first) return null; // depends on the path
+        if (isSample(state, member.to) != isSample(state, members[0].to)) return null; // the same number means another length
     }
     const len = first orelse return null; // unknown
     return if (len <= max_counted_runs) len else null;
@@ -1214,7 +1271,32 @@ fn isMergedArray(state: State, gid: Gid) bool {
 
 /// Record how many elements a slice has.
 pub fn setSliceLength(state: State, slice: usize, len: usize) void {
-    tag.setLength(state.refinements, state.results[slice].refinement.?, len);
+    tag.setPartLength(state.refinements, state.results[slice].refinement.?, len);
+}
+
+/// Record that a slice covers a whole array with more elements than CLR tracks.
+pub fn setSampledLength(state: State, slice: usize) void {
+    const gid = state.results[slice].refinement.?;
+    tag.setLength(state.refinements, gid, if (refersToSample(state, slice)) Refinements.sample_len else null);
+}
+
+/// Keep only a sample of an array that was made with all its elements.
+pub fn setSampled(state: State, array_inst: usize) !void {
+    try tag.sampleElements(state.refinements, state.results[array_inst].refinement.?);
+}
+
+/// A pointer is cast so that it covers another number of elements, which isn't known in lib/.
+pub fn mergeElements(state: State, pointer: usize) void {
+    const gid = state.results[pointer].refinement orelse return; // not tracked, like in `Bitcast`
+    tag.collapsePointedToArrays(state.refinements, gid);
+}
+
+/// Give a value that was loaded as an array of `len` elements that many. If they come from a sampled
+/// array, not all of them were tracked, so they can't be told apart.
+pub fn setLoadedLength(state: State, load_inst: usize, len: usize) !void {
+    const gid = state.results[load_inst].refinement.?;
+    if (!isSample(state, gid)) return;
+    try tag.shareElements(state.refinements, gid, len);
 }
 
 /// Record how many elements an allocated slice has. `call` returned it in an error union.
@@ -1237,12 +1319,14 @@ pub fn forgetSliceLength(state: State, pointer: tag.Src) void {
     }
 }
 
-/// `runs` is null unless the number of runs is known.
+/// `runs` is null unless the number of runs is known. With `has_rest_run`, run 2 stands for all that
+/// follow.
 fn runLoop(
     state: State,
     comptime index: usize,
     comptime body_fn: fn (State) anyerror!void,
     runs: ?usize,
+    has_rest_run: bool,
 ) !void {
     const ctx = state.ctx;
     const results = state.results;
@@ -1319,7 +1403,8 @@ fn runLoop(
             .loop_completed = &loop_completed,
         };
 
-        if (runs != null) try iter_refinements_ptr.counted_runs.append(allocator, .{ .loop = index, .run = iteration });
+        const is_rest = has_rest_run and iteration == Refinements.sample_len - 1;
+        if (runs != null) try iter_refinements_ptr.counted_runs.append(allocator, .{ .loop = index, .run = if (is_rest) Refinements.rest_run else iteration });
 
         // Execute loop body
         try body_fn(iter_state);
@@ -2036,7 +2121,7 @@ test "a loop over a slice is counted if the length is known" {
         exits_seen = 0;
         counted_seen = 0;
         try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
-        try Inst.slice_loop(state, 1, 2, sliceLoopBody);
+        try Inst.slice_loop(state, 1, 2, &.{2}, &.{}, sliceLoopBody);
         const is_counted = len != null and len.? <= 16;
         try std.testing.expectEqual(if (is_counted) len.? else 0, counted_seen);
         if (is_counted) try std.testing.expectEqual(1, exits_seen) else try std.testing.expect(runs_seen > 0);
@@ -2065,7 +2150,7 @@ test "a loop over a slice isn't counted if the elements share an entity" {
     counted_seen = 0;
     const state = testState(&ctx, results, &refinements);
     try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
-    try Inst.slice_loop(state, 1, 2, sliceLoopBody);
+    try Inst.slice_loop(state, 1, 2, &.{2}, &.{}, sliceLoopBody);
     try std.testing.expect(runs_seen > 0);
     try std.testing.expectEqual(0, counted_seen);
 }
@@ -2095,6 +2180,95 @@ test "a loop with a constant length isn't counted if the elements share an entit
     try Inst.counted_loop(state, 1, 1, &.{ 4, 2 }, constantLoopBody);
     try std.testing.expect(runs_seen > 0);
     try std.testing.expectEqual(0, counted_seen);
+}
+
+test "a loop over a sampled array has a third run for the rest" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 8);
+    defer clear_results_list(results, allocator);
+    // 2 and 3 are whole slices, 4 is a part of one
+    for ([_]usize{ 2, 3, 4 }, [_]?usize{ 3, 3, null }) |inst, len| {
+        const fields = try allocator.alloc(Gid, Refinements.sample_len);
+        for (fields) |*field| field.* = try refinements.appendEntity(.{ .scalar = .{} });
+        const array_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .is_array = true, .is_sample = true, .multiplicity = .region, .type_id = 0 } });
+        results[inst].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid, .len = len } } });
+        tag.splatInit(&refinements, array_gid, &ctx, .defined);
+        tag.splatInit(&refinements, results[inst].refinement.?, &ctx, .defined);
+    }
+    const state = testState(&ctx, results, &refinements);
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+
+    counted_seen = 0;
+    rest_seen = 0;
+    try Inst.slice_loop(state, 1, 2, &.{ 2, 3 }, &.{}, sampleLoopBody);
+    try std.testing.expectEqual(3, counted_seen);
+    try std.testing.expectEqual(1, rest_seen);
+
+    // The rest of the slice isn't the rest of the other one
+    counted_seen = 0;
+    try Inst.slice_loop(state, 1, 2, &.{2}, &.{3}, sampleLoopBody);
+    try Inst.slice_loop(state, 1, 2, &.{ 2, 4 }, &.{}, sampleLoopBody);
+    // 5 is only made in the loop
+    try Inst.slice_loop(state, 1, 2, &.{2}, &.{5}, sampleLoopBody);
+    try std.testing.expectEqual(0, counted_seen);
+
+    // The same for a loop over arrays whose length is part of the type
+    try Inst.sampled_loop(state, 1, &.{2}, &.{3}, sampledLoopBody);
+    try std.testing.expectEqual(0, counted_seen);
+    rest_seen = 0;
+    try Inst.sampled_loop(state, 1, &.{ 2, 3 }, &.{}, sampledLoopBody);
+    try std.testing.expectEqual(3, counted_seen);
+    try std.testing.expectEqual(1, rest_seen);
+}
+
+fn sampledLoopBody(state: State) anyerror!void {
+    if (state.refinements.isCounted(1) and state.refinements.currentRun(1) == Refinements.rest_run) rest_seen += 1;
+    try Inst.apply(state, 5, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.counted_cond_br(state, 6, 1, 5, Refinements.sample_len, sliceBodyRuns, sliceBodyExits);
+    try Inst.apply(state, 7, .{ .repeat = .{ .loop_inst = 1 } });
+}
+
+var rest_seen: usize = 0;
+
+fn sampleLoopBody(state: State) anyerror!void {
+    if (state.refinements.isCounted(1) and state.refinements.currentRun(1) == Refinements.rest_run) rest_seen += 1;
+    try sliceLoopBody(state);
+}
+
+test "a slice of three elements isn't a whole sampled array" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 2);
+    defer clear_results_list(results, allocator);
+    const fields = try allocator.alloc(Gid, Refinements.sample_len);
+    for (fields) |*field| field.* = try refinements.appendEntity(.{ .scalar = .{} });
+    const array_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .is_array = true, .is_sample = true, .multiplicity = .region, .type_id = 0 } });
+    results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid } } });
+    results[1].refinement = array_gid;
+    const state = testState(&ctx, results, &refinements);
+
+    Inst.setSliceLength(state, 0, 2);
+    try std.testing.expectEqual(2, refinements.at(results[0].refinement.?).pointer.info.len);
+    Inst.setSliceLength(state, 0, 3);
+    try std.testing.expectEqual(null, refinements.at(results[0].refinement.?).pointer.info.len);
+
+    // Loaded as an array of five, the elements can't be told apart
+    tag.splatInit(&refinements, array_gid, &ctx, .defined);
+    try Inst.setLoadedLength(state, 1, 5);
+    const array = refinements.at(array_gid).@"struct";
+    try std.testing.expectEqual(5, array.fields.len);
+    try std.testing.expect(!array.is_sample and !array.hasSeparateElements());
 }
 
 fn constantLoopBody(state: State) anyerror!void {

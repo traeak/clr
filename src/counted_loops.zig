@@ -10,7 +10,8 @@ const Ref = Air.Inst.Ref;
 const Tag = Air.Inst.Tag;
 const Data = Air.Inst.Data;
 
-/// Longer loops aren't run exactly. No array with more elements is tracked element by element.
+/// Longer loops aren't run exactly. No array with more elements is tracked element by element. If a
+/// loop covers a whole longer array, three runs stand for all, so it is found too.
 pub const max_runs = 16;
 
 pub const CountedLoop = struct {
@@ -20,10 +21,13 @@ pub const CountedLoop = struct {
     /// Decides between another run (true) and the exit
     cond_br: u32,
     runs: Runs,
+    /// Slices that have as many elements as the one that `runs` is about, also itself
+    same_length: []const u32 = &.{},
 };
 
 pub const Runs = union(enum) {
-    constant: u32,
+    /// Can be more than `max_runs`
+    constant: u64,
     /// As many as this slice has elements. Its length can still turn out to be unknown.
     slice: u32,
 };
@@ -151,8 +155,8 @@ fn Finder(comptime Constants: type) type {
                 if (self.tags[@intFromEnum(condition)] != .cmp_lt) continue;
                 const compared = self.data[@intFromEnum(condition)].bin_op;
                 const runs: Runs = if (self.constants.get(compared.rhs)) |constant| blk: {
-                    if (constant == 0 or constant > max_runs) return;
-                    break :blk .{ .constant = @intCast(constant) };
+                    if (constant == 0) return;
+                    break :blk .{ .constant = constant };
                 } else .{ .slice = self.measuredSlice(compared.rhs, body) orelse return };
                 const variable = self.loadedVariable(compared.lhs, body) orelse return;
                 const uses = self.usesOf(variable) orelse return;
@@ -173,7 +177,7 @@ fn Finder(comptime Constants: type) type {
                 if (!self.isIncrement(self.data[step].bin_op.rhs, variable, body)) return;
                 if (self.constants.get(self.data[start].bin_op.rhs) != 0 or !self.runsBeforeLoop(start)) return;
 
-                self.result.loops.append(self.arena, .{ .loop = loop, .block = block, .cond_br = cond_br, .runs = runs }) catch @panic("out of memory");
+                self.result.loops.append(self.arena, .{ .loop = loop, .block = block, .cond_br = cond_br, .runs = runs, .same_length = self.sameLength(runs) }) catch @panic("out of memory");
                 for (uses.loads.items) |load| {
                     // The step is the last thing a run does, so every load in the loop comes before it
                     if (!self.contains(body, load)) continue;
@@ -181,6 +185,45 @@ fn Finder(comptime Constants: type) type {
                 }
                 return;
             }
+        }
+
+        /// The slices that are proven to be as long as the one the loop is about. Before a `for` over
+        /// several slices, Zig checks that: `if (a.len == b.len) {} else panic`.
+        fn sameLength(self: *Self, runs: Runs) []const u32 {
+            if (runs != .slice) return &.{};
+            var slices: std.ArrayListUnmanaged(u32) = .empty;
+            slices.append(self.arena, runs.slice) catch @panic("out of memory");
+            var i: usize = 0;
+            while (i < slices.items.len) : (i += 1) {
+                // Only what comes before the loop, in the bodies around it, has run for sure
+                for (self.frames.items) |frame| for (frame.body[0..frame.position]) |block| {
+                    const pair = self.checkedLengths(block) orelse continue; // something else
+                    const other = if (pair[0] == slices.items[i]) pair[1] else if (pair[1] == slices.items[i]) pair[0] else continue;
+                    if (std.mem.indexOfScalar(u32, slices.items, other) != null) continue; // known already
+                    slices.append(self.arena, other) catch @panic("out of memory");
+                };
+            }
+            return slices.items;
+        }
+
+        /// The two slices whose lengths a safety check compares, if this is one.
+        fn checkedLengths(self: *Self, block: u32) ?[2]u32 {
+            if (self.tags[block] != .block) return null;
+            const block_body = self.bodiesOf(block)[0];
+            if (block_body.len != 1 or self.tags[block_body[0]] != .cond_br) return null;
+            const failure = self.bodiesOf(block_body[0])[1];
+            if (failure.len == 0 or self.tags[failure[failure.len - 1]] != .unreach) return null;
+            if (self.countTargetsIn(failure, .br, block) != 0) return null;
+            const condition: u32 = @intFromEnum(self.data[block_body[0]].pl_op.operand.toIndex() orelse return null);
+            if (self.tags[condition] != .cmp_eq) return null;
+            const compared = self.data[condition].bin_op;
+            return .{ self.sliceOfLength(compared.lhs) orelse return null, self.sliceOfLength(compared.rhs) orelse return null };
+        }
+
+        fn sliceOfLength(self: *Self, ref: Ref) ?u32 {
+            const length = strip(self.tags, self.data, ref) orelse return null;
+            if (self.tags[length] != .slice_len) return null;
+            return @intFromEnum(self.data[length].ty_op.operand.toIndex() orelse return null);
         }
 
         /// The slice whose length this is, if it is taken before the loop with this body.

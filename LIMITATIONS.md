@@ -93,15 +93,20 @@ and `next` only require the compiler-lowered self argument to exist.
 A loop that uses its counter to index a short array of pointers is run exactly: run 0
 uses element 0, and the loop ends after the last run. The counter has to start at 0, be
 raised by 1 at the end of every run, be changed nowhere else, and be compared with a
-constant of at most 16. Every `for` over an array has this form. If codegen can't
-prove it, the index stands for every element, so:
+constant of at most 16. Every `for` over an array has this form. A loop over a longer array,
+or over a whole heap slice with a runtime length, has three runs instead: for the first
+element, the second, and all others (see "Per-Element Region Tracking"). If codegen can't
+prove that a loop has one of these forms, the index stands for every element, so:
 
 - Freeing the elements of a slice in a loop is reported as a double free if its length
-  isn't known. It is known for a slice of a whole array, for `alloc` with a constant
-  length and for the first elements up to a constant, like `items[0..2]`, also in
+  isn't known. It is known for a slice of a whole array, for `alloc` and for the first elements up to a constant, like `items[0..2]`, also in
   functions that take such a slice. It isn't known if the slice starts at another element,
   ends at a runtime index, or has a different length on some path.
 - `while (i < items.len)` over a slice is reported as a double free as well. Use `for`.
+- `for (items, 0..) |_, i| destroy(other[i])` is reported as a double free if both slices have
+  a runtime length. Use `for (items, other)`, where Zig checks that they are equally long.
+- `for (0..n) |i| items[i] = ...` over a heap slice is reported as an error, unless `n` is a
+  constant of at most 16. Use `for (items)`.
 - Writing to `items.len` makes the length unknown. If the pointer to `len` is kept, the
   slice is set again, and the length is then changed through the old pointer, CLR still
   uses the length from before, so a leak can be missed.
@@ -121,6 +126,9 @@ leaks at the end of the function, unless it is an element of such an array and n
 optional. For example, `var p: ?*u8 = null; if (c) p = create();` isn't reported.
 
 Leaks on the error path of `try` are missed.
+
+Overwriting a pointer is reported as a leak even if something else still holds the old one,
+like the array in `for (items) |item| last = item;`.
 
 ### Loop Control-Flow Coverage
 
@@ -360,16 +368,27 @@ element and does not scale to large arrays or slices. This may cause some
 problems if Zig's stdlib (or user code) uses an array instead of a tuple.
 For example, Zig's stdlib generates stdout/stdin as a pair using an array.
 
-Arrays of 1 to 16 elements that hold pointers are the exception, and so are heap slices
-from `alloc` with such a constant length. Their elements
-are tracked separately while they are accessed with constant indices, or with the
-counter of a loop that is run exactly (see "Counted Loops"). An index that is only
-known at runtime refers to all of them, so freeing through it counts as freeing
-every element. See `ARRAY_ELEMENTS_PROPOSAL.md`.
+Arrays that hold pointers are the exception, and so are heap slices of pointers from
+`alloc`. The elements of short ones, with a constant length of 1 to 16, are tracked
+separately while they are accessed with constant indices, or with the counter of a loop
+that is run exactly (see "Counted Loops"). An index that is only known at runtime refers to
+all of them, so freeing through it counts as freeing every element.
 
-Longer arrays of pointers, and heap slices with a runtime length, share one element. Filling
-one in a loop is reported as a leak. Freeing the elements after `realloc` or `dupe` of a
-slice of pointers is reported as an error too.
+For longer ones, and for a runtime length, CLR keeps three elements: the first, the second
+and one that stands for all others. This has some consequences:
+
+- A constant index of 2 or more refers to all elements, like an unknown one. So after
+  `destroy(items[5])`, a leak of the others is missed. Storing to two such elements and
+  freeing both is reported as a double free.
+- CLR assumes that the array isn't empty. If a variable is only set in a loop over it and is
+  used after the loop, that isn't reported.
+- A part of such an array that has three or more elements, like `items[0..n]`, has an unknown
+  length, so freeing its elements in a loop is reported as a double free. That includes
+  `errdefer for (items[0..done])` after a partly filled slice.
+
+Freeing the elements after `realloc` or `dupe` of a slice of pointers is reported as an
+error. So is storing a pointer to one slot of an array of null pointers with an index that
+isn't known, and freeing it. See `ARRAY_ELEMENTS_PROPOSAL.md`.
 
 ### Bounds Checking
 

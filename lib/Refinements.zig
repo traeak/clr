@@ -133,6 +133,9 @@ pub const Refinement = union(enum) {
         /// This is an array with one field per element. Its multiplicity is `.region`.
         /// If CLR can't tell the elements apart anymore, all fields are the same entity.
         is_array: bool = false,
+        /// Only for arrays: there are more elements than fields, and the last field stands for all
+        /// elements that have no field of their own.
+        is_sample: bool = false,
 
         /// Whether every element of this array has an entity of its own.
         pub fn hasSeparateElements(self: Struct) bool {
@@ -369,6 +372,7 @@ pub const Refinement = union(enum) {
         if (ref_tag == .@"struct") {
             dst.@"struct".iteration = src.@"struct".iteration;
             dst.@"struct".is_array = src.@"struct".is_array;
+            dst.@"struct".is_sample = src.@"struct".is_sample;
         }
 
         // Recurse into each field
@@ -933,9 +937,16 @@ counted_runs: std.ArrayListUnmanaged(CountedRun) = .empty,
 pub const CountedRun = struct {
     /// Index of the loop instruction in the function that is running it
     loop: usize,
-    /// From 0
+    /// From 0, or `rest_run`
     run: usize,
 };
+
+/// The run of a loop over a sampled array that stands for all runs after the second. It isn't
+/// number 2, which would be the index of one certain element.
+pub const rest_run = std.math.maxInt(usize);
+
+/// How many elements CLR keeps for a sampled array: the first, the second and one for the rest.
+pub const sample_len = 3;
 
 /// Whether this function is running the loop a fixed number of times.
 pub fn isCounted(self: *const Refinements, loop: usize) bool {
@@ -1415,6 +1426,7 @@ pub fn valueCopy(self: *Refinements, src_gid: Gid) error{OutOfMemory}!Gid {
                 .type_id = s.type_id,
                 .iteration = s.iteration,
                 .is_array = s.is_array,
+                .is_sample = s.is_sample,
             } });
         },
 
@@ -1594,7 +1606,7 @@ fn hashRefinement(ref: Refinement) u64 {
         .@"struct" => |s| {
             hashAnalyte(s.analyte, &hasher);
             // The optional held by .first is new on every pass, so hash only the tag.
-            hasher.update(&.{ @intFromEnum(s.iteration), @intFromBool(s.is_array) });
+            hasher.update(&.{ @intFromEnum(s.iteration), @intFromBool(s.is_array), @intFromBool(s.is_sample) });
         },
         .@"union" => |u| hashAnalyte(u.analyte, &hasher),
         .allocator => |a| hashAnalyte(a.analyte, &hasher),

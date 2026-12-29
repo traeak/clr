@@ -142,6 +142,9 @@ pub const StructType = struct {
 /// `.region` multiplicity.
 pub const ArrayType = struct {
     len: usize,
+    /// The array is longer than `len`, or its length isn't known. The last element stands for all
+    /// that aren't tracked on their own.
+    is_sample: bool = false,
     to: *const Type,
 };
 

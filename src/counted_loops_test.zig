@@ -116,6 +116,40 @@ test "a loop is counted by the length of a slice that is taken before it" {
     try program.expectUncounted();
 }
 
+/// if (a.len == b.len) {} else unreachable; for (a) |item| { use(item); }
+fn checkedLengths(program: *const ForLoop, arena: std.mem.Allocator, order: [6]u32) []const u32 {
+    const lengths = [_]Tag{ .slice_len, .slice_len, .cmp_eq, .block, .cond_br, .br, .unreach };
+    const tags = program.tags ++ lengths;
+    var data = program.data ++ [_]Data{
+        .{ .ty_op = .{ .ty = no_type, .operand = inst(30) } }, // 15
+        .{ .ty_op = .{ .ty = no_type, .operand = inst(31) } }, // 16
+        .{ .bin_op = .{ .lhs = inst(15), .rhs = inst(16) } }, // 17
+        .{ .ty_pl = .{ .ty = no_type, .payload = 30 } }, // 18
+        .{ .pl_op = .{ .operand = inst(17), .payload = 32 } }, // 19
+        .{ .br = .{ .block_inst = @enumFromInt(18), .operand = .none } }, // 20
+        .{ .no_op = {} }, // 21
+    };
+    data[6].bin_op.rhs = inst(15);
+    var extra = program.extra ++ [_]u32{
+        6, 0, 0, 0, 0, 0, 0, // main body
+        1, 19, // 18
+        1, 1, 0, 20, 21, // 19
+    };
+    extra[0] = 23;
+    @memcpy(extra[24..30], &order);
+    const result = counted_loops.find(arena, Constants{}, &tags, &data, &extra);
+    return result.loops.items[0].same_length;
+}
+
+test "slices whose lengths are checked before the loop are as long as each other" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const program: ForLoop = .{};
+    try std.testing.expectEqualSlices(u32, &.{ 30, 31 }, checkedLengths(&program, arena.allocator(), .{ 0, 1, 15, 16, 18, 2 }));
+    // The check comes after the loop
+    try std.testing.expectEqualSlices(u32, &.{30}, checkedLengths(&program, arena.allocator(), .{ 0, 1, 15, 16, 2, 18 }));
+}
+
 test "a loop isn't counted if the counter doesn't take every value once" {
     var program: ForLoop = .{};
     program.data[1].bin_op.rhs = one; // starts at 1
@@ -236,4 +270,21 @@ test "in a loop without a second run, the counter keeps its first value" {
     try std.testing.expectEqual(counted_loops.Counter{ .constant = 0 }, result.counters.get(3).?);
     // Other variables are left alone
     try std.testing.expectEqual(null, result.counters.get(4));
+}
+
+const thirty: Ref = .fromIntern(.u16_type);
+
+test "a loop with more than 16 runs is found, so that it can cover a sampled array" {
+    const LongConstants = struct {
+        pub fn get(_: @This(), ref: Ref) ?u64 {
+            return if (ref == thirty) 30 else Constants.get(.{}, ref);
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var program: ForLoop = .{};
+    program.data[6].bin_op.rhs = thirty;
+    const result = counted_loops.find(arena.allocator(), LongConstants{}, &program.tags, &program.data, &program.extra);
+    try std.testing.expectEqual(1, result.loops.items.len);
+    try std.testing.expectEqual(counted_loops.Runs{ .constant = 30 }, result.loops.items[0].runs);
 }

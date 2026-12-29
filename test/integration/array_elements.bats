@@ -1068,3 +1068,431 @@ load test_helper
     [[ "$output" =~ "called from overwritten.main" ]]
     [[ "$output" =~ "overwritten.zig:12:39)" ]]
 }
+
+# Arrays and heap slices of pointers of which CLR keeps a sample: more than 16 elements, or a runtime length
+
+@test "no error when loops fill and free a heap slice with a runtime length" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/filled_and_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop goes over two heap slices of the same length" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/two_slices.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function returns a heap slice with a runtime length" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/returned.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a struct owns a heap slice with a runtime length" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/in_struct.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a heap slice with a runtime length holds optional pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/optionals.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when loops fill and free a heap slice of 20 pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/long_constant.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a part of a heap slice is read as an array" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/part_loaded.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a leak when only a heap slice with a runtime length is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/never_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in never_freed.main" ]]
+    [[ "$output" =~ "never_freed.zig:20:4)" ]]
+    [[ "$output" =~ "'item' allocated in never_freed.create" ]]
+    [[ "$output" =~ "never_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from never_freed.main" ]]
+    [[ "$output" =~ "never_freed.zig:18:39)" ]]
+}
+
+@test "detects a leak when only the first of many elements is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/first_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in first_freed.main" ]]
+    [[ "$output" =~ "first_freed.zig:21:4)" ]]
+    [[ "$output" =~ "'item' allocated in first_freed.create" ]]
+    [[ "$output" =~ "first_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from first_freed.main" ]]
+    [[ "$output" =~ "first_freed.zig:18:39)" ]]
+}
+
+@test "detects a leak when only the first two of many elements are freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/two_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in two_freed.main" ]]
+    [[ "$output" =~ "two_freed.zig:22:4)" ]]
+    [[ "$output" =~ "'item' allocated in two_freed.create" ]]
+    [[ "$output" =~ "two_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from two_freed.main" ]]
+    [[ "$output" =~ "two_freed.zig:18:39)" ]]
+}
+
+@test "detects a leak when a loop stops freeing many elements" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/break_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in break_leak.main" ]]
+    [[ "$output" =~ "break_leak.zig:27:4)" ]]
+    [[ "$output" =~ "'item' allocated in break_leak.create" ]]
+    [[ "$output" =~ "break_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from break_leak.main" ]]
+    [[ "$output" =~ "break_leak.zig:24:39)" ]]
+}
+
+@test "detects a leak when a loop skips one of many elements" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/continue_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in continue_leak.main" ]]
+    [[ "$output" =~ "continue_leak.zig:27:4)" ]]
+    [[ "$output" =~ "'item' allocated in continue_leak.create" ]]
+    [[ "$output" =~ "continue_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from continue_leak.main" ]]
+    [[ "$output" =~ "continue_leak.zig:24:39)" ]]
+}
+
+@test "detects double free of the elements of a heap slice with a runtime length" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:20:40)" ]]
+    [[ "$output" =~ "'item' previously freed in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:19:40)" ]]
+    [[ "$output" =~ "'item' originally allocated in freed_twice.create" ]]
+    [[ "$output" =~ "freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:18:39)" ]]
+}
+
+@test "detects use after free of one of many elements" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/use_after_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:20:19)" ]]
+    [[ "$output" =~ "'item' freed in use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:19:40)" ]]
+    [[ "$output" =~ "'item' allocated in use_after_free.create" ]]
+    [[ "$output" =~ "use_after_free.zig:5:36)" ]]
+    [[ "$output" =~ "called from use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:18:39)" ]]
+}
+
+@test "detects double free when many elements are the same pointer" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/same_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in same_pointer.main" ]]
+    [[ "$output" =~ "same_pointer.zig:20:40)" ]]
+    [[ "$output" =~ "'item' previously freed in same_pointer.main" ]]
+    [[ "$output" =~ "same_pointer.zig:20:40)" ]]
+    [[ "$output" =~ "originally allocated in same_pointer.create" ]]
+    [[ "$output" =~ "same_pointer.zig:5:36)" ]]
+    [[ "$output" =~ "called from same_pointer.main" ]]
+    [[ "$output" =~ "same_pointer.zig:18:20)" ]]
+}
+
+@test "detects a leak when a function frees the first two of many elements" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/part_of_two.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in part_of_two.main" ]]
+    [[ "$output" =~ "part_of_two.zig:25:4)" ]]
+    [[ "$output" =~ "'item' allocated in part_of_two.create" ]]
+    [[ "$output" =~ "part_of_two.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_of_two.main" ]]
+    [[ "$output" =~ "part_of_two.zig:22:39)" ]]
+}
+
+@test "reports an error when only the first three of many elements are freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/three_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in three_freed.main" ]]
+    [[ "$output" =~ "three_freed.zig:21:21)" ]]
+    [[ "$output" =~ "previously freed in three_freed.main" ]]
+    [[ "$output" =~ "three_freed.zig:19:21)" ]]
+    [[ "$output" =~ "'item' originally allocated in three_freed.create" ]]
+    [[ "$output" =~ "three_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from three_freed.main" ]]
+    [[ "$output" =~ "three_freed.zig:18:39)" ]]
+}
+
+@test "reports an error when a loop frees only the first three of many elements" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/range_of_three.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in range_of_three.main" ]]
+    [[ "$output" =~ "range_of_three.zig:19:36)" ]]
+    [[ "$output" =~ "previously freed in range_of_three.main" ]]
+    [[ "$output" =~ "range_of_three.zig:19:36)" ]]
+    [[ "$output" =~ "'item' originally allocated in range_of_three.create" ]]
+    [[ "$output" =~ "range_of_three.zig:5:36)" ]]
+    [[ "$output" =~ "called from range_of_three.main" ]]
+    [[ "$output" =~ "range_of_three.zig:18:39)" ]]
+}
+
+@test "reports an error when a function frees only the first three of many elements" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/range_in_function.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in range_in_function.freeThree" ]]
+    [[ "$output" =~ "range_in_function.zig:17:36)" ]]
+    [[ "$output" =~ "called from range_in_function.main" ]]
+    [[ "$output" =~ "range_in_function.zig:23:13)" ]]
+    [[ "$output" =~ "previously freed in range_in_function.freeThree" ]]
+    [[ "$output" =~ "range_in_function.zig:17:36)" ]]
+    [[ "$output" =~ "called from range_in_function.main" ]]
+    [[ "$output" =~ "range_in_function.zig:23:13)" ]]
+    [[ "$output" =~ "'item' originally allocated in range_in_function.create" ]]
+    [[ "$output" =~ "range_in_function.zig:5:36)" ]]
+    [[ "$output" =~ "called from range_in_function.main" ]]
+    [[ "$output" =~ "range_in_function.zig:22:39)" ]]
+}
+
+@test "reports an error when a function frees a slice of the first three elements" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/part_of_three.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in part_of_three.freeAll" ]]
+    [[ "$output" =~ "part_of_three.zig:17:40)" ]]
+    [[ "$output" =~ "called from part_of_three.main" ]]
+    [[ "$output" =~ "part_of_three.zig:23:11)" ]]
+    [[ "$output" =~ "'item' previously freed in part_of_three.freeAll" ]]
+    [[ "$output" =~ "part_of_three.zig:17:40)" ]]
+    [[ "$output" =~ "called from part_of_three.main" ]]
+    [[ "$output" =~ "part_of_three.zig:23:11)" ]]
+    [[ "$output" =~ "'item' originally allocated in part_of_three.create" ]]
+    [[ "$output" =~ "part_of_three.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_of_three.main" ]]
+    [[ "$output" =~ "part_of_three.zig:22:39)" ]]
+}
+
+@test "reports an error when a returned slice of three elements is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/part_returned.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in part_returned.main" ]]
+    [[ "$output" =~ "part_returned.zig:23:47)" ]]
+    [[ "$output" =~ "'item' previously freed in part_returned.main" ]]
+    [[ "$output" =~ "part_returned.zig:23:47)" ]]
+    [[ "$output" =~ "'item' originally allocated in part_returned.create" ]]
+    [[ "$output" =~ "part_returned.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_returned.main" ]]
+    [[ "$output" =~ "part_returned.zig:22:39)" ]]
+}
+
+@test "reports an error when an array of the first five elements is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/part_as_array.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in part_as_array.main" ]]
+    [[ "$output" =~ "part_as_array.zig:20:39)" ]]
+    [[ "$output" =~ "'item' previously freed in part_as_array.main" ]]
+    [[ "$output" =~ "part_as_array.zig:20:39)" ]]
+    [[ "$output" =~ "'item' originally allocated in part_as_array.create" ]]
+    [[ "$output" =~ "part_as_array.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_as_array.main" ]]
+    [[ "$output" =~ "part_as_array.zig:18:39)" ]]
+}
+
+@test "reports an error when everything but the first element is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/after_first.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in after_first.main" ]]
+    [[ "$output" =~ "after_first.zig:19:45)" ]]
+    [[ "$output" =~ "'item' previously freed in after_first.main" ]]
+    [[ "$output" =~ "after_first.zig:19:45)" ]]
+    [[ "$output" =~ "'item' originally allocated in after_first.create" ]]
+    [[ "$output" =~ "after_first.zig:5:36)" ]]
+    [[ "$output" =~ "called from after_first.main" ]]
+    [[ "$output" =~ "after_first.zig:18:39)" ]]
+}
+
+@test "reports an error when a loop frees only a part of a longer slice" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/other_longer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in other_longer.main" ]]
+    [[ "$output" =~ "other_longer.zig:22:25)" ]]
+    [[ "$output" =~ "'item' previously freed in other_longer.main" ]]
+    [[ "$output" =~ "other_longer.zig:22:25)" ]]
+    [[ "$output" =~ "'item' originally allocated in other_longer.create" ]]
+    [[ "$output" =~ "other_longer.zig:5:36)" ]]
+    [[ "$output" =~ "called from other_longer.main" ]]
+    [[ "$output" =~ "other_longer.zig:18:39)" ]]
+}
+
+@test "reports an error when a loop over two slices frees only a part of one" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/part_of_other.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in part_of_other.main" ]]
+    [[ "$output" =~ "part_of_other.zig:22:25)" ]]
+    [[ "$output" =~ "'a' previously freed in part_of_other.main" ]]
+    [[ "$output" =~ "part_of_other.zig:22:25)" ]]
+    [[ "$output" =~ "'item' originally allocated in part_of_other.create" ]]
+    [[ "$output" =~ "part_of_other.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_of_other.main" ]]
+    [[ "$output" =~ "part_of_other.zig:18:39)" ]]
+}
+
+@test "reports an error when a comparison of the lengths proves nothing" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/length_not_checked.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in length_not_checked.main" ]]
+    [[ "$output" =~ "length_not_checked.zig:23:25)" ]]
+    [[ "$output" =~ "'item' previously freed in length_not_checked.main" ]]
+    [[ "$output" =~ "length_not_checked.zig:23:25)" ]]
+    [[ "$output" =~ "'item' originally allocated in length_not_checked.create" ]]
+    [[ "$output" =~ "length_not_checked.zig:5:36)" ]]
+    [[ "$output" =~ "called from length_not_checked.main" ]]
+    [[ "$output" =~ "length_not_checked.zig:18:39)" ]]
+}
+
+@test "reports an error when a slice can be a short or a long one" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/one_of_two.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in one_of_two.main" ]]
+    [[ "$output" =~ "one_of_two.zig:29:41)" ]]
+    [[ "$output" =~ "'item' previously freed in one_of_two.main" ]]
+    [[ "$output" =~ "one_of_two.zig:29:41)" ]]
+    [[ "$output" =~ "'item' originally allocated in one_of_two.create" ]]
+    [[ "$output" =~ "one_of_two.zig:5:36)" ]]
+    [[ "$output" =~ "called from one_of_two.main" ]]
+    [[ "$output" =~ "one_of_two.zig:25:38)" ]]
+}
+
+@test "misses a leak when an element after the second is freed by its index" {
+    # Known limitation, see "Per-Element Region Tracking" in LIMITATIONS.md
+    run compile_and_run "$TEST_CASES/array_elements/sampled/constant_index.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when loops fill and free an array of 30 pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_filled_and_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function frees an array of 30 pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_in_function.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function frees a slice of a whole long array" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_as_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when loops over a range fill and free a long array" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_by_index.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop goes over two long arrays" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/two_arrays.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop frees the elements of a long literal" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/literal.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a struct holds a long array of pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_in_struct.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when loops fill and free a long array of optional pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_of_optionals.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a leak when a long array of pointers isn't freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_never_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in array_never_freed.main" ]]
+    [[ "$output" =~ "array_never_freed.zig:13:4)" ]]
+    [[ "$output" =~ "'item' allocated in array_never_freed.create" ]]
+    [[ "$output" =~ "array_never_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from array_never_freed.main" ]]
+    [[ "$output" =~ "array_never_freed.zig:12:40)" ]]
+}
+
+@test "detects a leak when the elements of a long literal aren't freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/literal_never_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in literal_never_freed.main" ]]
+    [[ "$output" =~ "literal_never_freed.zig:14:4)" ]]
+    [[ "$output" =~ "allocated in literal_never_freed.create" ]]
+    [[ "$output" =~ "literal_never_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from literal_never_freed.main" ]]
+    [[ "$output" =~ "literal_never_freed.zig:11:20)" ]]
+}
+
+@test "detects double free of the elements of a long array" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/array_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in array_freed_twice.main" ]]
+    [[ "$output" =~ "array_freed_twice.zig:14:40)" ]]
+    [[ "$output" =~ "'item' previously freed in array_freed_twice.main" ]]
+    [[ "$output" =~ "array_freed_twice.zig:13:40)" ]]
+    [[ "$output" =~ "'item' originally allocated in array_freed_twice.create" ]]
+    [[ "$output" =~ "array_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from array_freed_twice.main" ]]
+    [[ "$output" =~ "array_freed_twice.zig:12:40)" ]]
+}
+
+@test "reports an error when a loop leaves out the last element of a long array" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/range_too_short.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in range_too_short.main" ]]
+    [[ "$output" =~ "range_too_short.zig:13:37)" ]]
+    [[ "$output" =~ "previously freed in range_too_short.main" ]]
+    [[ "$output" =~ "range_too_short.zig:13:37)" ]]
+    [[ "$output" =~ "'item' originally allocated in range_too_short.create" ]]
+    [[ "$output" =~ "range_too_short.zig:5:36)" ]]
+    [[ "$output" =~ "called from range_too_short.main" ]]
+    [[ "$output" =~ "range_too_short.zig:12:40)" ]]
+}
+
+@test "reports an error when only 20 of 30 elements are freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/part_of_array.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in part_of_array.freeAll" ]]
+    [[ "$output" =~ "part_of_array.zig:11:40)" ]]
+    [[ "$output" =~ "called from part_of_array.main" ]]
+    [[ "$output" =~ "part_of_array.zig:17:11)" ]]
+    [[ "$output" =~ "'item' previously freed in part_of_array.freeAll" ]]
+    [[ "$output" =~ "part_of_array.zig:11:40)" ]]
+    [[ "$output" =~ "called from part_of_array.main" ]]
+    [[ "$output" =~ "part_of_array.zig:17:11)" ]]
+    [[ "$output" =~ "'item' originally allocated in part_of_array.create" ]]
+    [[ "$output" =~ "part_of_array.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_of_array.main" ]]
+    [[ "$output" =~ "part_of_array.zig:16:40)" ]]
+}
+
+@test "reports an error when a loop frees only a part of a longer array" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/longer_array.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in longer_array.main" ]]
+    [[ "$output" =~ "longer_array.zig:16:25)" ]]
+    [[ "$output" =~ "'item' previously freed in longer_array.main" ]]
+    [[ "$output" =~ "longer_array.zig:16:25)" ]]
+    [[ "$output" =~ "'item' originally allocated in longer_array.create" ]]
+    [[ "$output" =~ "longer_array.zig:5:36)" ]]
+    [[ "$output" =~ "called from longer_array.main" ]]
+    [[ "$output" =~ "longer_array.zig:12:40)" ]]
+}
+
+@test "detects a leak when only the first two elements of a long literal are freed" {
+    run compile_and_run "$TEST_CASES/array_elements/sampled/literal_two_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in literal_two_freed.main" ]]
+    [[ "$output" =~ "literal_two_freed.zig:17:4)" ]]
+    [[ "$output" =~ "allocated in literal_two_freed.create" ]]
+    [[ "$output" =~ "literal_two_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from literal_two_freed.main" ]]
+    [[ "$output" =~ "literal_two_freed.zig:13:38)" ]]
+}

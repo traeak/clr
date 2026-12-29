@@ -1024,6 +1024,31 @@ rules out null. C pointers and `allowzero` pointers stay a bitcast.
 
 ---
 
+## Fix: Track a sample of long arrays and slices of pointers
+
+**Date:** 2026-12-29
+
+**Symptom:** Filling an array of more than 16 pointers, or a heap slice of pointers with a
+runtime length, was reported as a leak at the line that fills it.
+
+**Root Cause:** All elements shared one entity, so each store seemed to overwrite the one
+before.
+
+**The Fix:** CLR keeps three elements for such an array: the first, the second and one for the
+rest (`is_sample` on `Type.array` and `Refinement.Struct`). A loop that is proven to cover the
+whole array has three runs, one for each. An index of 2 or more refers to all elements, so
+that nothing else can free only the last entity, which would hide a leak of the others.
+
+**Unit Tests:** `Inst.test.a loop over a sampled array has a third run for the rest`,
+`Inst.test.a slice of three elements isn't a whole sampled array`,
+`tag.test.an index into a sampled array is only one element if it has an entity of its own`,
+`tag.test.the last element of a sampled literal can be any of the rest`,
+`counted_loops_test.test.slices whose lengths are checked before the loop are as long as each other`
+
+**Integration Tests:** `test/integration/array_elements.bats`, "of which CLR keeps a sample"
+
+---
+
 ## Fix: Track the elements of short heap slices of pointers
 
 **Date:** 2026-12-28

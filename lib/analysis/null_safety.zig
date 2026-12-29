@@ -735,16 +735,17 @@ pub const NullSafety = union(enum) {
     }
 
     pub fn array_elem_val(state: State, index: usize, params: tag.ArrayElemVal) !void {
-        if (params.index.resolve(state.refinements) != .unknown and hasSeparateElements(state, params.base)) return;
+        if (isOneElement(state, params.base, params.index.resolve(state.refinements))) return;
         forgetKnown(state.refinements, state.results[index].refinement.?);
     }
 
-    /// Whether this is one array that has a state for each element, or a pointer to it.
-    fn hasSeparateElements(state: State, base: tag.Src) bool {
+    /// Whether the index can only be one element, which has a state of its own, of one array or a
+    /// pointer to it.
+    fn isOneElement(state: State, base: tag.Src, index: tag.ElementIndex) bool {
         if (base != .inst) return false; // a constant, whose elements aren't looked up
         const base_ref = state.refinements.at(state.results[base.inst].refinement orelse return false); // not tracked
         const array = if (base_ref.* == .pointer) state.refinements.at(base_ref.pointer.info.to) else base_ref;
-        return array.* == .@"struct" and array.@"struct".hasSeparateElements();
+        return array.* == .@"struct" and array.@"struct".hasSeparateElements() and index.fieldOf(array.@"struct") != null;
     }
 
     /// The copied values aren't tracked per destination.

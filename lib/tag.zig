@@ -144,7 +144,7 @@ pub fn typeToRefinement(ty: Type, refinements: *Refinements) !Refinement {
             for (fields) |*field| {
                 field.* = try refinements.appendEntity(try typeToRefinement(array_type.to.*, refinements));
             }
-            break :blk .{ .@"struct" = .{ .fields = fields, .type_id = 0, .is_array = true } };
+            break :blk .{ .@"struct" = .{ .fields = fields, .type_id = 0, .is_array = true, .is_sample = array_type.is_sample } };
         },
         .@"union" => |union_type| blk: {
             const allocator = refinements.list.allocator;
@@ -333,7 +333,7 @@ pub const Bitcast = struct {
                     state.results[index].refinement = copy_gid;
                     if (self.ty == .pointer) for (pointerInfos(state.refinements, copy_gid)) |*info| {
                         switch (self.ty.pointer.to.*) {
-                            .array => |array_type| info.len = array_type.len,
+                            .array => |array_type| info.len = partLength(state.refinements, info.*, array_type.len),
                             // A slice stays as long as it was
                             else => |to| if (typeMultiplicity(to) != .region) {
                                 info.len = null;
@@ -365,11 +365,12 @@ fn keepsElements(refinements: *Refinements, src_gid: Gid, ty: Type) bool {
     const src = refinements.at(src_gid);
     if (src.* != .pointer) return false;
     const array_gid = pointedToArray(refinements, src.pointer.info) orelse return true; // no elements to keep
-    const fields = refinements.at(array_gid).@"struct".fields;
+    const array = refinements.at(array_gid).@"struct";
+    const fields = array.fields;
     if (fields.len == 0) return true;
     const element_type = switch (ty) {
         // The first elements, or all of them. An index counts from the same one.
-        .array => |array_type| if (array_type.len <= fields.len) array_type.to.* else return false,
+        .array => |array_type| if (array_type.len <= fields.len or array.is_sample) array_type.to.* else return false,
         // A pointer to one item, e.g. `*anyopaque`. It has to be cast again before it is indexed.
         else => if (typeMultiplicity(ty) == .region) ty else return true,
     };
@@ -1449,6 +1450,34 @@ fn collapseArray(refinements: *Refinements, array_gid: Gid) void {
     }
 }
 
+/// Turn an array into a sampled one. The last field becomes what any of the elements after the
+/// second can be.
+pub fn sampleElements(refinements: *Refinements, array_gid: Gid) !void {
+    const allocator = refinements.list.allocator;
+    const all = refinements.at(array_gid).@"struct".fields;
+    const kept = try allocator.dupe(Gid, all[0..Refinements.sample_len]); // codegen only samples longer arrays
+    for (all[Refinements.sample_len..]) |element_gid| {
+        absorbValue(refinements, kept[kept.len - 1], element_gid);
+        retargetRefinementEdges(refinements, element_gid, kept[kept.len - 1]);
+    }
+    const array = &refinements.at(array_gid).@"struct";
+    allocator.free(array.fields);
+    array.fields = kept;
+    array.is_sample = true;
+}
+
+/// Turn a sampled array into one with `len` elements that can't be told apart.
+pub fn shareElements(refinements: *Refinements, array_gid: Gid, len: usize) !void {
+    collapseArray(refinements, array_gid);
+    const allocator = refinements.list.allocator;
+    const array = &refinements.at(array_gid).@"struct";
+    const fields = try allocator.alloc(Gid, len);
+    @memset(fields, array.fields[0]);
+    allocator.free(array.fields);
+    array.fields = fields;
+    array.is_sample = false;
+}
+
 fn isTrackedArray(refinements: *Refinements, gid: Gid) bool {
     const ref = refinements.at(gid);
     return ref.* == .@"struct" and ref.@"struct".is_array;
@@ -1464,7 +1493,7 @@ fn collapseToElement(refinements: *Refinements, array_gid: Gid) Gid {
     return gid;
 }
 
-fn collapsePointedToArrays(refinements: *Refinements, pointer_gid: Gid) void {
+pub fn collapsePointedToArrays(refinements: *Refinements, pointer_gid: Gid) void {
     switch (refinements.at(pointer_gid).*) {
         .pointer => |p| if (pointedToArray(refinements, p.info)) |array_gid| collapseArray(refinements, array_gid),
         .pointer_union => |p| for (p.members) |member| {
@@ -1609,7 +1638,9 @@ pub const Store = struct {
         if (src_gid) |gid| {
             const dst_is_array = isTrackedArray(state.refinements, pointee_gid);
             const src_is_array = isTrackedArray(state.refinements, gid);
-            if (src_is_array and !dst_is_array) {
+            const is_part_of_sample = dst_is_array and src_is_array and
+                state.refinements.at(pointee_gid).@"struct".is_sample != state.refinements.at(gid).@"struct".is_sample;
+            if (src_is_array and (!dst_is_array or is_part_of_sample)) {
                 // The array itself keeps its elements
                 const element_gid = collapseToElement(state.refinements, try state.refinements.valueCopy(gid));
                 const src_inst = self.src.inst; // globals are pointers, not arrays
@@ -2589,11 +2620,15 @@ pub const ElementIndex = union(enum) {
     }
 
     /// The field for this element, if it can only be that one.
-    fn fieldOf(self: @This(), fields: []const Gid) ?Gid {
+    pub fn fieldOf(self: @This(), array: Refinement.Struct) ?Gid {
+        const fields = array.fields;
         if (fields.len == 1) return fields[0];
+        // Only a run that visits all the other elements can use the field that stands for them
+        if (array.is_sample and self == .constant and self.constant == Refinements.rest_run) return fields[fields.len - 1];
+        const own_fields = if (array.is_sample) fields.len - 1 else fields.len;
         return switch (self) {
             // The sentinel comes after the last element
-            .constant => |i| if (i < fields.len) fields[i] else null,
+            .constant => |i| if (i < own_fields) fields[i] else null,
             .sweep => @panic("the index has to be resolved first"),
             .unknown => null,
         };
@@ -2667,7 +2702,7 @@ pub const ArrayElemVal = struct {
             const fields = state.refinements.at(gid).@"struct".fields;
             if (fields.len == 0) @panic("ArrayElemVal: array has no elements");
             const element_index = self.index.resolve(state.refinements);
-            const element_gid = element_index.fieldOf(fields);
+            const element_gid = element_index.fieldOf(state.refinements.at(gid).@"struct");
             const new_gid = try state.refinements.valueCopy(element_gid orelse fields[0]);
             if (element_gid == null) {
                 for (fields[1..]) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
@@ -2679,10 +2714,10 @@ pub const ArrayElemVal = struct {
                     absorbValue(state.refinements, new_gid, member.to);
                     continue;
                 };
-                const member_fields = state.refinements.at(member_gid).@"struct".fields;
-                if (element_index.fieldOf(member_fields)) |field_gid| {
+                const member_array = state.refinements.at(member_gid).@"struct";
+                if (element_index.fieldOf(member_array)) |field_gid| {
                     absorbValue(state.refinements, new_gid, field_gid);
-                } else for (member_fields) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
+                } else for (member_array.fields) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
             };
             state.results[index].refinement = new_gid;
             try splat(.array_elem_val, state, index, self);
@@ -2892,7 +2927,7 @@ pub const PtrElemPtr = struct {
             };
             const array = state.refinements.at(array_gid).@"struct";
             if (array.fields.len == 0) @panic("ptr_elem_ptr: array has no elements");
-            if (self.index.resolve(state.refinements).fieldOf(array.fields)) |field_gid| {
+            if (self.index.resolve(state.refinements).fieldOf(array)) |field_gid| {
                 try elements.append(allocator, .{ .to = field_gid });
             } else if (!array.hasSeparateElements()) {
                 try elements.append(allocator, .{ .to = array.fields[0] });
@@ -4042,6 +4077,19 @@ fn pointerInfos(refinements: *Refinements, gid: Gid) []Refinement.PointerInfo {
 /// Set the length of a slice, or of everything it can be. Null means unknown.
 pub fn setLength(refinements: *Refinements, gid: Gid, len: ?usize) void {
     for (pointerInfos(refinements, gid)) |*info| info.len = len;
+}
+
+/// Set the length of a slice of the first `len` elements of what it refers to.
+pub fn setPartLength(refinements: *Refinements, gid: Gid, len: usize) void {
+    for (pointerInfos(refinements, gid)) |*info| info.len = partLength(refinements, info.*, len);
+}
+
+/// The length to record for a pointer to the first `len` elements. Null if a sampled array has no
+/// own entity for each of them, since the length would look like that of the whole array.
+fn partLength(refinements: *Refinements, info: Refinement.PointerInfo, len: usize) ?usize {
+    const array_gid = pointedToArray(refinements, info) orelse return len; // elements aren't told apart
+    const array = refinements.at(array_gid).@"struct";
+    return if (array.is_sample and len >= array.fields.len) null else len;
 }
 
 /// The array this points to, if it has more elements than the pointer covers.
@@ -7076,4 +7124,48 @@ test "a pointer to the first elements of an array only covers these for a moment
     try std.testing.expectEqual(null, try narrowTargets(&refinements, pointer_gid));
     setLength(&refinements, pointer_gid, null);
     try std.testing.expectEqual(null, try narrowTargets(&refinements, pointer_gid));
+}
+
+test "an index into a sampled array is only one element if it has an entity of its own" {
+    const array: Refinement.Struct = .{ .fields = &.{ 5, 6, 7 }, .is_array = true, .is_sample = true, .type_id = 0 };
+    try std.testing.expectEqual(5, (ElementIndex{ .constant = 0 }).fieldOf(array));
+    try std.testing.expectEqual(6, (ElementIndex{ .constant = 1 }).fieldOf(array));
+    try std.testing.expectEqual(null, (ElementIndex{ .constant = 2 }).fieldOf(array));
+    try std.testing.expectEqual(null, (ElementIndex{ .constant = 9 }).fieldOf(array));
+    try std.testing.expectEqual(null, (ElementIndex{ .unknown = {} }).fieldOf(array));
+    const rest: ElementIndex = .{ .constant = Refinements.rest_run };
+    try std.testing.expectEqual(7, rest.fieldOf(array));
+
+    var short = array;
+    short.is_sample = false;
+    try std.testing.expectEqual(7, (ElementIndex{ .constant = 2 }).fieldOf(short));
+    try std.testing.expectEqual(null, rest.fieldOf(short));
+}
+
+test "the last element of a sampled literal can be any of the rest" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const fields = try allocator.alloc(Gid, 5);
+    var targets: [5]Gid = undefined;
+    for (fields, &targets) |*field, *target| {
+        target.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{
+            .memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } },
+        } } });
+        field.* = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target.* } } });
+    }
+    const array_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .is_array = true, .multiplicity = .region, .type_id = 0 } });
+    splatInit(&refinements, array_gid, &ctx, .defined);
+    try sampleElements(&refinements, array_gid);
+    const array = refinements.at(array_gid).@"struct";
+    try std.testing.expect(array.is_sample);
+    try std.testing.expectEqual(Refinements.sample_len, array.fields.len);
+    try std.testing.expectEqual(targets[1], refinements.at(array.fields[1]).pointer.info.to);
+    const rest = refinements.at(array.fields[2]).pointer_union.members;
+    try std.testing.expectEqual(3, rest.len);
+    for (rest, targets[2..]) |member, target| try std.testing.expectEqual(target, member.to);
 }
