@@ -238,8 +238,10 @@ pub const UndefinedSafety = union(enum) {
         const refinements = state.refinements;
         // The pointer itself is defined (it exists and points to a valid slice component)
         const ptr_idx = requireResult(state, index, "undefined_safety.slice_field_ptr");
-        const ptr = &refinements.at(ptr_idx).pointer;
-        ptr.analyte.undefined_safety = .{ .defined = {} };
+        switch (refinements.at(ptr_idx).*) {
+            inline .pointer, .pointer_union => |*ptr| ptr.analyte.undefined_safety = .{ .defined = {} },
+            else => @panic("undefined_safety.slice_field_ptr: expected pointer result"),
+        }
         // The pointee's undefined state is set by the tag handler via splatInit
     }
 
@@ -1029,7 +1031,10 @@ pub const UndefinedSafety = union(enum) {
     pub fn optional_payload_ptr(state: State, index: usize, params: tag.OptionalPayloadPtr) !void {
         _ = params;
         const ptr_idx = state.results[index].refinement orelse return;
-        state.refinements.at(ptr_idx).pointer.analyte.undefined_safety = .{ .defined = {} };
+        switch (state.refinements.at(ptr_idx).*) {
+            inline .pointer, .pointer_union => |*ptr| ptr.analyte.undefined_safety = .{ .defined = {} },
+            else => @panic("undefined_safety.optional_payload_ptr: expected pointer result"),
+        }
     }
 
     pub fn hashmap_header(state: State, index: usize, params: tag.HashMapHeader) !void {

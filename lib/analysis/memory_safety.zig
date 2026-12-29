@@ -508,6 +508,16 @@ pub const MemorySafety = union(enum) {
         };
     }
 
+    /// The result can point into any of the targets of `src`, so it can't be freed.
+    fn setDerivedFromUnion(state: State, result_gid: Gid, src: tag.Src) void {
+        // Only an instruction can have several candidates
+        const src_gid = requireInst(state, src.inst, "memory_safety.setDerivedFromUnion");
+        state.refinements.at(result_gid).pointer_union.analyte.memory_safety = .{ .stack = .{
+            .trace = state.ctx.captureTrace(),
+            .root_gid = src_gid,
+        } };
+    }
+
     /// slice_field_ptr (ptr_slice_ptr_ptr, ptr_slice_len_ptr) extracts a pointer to a slice component.
     /// For ptr_slice_ptr_ptr: takes *[]T and returns *[*]T (pointer to the .ptr field)
     /// For ptr_slice_len_ptr: takes *[]T and returns *usize (pointer to the .len field)
@@ -518,6 +528,7 @@ pub const MemorySafety = union(enum) {
 
         // Get the result pointer
         const ptr_idx = requireResult(state, index, "memory_safety.slice_field_ptr");
+        if (refinements.at(ptr_idx).* == .pointer_union) return setDerivedFromUnion(state, ptr_idx, params.src);
         const ptr = &refinements.at(ptr_idx).pointer;
 
         // Get the source pointer (pointer to slice)
@@ -537,7 +548,9 @@ pub const MemorySafety = union(enum) {
         };
         const src_ref = refinements.at(src_idx);
         if (src_ref.* != .pointer) {
+            // One of several slices, whose lengths aren't tracked
             paintSpatialMemory(refinements, ptr_idx, .{ .stack = .{ .trace = state.ctx.captureTrace(), .root_gid = null } });
+            initPointerTargetsPlaceholder(refinements, ptr_idx);
             return;
         }
 
@@ -585,7 +598,8 @@ pub const MemorySafety = union(enum) {
 
         const ptr_gid: Gid = switch (params.ptr) {
             .inst => |idx| state.results[idx].refinement orelse return,
-            .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse return,
+            .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse
+                return interned_init(refinements, requireResult(state, index, "memory_safety.pointer_arithmetic")), // a constant
             .fnptr => return, // interned constant, can't track
         };
         const ptr_ref = refinements.at(ptr_gid);
@@ -2213,10 +2227,15 @@ pub const MemorySafety = union(enum) {
         const result_ref = refinements.at(result_ref_idx);
         if (result_ref.* == .pointer_union) {
             // The result is derived from the base pointer, whichever candidate it holds.
-            const base_inst = params.base.inst; // tag handler only accepts inst bases
+            const base_gid = switch (params.base) {
+                .inst => |idx| results[idx].refinement.?,
+                // A constant that isn't a tracked global can't be freed
+                .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse return interned_init(refinements, result_ref_idx),
+                .fnptr => unreachable, // a function has no elements
+            };
             result_ref.pointer_union.analyte.memory_safety = .{ .stack = .{
                 .trace = ctx.captureTrace(),
-                .root_gid = results[base_inst].refinement.?,
+                .root_gid = base_gid,
             } };
             return checkPtrUseAfterFree(state, params.base);
         }
@@ -2303,7 +2322,7 @@ pub const MemorySafety = union(enum) {
 
         const base_ref: Gid = switch (params.base) {
             .inst => |idx| requireInst(state, idx, "memory_safety.array_elem_val base"),
-            .interned => |interned| requireGlobal(refinements, interned, "memory_safety.array_elem_val base"),
+            .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse return, // a constant, which can't be freed
             .fnptr => return, // interned constant, can't track
         };
         const base_refinement = refinements.at(base_ref).*;
@@ -3233,6 +3252,7 @@ pub const MemorySafety = union(enum) {
     /// Propagate memory_safety from source pointer (with root_gid for derived pointer tracking).
     pub fn optional_payload_ptr(state: State, index: usize, params: tag.OptionalPayloadPtr) !void {
         const ptr_idx = state.results[index].refinement orelse return;
+        if (state.refinements.at(ptr_idx).* == .pointer_union) return setDerivedFromUnion(state, ptr_idx, params.src);
         const ptr = &state.refinements.at(ptr_idx).pointer;
 
         // Get source pointer's memory_safety and propagate it

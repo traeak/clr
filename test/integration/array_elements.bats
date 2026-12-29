@@ -1496,3 +1496,153 @@ load test_helper
     [[ "$output" =~ "called from literal_two_freed.main" ]]
     [[ "$output" =~ "literal_two_freed.zig:13:38)" ]]
 }
+
+@test "no error when loops fill and free a global array of pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/filled_and_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when loops fill and free a long global array of pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/long_filled_and_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free when a global array is freed in two loops" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:15:41)" ]]
+    [[ "$output" =~ "'slot' previously freed in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:14:41)" ]]
+    [[ "$output" =~ "'slot' originally allocated in freed_twice.create" ]]
+    [[ "$output" =~ "freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:13:40)" ]]
+}
+
+@test "detects a leak when a loop overwrites the pointers in a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/overwritten.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in overwritten.main" ]]
+    [[ "$output" =~ "overwritten.zig:14:40)" ]]
+    [[ "$output" =~ "'slot' allocated in overwritten.create" ]]
+    [[ "$output" =~ "overwritten.zig:5:36)" ]]
+    [[ "$output" =~ "called from overwritten.main" ]]
+    [[ "$output" =~ "overwritten.zig:13:40)" ]]
+}
+
+@test "detects the use of an undefined pointer in a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/read_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in read_undefined.main" ]]
+    [[ "$output" =~ "read_undefined.zig:14:9)" ]]
+    [[ "$output" =~ "undefined value assigned to 'slot' in" ]]
+    [[ "$output" =~ "read_undefined.zig:10:1)" ]]
+}
+
+@test "no error when a global array is read at a runtime index" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/runtime_index.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a global array of optional pointers is filled and cleared" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/optional_slots.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a global array of null pointers is only read" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/optional_slots_read.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free of the pointers in a field of a global" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/array_field_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in array_field_freed_twice.main" ]]
+    [[ "$output" =~ "array_field_freed_twice.zig:16:47)" ]]
+    [[ "$output" =~ "'slot' previously freed in array_field_freed_twice.main" ]]
+    [[ "$output" =~ "array_field_freed_twice.zig:15:47)" ]]
+    [[ "$output" =~ "'slot' originally allocated in array_field_freed_twice.create" ]]
+    [[ "$output" =~ "array_field_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from array_field_freed_twice.main" ]]
+    [[ "$output" =~ "array_field_freed_twice.zig:14:46)" ]]
+}
+
+@test "no error when a part of a global array with a runtime start is read" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/tail.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a free of a global through a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/globals/free_global.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "free of global/comptime memory in free_global.main" ]]
+    [[ "$output" =~ "free_global.zig:20:21)" ]]
+}
+
+@test "no error when a string table is read at a runtime index" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/string_at_index.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when looping over a string table" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/string_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when looping over pointers to the entries of a string table" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/string_loop_by_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when reading a string table with 20 entries" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/long_string_table.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when reading a constant table of structs" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/struct_table.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when looping over parts of a string table" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/string_table_parts.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when reading a constant slice of strings" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/string_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when reading a nested string table" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/nested_table.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when reading a table of optional strings" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/optional_strings.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when an optional string is unwrapped at a runtime index" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/optional_string_unwrapped.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when globals are written through a constant table" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/pointers_to_globals.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a free of an entry of a string table" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/free_entry.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "free of global/comptime memory in free_entry.main" ]]
+    [[ "$output" =~ "free_entry.zig:19:18)" ]]
+}
+
+@test "no error when a local string array is read at a runtime index" {
+    run compile_and_run "$TEST_CASES/array_elements/constants/local_string_at_index.zig"
+    [ "$status" -eq 0 ]
+}

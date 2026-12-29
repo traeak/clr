@@ -84,7 +84,8 @@ fn srcSliceToGidSlice(state: State, args: []const tag.Src) ![]const Gid {
     return gids;
 }
 
-fn srcToGid(state: State, src: tag.Src) !Gid {
+/// The entity of an operand. A constant that isn't a tracked global gets a new one, made from its type.
+pub fn srcToGid(state: State, src: tag.Src) !Gid {
     return switch (src) {
         .inst => |idx| state.results[idx].refinement orelse {
             std.debug.panic("srcToGid: instruction {} has no refinement", .{idx});

@@ -252,17 +252,29 @@ fall out of the same generalization and still need targeted coverage.
 
 `intcast` is not implemented yet.
 
-### Pointer transforms on interned memory
+### Global arrays and constant tables
 
-`ptr_add`, `ptr_sub`, `array_to_slice`, and element-pointer construction do not
-currently work on `.interned` memory.
+Elements of a global array are tracked through its address, as in `for (&slots) |*slot|` or
+`slots[i]` with an index that is only known at runtime. These don't work yet:
+
+- An element with a constant index, like `slots[3]`, stops the analyzer with a panic.
+- A slice of a whole global array, like `const all: []*u8 = &slots;` or `fill(&slots)` for a
+  function that takes a slice, isn't connected to the array. Storing allocations through it is
+  reported as a leak.
+
+A constant table is made anew from its type for each access. So CLR doesn't see
+which entry it is, nor what its entries refer to: what is stored through a table of pointers to
+globals doesn't reach these globals, and an allocation stored that way is reported as a leak.
+A function that is called through a table isn't analyzed.
 
 ### `.recursive` type placeholder
 
 The `.recursive` type placeholder is not fully implemented. It bounds generated
 type descriptions, but codegen emits it both for genuine recursive back-edges and
 for already-expanded sibling aggregates, and operations that need the full field
-shape of a `.recursive`-collapsed type can fail analysis.
+shape of a `.recursive`-collapsed type can fail analysis. For example, these cause a panic:
+`node.next.?.next.?.value` if the nodes are constants, `node.next.?` if `next` is null, and
+`std.DoublyLinkedList.append`.
 
 ### Indirect Function Calls
 

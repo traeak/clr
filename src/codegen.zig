@@ -2335,8 +2335,12 @@ fn constantTypeString(arena: std.mem.Allocator, ip: *const InternPool, ty: Inter
             if (!std.mem.endsWith(u8, type_str, pointer_end)) @panic("the type of a slice is not a pointer");
             return clr_allocator.allocPrint(arena, "{s}, .empty = true{s}", .{ type_str[0 .. type_str.len - pointer_end.len], pointer_end }, null);
         },
-        .opt => |opt| if (opt.val != .none and !ip.isUndef(opt.val)) {
+        .opt => |opt| if (opt.val == .none or !ip.isUndef(opt.val)) {
             const type_key = ip.indexToKey(ty);
+            if (type_key == .opt_type and opt.val == .none) {
+                const child_str = typeToStringInner(null, null, arena, ip, type_key.opt_type, visited);
+                return clr_allocator.allocPrint(arena, ".{{ .null = .{{ .to = &{s} }} }}", .{child_str}, null);
+            }
             if (type_key == .opt_type) {
                 const payload_str = constantTypeString(arena, ip, type_key.opt_type, opt.val, visited);
                 return clr_allocator.allocPrint(arena, ".{{ .optional = .{{ .to = &{s} }} }}", .{payload_str}, null);

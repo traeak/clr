@@ -4,6 +4,29 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Panics on constants and global arrays
+
+**Date:** 2026-12-29
+
+- **Storing `.{}` to a node of a list caused a panic.** The type of a constant has one more
+  level than that of the memory it is stored to, where the type refers to itself. The store
+  reused the target of the old pointer, which had no fields. It now makes a new target if the
+  structure differs. (`test/cases/allocator_safety/recursive/constant_node.zig`)
+- **A null in a constant struct counted as a value.** Codegen typed it like any other optional.
+  Unwrapping it wasn't reported, and the code for the non-null case ran. If a branch set such a
+  field, freeing it later was an error, and a leak of it was missed.
+  (`constant_null_field_unwrapped.zig`, `constant_null_filled_in_branch.zig`)
+- **Elements of global arrays and constant tables caused a panic.** `ptr_elem_ptr`, `ptr_add`,
+  `ptr_sub` and `array_to_slice` only accepted instructions, and `array_elem_val` expected every
+  constant to be a tracked global. (`test/cases/array_elements/globals/`, `constants/`)
+- **A global array that starts undefined wasn't an array.** The wrapper for undefined
+  replaced its multiplicity. Optionals inside a global had no null state.
+- **The length of one of several strings caused a panic**, also for a local array:
+  `names[i].len` with an index that is only known at runtime. So did unwrapping such an
+  optional. (`constants/local_string_at_index.zig`)
+
+---
+
 ## Fix: Known nulls
 
 **Date:** 2026-12-28

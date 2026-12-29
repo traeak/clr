@@ -179,7 +179,7 @@ fn typeMultiplicity(ty: Type) core.Multiplicity {
         .optional => |payload| payload.multiplicity,
         .errorunion => |payload| payload.multiplicity,
         .null => |payload| payload.multiplicity,
-        .undefined => |payload| payload.multiplicity,
+        .undefined => |payload| typeMultiplicity(payload.to.*),
         .allocator => |payload| payload.multiplicity,
         .hashmap => |payload| payload.multiplicity,
         .fnptr => |payload| payload.multiplicity,
@@ -993,6 +993,14 @@ pub const OptionalPayloadPtr = struct {
                 const src_ptr_gid = state.results[src].refinement orelse return;
                 const src_ptr_ref = state.refinements.at(src_ptr_gid);
 
+                if (src_ptr_ref.* == .pointer_union) {
+                    const members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, src_ptr_ref.pointer_union.members);
+                    for (members) |*member| member.* = .{ .to = state.refinements.at(member.to).optional.to };
+                    _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer_union = .{ .members = members } });
+                    try splat(.optional_payload_ptr, state, index, self);
+                    return;
+                }
+
                 // src is *?T (pointer to optional) - must be a pointer
                 // pointer.to points to the optional
                 const optional_gid = src_ptr_ref.pointer.info.to;
@@ -1772,6 +1780,29 @@ fn isUnassignedTarget(refinements: *Refinements, gid: Gid) bool {
     comptime unreachable;
 }
 
+/// Whether the entity has all the levels of `ty`. Where a type refers to itself, it ends in a
+/// placeholder, and that of a constant can end further down than that of the memory it is stored to.
+fn hasStructureOf(refinements: *Refinements, gid: Gid, ty: Type) bool {
+    const ref = refinements.at(gid);
+    return switch (ty) {
+        .undefined => |inner| hasStructureOf(refinements, gid, inner.to.*),
+        .pointer => |pointer| ref.* == .pointer and hasStructureOf(refinements, ref.pointer.info.to, pointer.to.*),
+        .optional, .null => |optional| ref.* == .optional and hasStructureOf(refinements, ref.optional.to, optional.to.*),
+        .errorunion => |errorunion| ref.* == .errorunion and hasStructureOf(refinements, ref.errorunion.to, errorunion.to.*),
+        .@"struct" => |struct_type| ref.* == .@"struct" and ref.@"struct".fields.len == struct_type.fields.len and
+            for (ref.@"struct".fields, struct_type.fields) |field_gid, field_type| {
+                if (!hasStructureOf(refinements, field_gid, field_type)) break false;
+            } else true,
+        .array => |array_type| ref.* == .@"struct" and ref.@"struct".fields.len == array_type.len and
+            for (ref.@"struct".fields) |field_gid| {
+                if (!hasStructureOf(refinements, field_gid, array_type.to.*)) break false;
+            } else true,
+        // Nothing below these is created from the type
+        .@"union", .scalar, .allocator, .hashmap, .fnptr, .void, .unimplemented => ref.* != .recursive,
+        .recursive => ref.* == .recursive,
+    };
+}
+
 /// Let every pointer in a slot point to constant memory, for a store of a constant of type `ty`.
 /// What it pointed to before is separate memory, which other pointers can still refer to.
 fn retargetToConstant(refinements: *Refinements, slot_gid: Gid, ty: Type) !void {
@@ -1780,7 +1811,9 @@ fn retargetToConstant(refinements: *Refinements, slot_gid: Gid, ty: Type) !void 
             const slot = refinements.at(slot_gid).*;
             if (slot != .pointer and slot != .pointer_union) return; // the slot was reinterpreted
             const target_type = pointer.to.*;
-            const target_gid = if (slot == .pointer and isUnassignedTarget(refinements, slot.pointer.info.to))
+            const is_reusable = slot == .pointer and isUnassignedTarget(refinements, slot.pointer.info.to) and
+                hasStructureOf(refinements, slot.pointer.info.to, target_type);
+            const target_gid = if (is_reusable)
                 slot.pointer.info.to
             else
                 try refinements.appendEntity(try typeToRefinement(target_type, refinements));
@@ -2762,11 +2795,11 @@ pub fn PtrArith(comptime instr: anytype) type {
         offset_is_zero: bool = false,
 
         pub fn apply(self: @This(), state: State, index: usize) !void {
-            const ptr_idx = switch (self.ptr) {
-                .inst => |idx| idx,
-                .interned, .fnptr => @panic("interned source not implemented"),
+            const base_gid: ?Gid = switch (self.ptr) {
+                .inst => |idx| state.results[idx].refinement,
+                .interned, .fnptr => try Inst.srcToGid(state, self.ptr),
             };
-            if (state.results[ptr_idx].refinement) |src_gid| {
+            if (base_gid) |src_gid| {
                 const src_ref = state.refinements.at(src_gid);
                 if (src_ref.* != .pointer and src_ref.* != .pointer_union) {
                     try state.ctx.meta.print(state.ctx.writer, "pointer arithmetic on non-region pointer in ", .{});
@@ -2813,11 +2846,11 @@ pub const ArrayToSlice = struct {
     source: Src,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
-        const src_idx = switch (self.source) {
-            .inst => |idx| idx,
-            .interned, .fnptr => @panic("interned source not implemented"),
+        const base_gid: ?Gid = switch (self.source) {
+            .inst => |idx| state.results[idx].refinement,
+            .interned, .fnptr => try Inst.srcToGid(state, self.source),
         };
-        if (state.results[src_idx].refinement) |src_gid| {
+        if (base_gid) |src_gid| {
             const src_ref = state.refinements.at(src_gid);
             const new_ref: Refinement = switch (src_ref.*) {
                 .pointer => |p| .{ .pointer = .{ .info = .{
@@ -2896,12 +2929,8 @@ pub const PtrElemPtr = struct {
     index: ElementIndex = .unknown,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
-        const base = switch (self.base) {
-            .inst => |idx| idx,
-            .interned, .fnptr => @panic("interned source not implemented"),
-        };
-        // base must have a refinement - it's the slice value
-        const base_ref = state.results[base].refinement.?;
+        // A tracked global, a constant, or an instruction that made the pointer or slice
+        const base_ref = try Inst.srcToGid(state, self.base);
 
         // base is the slice value: pointer → region → element
         const base_refinement = state.refinements.at(base_ref).*;
@@ -3237,6 +3266,14 @@ pub const SliceFieldPtr = struct {
         };
 
         const src_ref = state.refinements.at(effective_src_gid);
+        const wants_slice = self.ty == .pointer and self.ty.pointer.to.* == .pointer;
+        if (src_ref.* == .pointer_union and wants_slice) {
+            // Like below, for each slice it can be
+            const members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, src_ref.pointer_union.members);
+            _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer_union = .{ .members = members } });
+            try splat(.slice_field_ptr, state, index, self);
+            return;
+        }
         if (src_ref.* != .pointer) {
             // Not a pointer - fall back to type-based creation
             const new_gid = try Inst.clobberInst(state.refinements, state.results, index, try typeToRefinement(self.ty, state.refinements));
@@ -7168,4 +7205,172 @@ test "the last element of a sampled literal can be any of the rest" {
     const rest = refinements.at(array.fields[2]).pointer_union.members;
     try std.testing.expectEqual(3, rest.len);
     for (rest, targets[2..]) |member, target| try std.testing.expectEqual(target, member.to);
+}
+
+test "storing a constant of a recursive type replaces a target without structure" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var results: [2]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    // The type of a constant is one level deeper than that of the memory
+    const node_type: Type = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{
+        .{ .optional = .{ .to = &.{ .pointer = .{ .to = &.{ .recursive = 100 } } } } },
+    } } };
+    const constant_type: Type = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{
+        .{ .optional = .{ .to = &.{ .pointer = .{ .to = &node_type } } } },
+    } } };
+
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = node_type } });
+    try Inst.apply(state, 1, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = constant_type } } } });
+
+    const node = refinements.at(refinements.at(results[0].refinement.?).pointer.info.to).@"struct";
+    const next = refinements.at(refinements.at(node.fields[0]).optional.to).pointer;
+    try std.testing.expectEqual(.@"struct", std.meta.activeTag(refinements.at(next.info.to).*));
+    refinements.testValid(state.base_gid);
+}
+
+test "elements of a global array are found through its address" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const array_type: Type = .{ .array = .{ .len = 2, .to = &.{ .pointer = .{ .to = &.{ .scalar = .{} } } } } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = array_type, .loc = .{}, .children = .{ .scalar = {} } },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    var results: [4]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    const address: Src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .pointer = .{ .to = &array_type } } } };
+
+    try Inst.apply(state, 0, .{ .ptr_elem_ptr = .{ .base = address, .index = .{ .constant = 1 } } });
+    try Inst.apply(state, 1, .{ .ptr_elem_ptr = .{ .base = address } });
+    try Inst.apply(state, 2, .{ .array_to_slice = .{ .source = address } });
+    try Inst.apply(state, 3, .{ .ptr_add = .{ .ptr = address, .offset_is_zero = true } });
+
+    const array_gid = refinements.at(refinements.getGlobal(1).?).pointer.info.to;
+    const fields = refinements.at(array_gid).@"struct".fields;
+    try std.testing.expectEqual(fields[1], refinements.at(results[0].refinement.?).pointer.info.to);
+    const members = refinements.at(results[1].refinement.?).pointer_union.members;
+    try std.testing.expectEqual(@as(usize, 2), members.len);
+    try std.testing.expectEqual(fields[0], members[0].to);
+    try std.testing.expectEqual(fields[1], members[1].to);
+    try std.testing.expectEqual(array_gid, refinements.at(results[2].refinement.?).pointer.info.to);
+    try std.testing.expectEqual(array_gid, refinements.at(results[3].refinement.?).pointer.info.to);
+    refinements.testValid(0);
+}
+
+test "elements of a constant table are constants" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var results: [7]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    const array_type: Type = .{ .array = .{ .len = 2, .to = &.{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } } } };
+    const value: Src = .{ .interned = .{ .ip_idx = 1, .ty = array_type } };
+    const address: Src = .{ .interned = .{ .ip_idx = 2, .ty = .{ .pointer = .{ .to = &array_type } } } };
+
+    try Inst.apply(state, 0, .{ .array_elem_val = .{ .base = value } });
+    try Inst.apply(state, 1, .{ .ptr_elem_val = .{ .base = address } });
+    try Inst.apply(state, 2, .{ .ptr_elem_ptr = .{ .base = address, .index = .{ .constant = 1 } } });
+    try Inst.apply(state, 3, .{ .ptr_elem_ptr = .{ .base = address } });
+    try Inst.apply(state, 4, .{ .load = .{ .ptr = .{ .inst = 3 } } });
+    try Inst.apply(state, 5, .{ .ptr_add = .{ .ptr = address } });
+    try Inst.apply(state, 6, .{ .array_to_slice = .{ .source = address } });
+
+    try std.testing.expectEqual(.pointer, std.meta.activeTag(refinements.at(results[0].refinement.?).*));
+    try std.testing.expectEqual(.pointer, std.meta.activeTag(refinements.at(results[1].refinement.?).*));
+    try std.testing.expectEqual(@as(usize, 2), refinements.at(results[3].refinement.?).pointer_union.members.len);
+    refinements.testValid(state.base_gid);
+}
+
+test "an undefined global array still has elements" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const array_type: Type = .{ .array = .{ .len = 2, .to = &.{ .pointer = .{ .to = &.{ .scalar = .{} } } } } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .undefined = .{ .to = &array_type } }, .loc = .{}, .children = .{ .scalar = {} } },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    var results: [1]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    try Inst.apply(state, 0, .{ .ptr_elem_ptr = .{
+        .base = .{ .interned = .{ .ip_idx = 1, .ty = .{ .pointer = .{ .to = &array_type } } } },
+        .index = .{ .constant = 0 },
+    } });
+
+    const array = refinements.at(refinements.at(refinements.getGlobal(1).?).pointer.info.to).@"struct";
+    try std.testing.expectEqual(array.fields[0], refinements.at(results[0].refinement.?).pointer.info.to);
+    refinements.testValid(0);
+}
+
+test "optionals inside a global have a null state" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const optional_type: Type = .{ .optional = .{ .to = &.{ .pointer = .{ .to = &.{ .scalar = .{} } } } } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .array = .{ .len = 2, .to = &optional_type } }, .loc = .{}, .children = .{ .scalar = {} } },
+        .{ .ip_idx = 2, .ty = .{ .null = .{ .to = optional_type.optional.to } }, .loc = .{}, .children = .{ .null = {} } },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+
+    refinements.testValid(0);
+}
+
+test "a pointer to one of several array elements reaches the parts of each" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var results: [8]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    const slice_type: Type = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } };
+    const slices: Type = .{ .array = .{ .len = 2, .to = &slice_type } };
+    const optionals: Type = .{ .array = .{ .len = 2, .to = &.{ .optional = .{ .to = &slice_type } } } };
+    const scalar_pointer: Type = .{ .pointer = .{ .to = &.{ .scalar = .{} } } };
+
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = slices } });
+    try Inst.apply(state, 1, .{ .ptr_elem_ptr = .{ .base = .{ .inst = 0 } } });
+    try Inst.apply(state, 2, .{ .ptr_slice_len_ptr = .{ .src = .{ .inst = 1 }, .ty = scalar_pointer } });
+    try Inst.apply(state, 3, .{ .ptr_slice_ptr_ptr = .{ .src = .{ .inst = 1 }, .ty = .{ .pointer = .{ .to = &slice_type } } } });
+    try Inst.apply(state, 4, .{ .alloc = .{ .ty = optionals } });
+    try Inst.apply(state, 5, .{ .ptr_elem_ptr = .{ .base = .{ .inst = 4 } } });
+    try Inst.apply(state, 6, .{ .optional_payload_ptr = .{ .src = .{ .inst = 5 } } });
+
+    try std.testing.expectEqual(.scalar, std.meta.activeTag(refinements.at(refinements.at(results[2].refinement.?).pointer.info.to).*));
+    const slice_fields = refinements.at(refinements.at(results[0].refinement.?).pointer.info.to).@"struct".fields;
+    const slice_members = refinements.at(results[3].refinement.?).pointer_union.members;
+    try std.testing.expectEqual(@as(usize, 2), slice_members.len);
+    for (slice_fields, slice_members) |field_gid, member| try std.testing.expectEqual(field_gid, member.to);
+    const optional_fields = refinements.at(refinements.at(results[4].refinement.?).pointer.info.to).@"struct".fields;
+    const payload_members = refinements.at(results[6].refinement.?).pointer_union.members;
+    try std.testing.expectEqual(@as(usize, 2), payload_members.len);
+    for (optional_fields, payload_members) |field_gid, member| {
+        try std.testing.expectEqual(refinements.at(field_gid).optional.to, member.to);
+    }
+    refinements.testValid(state.base_gid);
 }

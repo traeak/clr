@@ -908,7 +908,7 @@ pub const NullSafety = union(enum) {
 
         // Only optionals can be marked as null
         const ref = refinements.at(gid);
-        if (ref.* != .optional) return;
+        if (ref.* != .optional) return initMissingOptionals(refinements, gid);
 
         // Mark based on is_null_opt
         if (is_null_opt) {
@@ -1001,6 +1001,27 @@ pub const NullSafety = union(enum) {
     }
 
     /// Traverse structure and set null_safety = .unknown on all optionals.
+    /// The type of a global doesn't say which of the optionals inside it are null. Those that already
+    /// have a state can belong to a field or another global.
+    fn initMissingOptionals(refinements: *Refinements, gid: Gid) void {
+        const ref = refinements.at(gid);
+        switch (ref.*) {
+            .scalar, .allocator, .hashmap, .fnptr, .void, .noreturn, .unimplemented, .recursive => {},
+            .optional => |o| {
+                if (ref.optional.analyte.null_safety == null) ref.optional.analyte.null_safety = .{ .unknown = {} };
+                initMissingOptionals(refinements, o.to);
+            },
+            .pointer => |p| initMissingOptionals(refinements, p.info.to),
+            .pointer_union => |p| for (p.members) |member| initMissingOptionals(refinements, member.to),
+            .errorunion => |e| initMissingOptionals(refinements, e.to),
+            .@"struct" => |s| for (s.fields) |field_gid| initMissingOptionals(refinements, field_gid),
+            .@"union" => |u| for (u.fields) |maybe_field_gid| {
+                const field_gid = maybe_field_gid orelse continue; // not the active field
+                initMissingOptionals(refinements, field_gid);
+            },
+        }
+    }
+
     fn initOptionalsUnknown(refinements: *Refinements, gid: Gid) void {
         const ref = refinements.at(gid);
         switch (ref.*) {
