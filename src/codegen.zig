@@ -1661,6 +1661,46 @@ fn tryGlobalPart(info: *const FnInfo, interned_idx: InternPool.Index) void {
     }
 }
 
+/// Register what each global pointer or slice starts with. That can be a global that no function refers
+/// to. Runs after all functions are generated, because their initial values are known by then.
+pub fn linkInitialValues(zcu: *const compiler.Zcu) void {
+    const allocator = clr_allocator.allocator();
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    var field_map: FieldHashMap = .empty;
+    var merged_slices: std.ArrayListUnmanaged(u32) = .empty;
+    const info: FnInfo = .{
+        .arena = allocator,
+        .name_map = &name_map,
+        .field_map = &field_map,
+        .ip = &zcu.intern_pool,
+        .tags = &.{},
+        .data = &.{},
+        .extra = &.{},
+        .param_names = &.{},
+        .root_name = zcu.root_mod.fully_qualified_name,
+        .zcu = zcu,
+        .merged_slices = &merged_slices,
+    };
+
+    var navs = clr.usedGlobals(allocator);
+    var i: usize = 0;
+    while (i < navs.count()) : (i += 1) { // the loop adds more
+        const nav_idx = navs.keys()[i];
+        const resolved = info.ip.getNav(@enumFromInt(nav_idx)).resolved orelse continue; // declared elsewhere
+        const value = resolved.value;
+        if (value == .none) continue; // declared elsewhere
+        switch (info.ip.indexToKey(value)) {
+            .ptr, .slice => {},
+            else => continue, // pointers inside of other values aren't linked
+        }
+        merged_slices.clearRetainingCapacity();
+        tryGlobalPart(&info, value);
+        const target_nav = clr.globalOfPart(@intFromEnum(value)) orelse continue; // e.g. a constant or a function
+        clr.registerGlobalTarget(nav_idx, @intFromEnum(value), merged_slices.items.len != 0);
+        navs.put(allocator, target_nav, {}) catch @panic("out of memory");
+    }
+}
+
 fn registerPart(interned_idx: InternPool.Index, place: Place, slice: ?clr.GlobalPart.Slice) void {
     clr.registerGlobalPart(@intFromEnum(interned_idx), .{
         .nav_idx = @intFromEnum(place.nav_idx),
@@ -1788,14 +1828,6 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
         else => false,
     };
 
-    // Check if the initial value is a pointer to another global
-    // This establishes pointer relationships (e.g., `var ptr: *u8 = &other_global;`)
-    // Returns the IP index of the target pointer (not the nav index)
-    const target_ip_idx: ?u32 = switch (ip.indexToKey(init_val)) {
-        .ptr => |target| if (target.base_addr == .nav) @intFromEnum(init_val) else null,
-        else => null,
-    };
-
     // Get the pointee type (what the pointer points to)
     const ptr_type = ip.indexToKey(ptr.ty);
     const pointee_type = if (ptr_type == .ptr_type) ptr_type.ptr_type.child else .none;
@@ -1823,16 +1855,10 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
         break :blk clr_allocator.allocPrint(clr_allocator.allocator(), ".{{ .null = .{{ .to = &{s} }} }}", .{opt_inner_str}, null);
     } else clr_allocator.allocator().dupe(u8, inner_type_str) catch inner_type_str;
 
-    // Determine children based on target_ip_idx and is_null
-    // If this pointer points to another global, set up indirect relationship
     // If it's a null optional, mark it as .@"null"
     // For struct globals, struct_fields will be populated when field pointers are registered
-    const children: clr.ChildInfo = if (target_ip_idx) |target|
-        .{ .indirect = target }
-    else if (is_null)
-        .{ .null = {} }
-    else
-        .{ .scalar = {} };
+    // linkInitialValues links a pointer to another global
+    const children: clr.ChildInfo = if (is_null) .{ .null = {} } else .{ .scalar = {} };
 
     // Extract type_id for struct/union pointees (used for field name lookup)
     const type_id: ?u32 = if (pointee_type != .none) blk: {
@@ -5739,7 +5765,7 @@ pub fn emitGetFieldId(field_map: *clr.FieldHashMap) []const u8 {
 }
 
 /// Format ChildInfo union for code generation
-fn formatGlobalParts(parts: []const clr.LinkedPart) []const u8 {
+fn formatGlobalParts(parts: []const clr.LinkedPart, targets: []const clr.LinkedTarget) []const u8 {
     const allocator = clr_allocator.allocator();
     var result: std.ArrayListUnmanaged(u8) = .empty;
     for (parts) |linked| {
@@ -5756,6 +5782,11 @@ fn formatGlobalParts(parts: []const clr.LinkedPart) []const u8 {
         } else clr_allocator.allocPrint(allocator, "    refinements.addGlobalPart({d}, {d}, &.{{ {s} }});\n", .{ linked.root, linked.ip_idx, path }, null);
         result.appendSlice(allocator, line) catch @panic("out of memory");
     }
+    // These refer to the parts
+    for (targets) |target| {
+        const line = clr_allocator.allocPrint(allocator, "    refinements.setGlobalTarget({d}, {d}, {});\n", .{ target.root, target.ip_idx, target.merge }, null);
+        result.appendSlice(allocator, line) catch @panic("out of memory");
+    }
     return result.items;
 }
 
@@ -5764,10 +5795,6 @@ fn formatChildInfo(children: clr.ChildInfo) []const u8 {
     return switch (children) {
         .scalar => ".{ .scalar = {} }",
         .null => ".{ .@\"null\" = {} }",
-        .indirect => |target| if (target) |t|
-            clr_allocator.allocPrint(allocator, ".{{ .indirect = {d} }}", .{t}, null)
-        else
-            ".{ .indirect = null }",
         .struct_fields => |fields| blk: {
             var buf: std.ArrayListUnmanaged(u8) = .empty;
             buf.appendSlice(allocator, ".{ .struct_fields = &.{ ") catch @panic("OOM");
@@ -5824,7 +5851,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
     }
     global_defs_str.appendSlice(clr_allocator.allocator(), "\n};\n") catch @panic("out of memory");
 
-    const parts_init = formatGlobalParts(clr.linkedGlobalParts(clr_allocator.allocator()));
+    const parts_init = formatGlobalParts(clr.linkedGlobalParts(clr_allocator.allocator()), clr.linkedGlobalTargets());
 
     // Generate the return slot initialization
     const return_slot_init = if (return_type) |rt|

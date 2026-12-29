@@ -1141,11 +1141,25 @@ pub fn addGlobalPart(self: *Refinements, root: u32, part: u32, path: []const Par
     defer allocator.free(targets);
     const analyte = self.at(self.getGlobal(root).?).pointer.analyte.copy(allocator) catch @panic("out of memory");
     if (targets.len == 1) {
-        return self.putGlobal(part, .{ .pointer = .{ .analyte = analyte, .info = .{ .to = targets[0] } } });
+        self.putGlobal(part, .{ .pointer = .{ .analyte = analyte, .info = .{ .to = targets[0] } } });
+    } else {
+        const members = allocator.alloc(Refinement.PointerInfo, targets.len) catch @panic("out of memory");
+        for (members, targets) |*member, target| member.* = .{ .to = target };
+        self.putGlobal(part, .{ .pointer_union = .{ .analyte = analyte, .members = members } });
     }
-    const members = allocator.alloc(Refinement.PointerInfo, targets.len) catch @panic("out of memory");
-    for (members, targets) |*member, target| member.* = .{ .to = target };
-    self.putGlobal(part, .{ .pointer_union = .{ .analyte = analyte, .members = members } });
+    tag.splatInitGlobalPart(self, self.getGlobal(part).?, self.fieldAt(root, path));
+}
+
+/// The field that a path ends with. Null if it doesn't end with one.
+fn fieldAt(self: *Refinements, root: u32, path: []const PartStep) ?tag.GlobalFieldInfo {
+    if (path.len == 0 or path[path.len - 1] != .field) return null;
+    const containers = self.globalTargets(root, path[0 .. path.len - 1]);
+    defer self.list.allocator.free(containers);
+    // If there are several, they are elements of one array
+    return .{
+        .field_index = path[path.len - 1].field,
+        .container_type_id = self.at(containers[0]).@"struct".type_id,
+    };
 }
 
 /// Let a constant slice of an array in a global, like `slots[1..3]`, refer to that array. `path` leads
@@ -1159,6 +1173,26 @@ pub fn addGlobalSlice(self: *Refinements, root: u32, part: u32, path: []const Pa
     const known_len = len orelse return;
     if (is_whole and self.pointsToSample(gid)) return tag.setLength(self, gid, sample_len);
     tag.setPartLength(self, gid, known_len);
+}
+
+/// Let the pointer or slice that is stored in a global refer to what it starts with, once both are
+/// known. `pointer` is the address of that global, and `target` was added by `addGlobalPart` or
+/// `addGlobalSlice`. `merge` is true if the target is a slice whose elements aren't the tracked ones.
+pub fn setGlobalTarget(self: *Refinements, pointer: u32, target: u32, merge: bool) void {
+    const target_gid = self.getGlobal(target).?;
+    if (merge) tag.collapsePointedToArrays(self, target_gid);
+    const value_gid = self.at(self.getGlobal(pointer).?).pointer.info.to;
+    const value = self.at(value_gid);
+    switch (self.at(target_gid).*) {
+        .pointer => |address| value.pointer.info = address.info,
+        .pointer_union => |address| {
+            const analyte = value.pointer.analyte; // read before the union replaces it
+            const members = self.list.allocator.dupe(Refinement.PointerInfo, address.members) catch @panic("out of memory");
+            value.* = .{ .pointer_union = .{ .gid = value_gid, .analyte = analyte, .members = members } };
+        },
+        else => unreachable, // addGlobalPart makes only these
+    }
+    tag.splatInitGlobalTarget(self, value_gid, target_gid);
 }
 
 fn pointsToSample(self: *Refinements, gid: Gid) bool {

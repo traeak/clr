@@ -259,8 +259,16 @@ and slices such as `&slots[3]` and `slots[1..3]`. The same limits apply. For exa
 that doesn't start with the first element merges all elements, so `fill(slots[1..3])` is reported as
 a leak, and freeing an array in two parts as a double free. These don't work yet:
 
-- A global that starts as a pointer into another one, like `var cursor: *u8 = &bytes[2];`, can break
-  the build of the analyzer.
+- A global pointer or slice is linked to the global that it starts with. A pointer inside another
+  initial value, like a struct field, an optional or an array element, isn't: it refers to a value
+  of its own. So does one of two global pointers that point to each other.
+- Two global structs that point to each other crash the analyzer.
+- `@fieldParentPtr` on a field of a struct in a long global array, like `&holders[30].item`, panics
+  as not implemented, because such an address can be any of several tracked elements.
+- A function that is called through a global function pointer isn't analyzed, so errors in it are
+  missed.
+- A global slice that doesn't start with the first element, like `var part: []*u8 = slots[1..3];`,
+  merges all elements from the start of the program.
 - `@memcpy` from a constant string to a constant part of an array stops the analyzer with a panic.
 
 A constant table is made anew from its type for each access. So CLR doesn't see

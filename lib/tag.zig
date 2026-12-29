@@ -3352,6 +3352,20 @@ pub fn splatInitInternedValue(refinements: *Refinements, gid: Gid, ty: Type) voi
     splatInitInterned(refinements, gid);
 }
 
+/// Called for a constant address of a part of a global. `field` is null if the part isn't a field.
+pub fn splatInitGlobalPart(refinements: *Refinements, gid: Gid, field: ?GlobalFieldInfo) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "init_global_part")) Analysis.init_global_part(refinements, gid, field);
+    }
+}
+
+/// Called when the global pointer at `gid` is linked to the address at `target_gid` that it starts as.
+pub fn splatInitGlobalTarget(refinements: *Refinements, gid: Gid, target_gid: Gid) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "init_global_target")) Analysis.init_global_target(refinements, gid, target_gid);
+    }
+}
+
 /// Mark what the initial value of a global points to as constant memory. `ty` is the type that the
 /// global was created from.
 pub fn splatInitGlobalTargets(refinements: *Refinements, gid: Gid, ty: Type) void {
@@ -7348,6 +7362,81 @@ test "a slot in a global stays there when a pointer from the stack is stored" {
     const slot = refinements.at(refinements.at(results[1].refinement.?).pointer.info.to).pointer;
     try std.testing.expect(slot.analyte.memory_safety.? == .interned);
     try std.testing.expectEqual(refinements.at(results[0].refinement.?).pointer.info.to, slot.info.to);
+}
+
+test "the address of a field of a global keeps its origin" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const scalar_type: Type = .{ .scalar = .{} };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{ scalar_type, scalar_type } } }, .type_id = 100, .loc = .{}, .children = .{ .struct_fields = &.{ null, 11 } } },
+        .{ .ip_idx = 2, .ty = .{ .pointer = .{ .to = &scalar_type } }, .loc = .{} },
+        .{ .ip_idx = 11, .ty = scalar_type, .loc = .{} },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+
+    refinements.addGlobalPart(1, 11, &.{.{ .field = 1 }}); // was already registered as a field
+    refinements.addGlobalPart(1, 12, &.{.{ .field = 0 }});
+    refinements.setGlobalTarget(2, 11, false);
+
+    const pointer = refinements.at(refinements.getGlobal(2).?).pointer.info.to;
+    for ([_]Gid{ refinements.getGlobal(11).?, refinements.getGlobal(12).?, pointer }, [_]usize{ 1, 0, 1 }) |gid, field_index| {
+        const origin = refinements.at(gid).pointer.analyte.fieldparentptr_safety orelse return error.NoOrigin;
+        try std.testing.expectEqual(field_index, origin.field_index);
+        try std.testing.expectEqual(@as(Refinements.Tid, 100), origin.container_type_id);
+    }
+    refinements.testValid(0);
+}
+
+test "a global pointer is linked to what it starts with" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const pointer_type: Type = .{ .pointer = .{ .to = &.{ .scalar = .{} } } };
+    const short_type: Type = .{ .array = .{ .len = 2, .to = &pointer_type } };
+    const long_type: Type = .{ .array = .{ .len = 3, .is_sample = true, .to = &pointer_type } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .undefined = .{ .to = &short_type } }, .loc = .{} },
+        .{ .ip_idx = 2, .ty = long_type, .loc = .{} },
+        .{ .ip_idx = 3, .ty = .{ .pointer = .{ .to = &pointer_type } }, .loc = .{} },
+        .{ .ip_idx = 4, .ty = .{ .pointer = .{ .to = &short_type } }, .loc = .{} },
+        .{ .ip_idx = 5, .ty = .{ .pointer = .{ .to = &pointer_type } }, .loc = .{} },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    refinements.addGlobalPart(1, 11, &.{.{ .element = 1 }});
+    refinements.addGlobalSlice(1, 12, &.{}, 0, 2, 2);
+    refinements.addGlobalPart(2, 21, &.{.{ .element = 10 }});
+    const valueOf = struct {
+        fn get(table: *Refinements, ip_idx: u32) Refinements.Refinement {
+            return table.at(table.at(table.getGlobal(ip_idx).?).pointer.info.to).*;
+        }
+    }.get;
+
+    refinements.setGlobalTarget(3, 11, false);
+    try std.testing.expectEqual(valueOf(&refinements, 1).@"struct".fields[1], valueOf(&refinements, 3).pointer.info.to);
+    refinements.setGlobalTarget(4, 12, true);
+    refinements.setGlobalTarget(5, 21, false);
+
+    const array = valueOf(&refinements, 1).@"struct";
+    try std.testing.expect(!array.hasSeparateElements()); // the slice at 4 asked for that
+    try std.testing.expectEqual(array.fields[0], valueOf(&refinements, 3).pointer.info.to);
+    try std.testing.expectEqual(@as(?usize, 2), valueOf(&refinements, 4).pointer.info.len);
+    // Linking leaves the target's state alone, and the pointer itself has a value
+    try std.testing.expect(refinements.at(array.fields[0]).pointer.analyte.undefined_safety.? == .undefined);
+    try std.testing.expect(valueOf(&refinements, 3).pointer.analyte.undefined_safety.? == .defined);
+    // It can start with any of several elements
+    const candidates = valueOf(&refinements, 5).pointer_union;
+    try std.testing.expectEqual(@as(usize, 3), candidates.members.len);
+    try std.testing.expectEqual(refinements.at(refinements.getGlobal(5).?).pointer.info.to, candidates.gid);
+    try std.testing.expect(candidates.analyte.undefined_safety.? == .defined);
+    refinements.testValid(0);
 }
 
 test "using a slice that starts later in a global array merges its elements" {

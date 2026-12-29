@@ -107,11 +107,11 @@ pub const SourceLoc = struct {
     column: u32 = 0,
 };
 
-/// Child relationship info for global variables - mirrors GlobalDef.ChildInfo
+/// Child relationship info for global variables - mirrors GlobalDef.ChildInfo, except for `indirect`:
+/// global_targets links pointers instead, when all globals are known.
 pub const ChildInfo = union(enum) {
     scalar: void,
     null: void, // optional that starts out null
-    indirect: ?u32, // IP index for indirect targets, null if undefined
     struct_fields: []const ?u32, // IP indices for struct field globals
     union_field: struct {
         active_field_index: ?usize, // which field is active (null if whole union undefined)
@@ -169,6 +169,20 @@ var ip_to_nav: std.AutoHashMapUnmanaged(u32, u32) = .empty;
 var global_parts: std.AutoArrayHashMapUnmanaged(u32, GlobalPart) = .empty;
 var global_part_roots: std.AutoHashMapUnmanaged(u32, u32) = .empty;
 
+/// What globals that hold a pointer or slice start with, by the nav index of the global.
+/// applyNavGlobals puts those that can be linked in `linked_targets`.
+var global_targets: std.AutoArrayHashMapUnmanaged(u32, GlobalTarget) = .empty;
+var linked_targets: std.ArrayListUnmanaged(LinkedTarget) = .empty;
+
+const GlobalTarget = struct {
+    /// A key of global_parts
+    ip_idx: u32,
+    /// It is a slice whose elements can't be told apart, see FnInfo.merged_slices
+    merge: bool,
+};
+
+pub const LinkedTarget = struct { root: u32, ip_idx: u32, merge: bool };
+
 /// Functions are generated on several threads, in any order relative to updateNav. Protects the
 /// tables above. Flush runs after all of them, so it doesn't need the lock.
 var globals_lock: clr_allocator.SpinLock = .{};
@@ -181,6 +195,8 @@ pub fn resetGlobals() void {
     ip_to_nav = .empty;
     global_parts = .empty;
     global_part_roots = .empty;
+    global_targets = .empty;
+    linked_targets = .empty;
     globals_lock = .{};
 }
 
@@ -217,6 +233,30 @@ pub fn registerGlobalPart(ip_idx: u32, part: GlobalPart) void {
     globals_lock.lock();
     defer globals_lock.unlock();
     global_parts.put(clr_allocator.allocator(), ip_idx, part) catch @panic("out of memory");
+}
+
+/// Record that a global starts as a pointer to a part that was registered with registerGlobalPart.
+pub fn registerGlobalTarget(nav_idx: u32, ip_idx: u32, merge: bool) void {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    global_targets.put(clr_allocator.allocator(), nav_idx, .{ .ip_idx = ip_idx, .merge = merge }) catch @panic("out of memory");
+}
+
+/// The global that a constant address leads to, if it was registered with registerGlobalPart.
+pub fn globalOfPart(ip_idx: u32) ?u32 {
+    return (global_parts.get(ip_idx) orelse return null).nav_idx;
+}
+
+/// The nav indices of all globals that functions refer to.
+pub fn usedGlobals(allocator: std.mem.Allocator) std.AutoArrayHashMapUnmanaged(u32, void) {
+    var used: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    var it = ip_to_nav.valueIterator();
+    while (it.next()) |nav_idx| {
+        if (!nav_globals.contains(nav_idx.*)) continue; // an allocator in the standard library
+        used.put(allocator, nav_idx.*, {}) catch @panic("out of memory");
+    }
+    for (global_parts.values()) |part| used.put(allocator, part.nav_idx, {}) catch @panic("out of memory");
+    return used;
 }
 
 /// Stands for the address of a global that is only used in parts, so the InternPool may not have one.
@@ -259,6 +299,19 @@ fn linkGlobalParts() void {
         }
         global_part_roots.put(allocator, ip_idx, root.value_ptr.*) catch @panic("out of memory");
     }
+
+    var next: std.AutoHashMapUnmanaged(u32, u32) = .empty; // the global that each linked one points to
+    for (global_targets.keys(), global_targets.values()) |nav_idx, target| {
+        const root = roots.get(nav_idx) orelse continue; // no function can reach it
+        if (!global_part_roots.contains(target.ip_idx)) continue; // declared elsewhere, so it has no value
+        const target_nav = global_parts.get(target.ip_idx).?.nav_idx;
+        var last = target_nav;
+        while (last != nav_idx) last = next.get(last) orelse break;
+        // Analyses follow pointers, so a circle would never end. This pointer refers to a value of its own.
+        if (last == nav_idx) continue;
+        next.put(allocator, nav_idx, target_nav) catch @panic("out of memory");
+        linked_targets.append(allocator, .{ .root = root, .ip_idx = target.ip_idx, .merge = target.merge }) catch @panic("out of memory");
+    }
 }
 
 /// The pointer that fields are linked to is the best one. Otherwise any will do.
@@ -275,9 +328,15 @@ pub fn linkedGlobalParts(allocator: std.mem.Allocator) []const LinkedPart {
     var parts: std.ArrayListUnmanaged(LinkedPart) = .empty;
     for (global_parts.keys(), global_parts.values()) |ip_idx, part| {
         const root = global_part_roots.get(ip_idx) orelse continue; // declared elsewhere, see linkGlobalParts
+        if (root == ip_idx) continue; // the pointer that the global was registered with
         parts.append(allocator, .{ .ip_idx = ip_idx, .root = root, .part = part }) catch @panic("out of memory");
     }
     return parts.items;
+}
+
+/// The initial targets of global pointers that applyNavGlobals linked.
+pub fn linkedGlobalTargets() []const LinkedTarget {
+    return linked_targets.items;
 }
 
 /// Register a global variable. Returns the ip_idx for reference.
@@ -855,6 +914,7 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
 
     // Write epilogue (imports and main function)
     if (entrypoint_index) |idx| {
+        clr_codegen.linkInitialValues(zcu);
         applyNavGlobals();
         const entry_text = clr_codegen.epilogue(idx, entrypoint_return_type, entrypoint_param_types);
         file.writeAll(entry_text);

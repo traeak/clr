@@ -4,6 +4,24 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Globals that start as a pointer to another global
+
+**Date:** 2026-12-29
+
+- **`var cursor: *u8 = &bytes[2];` broke the build of the analyzer.** So did pointers to constants
+  and functions, and to a global that no function refers to. The target had to be a `GlobalDef`
+  of its own. Codegen now collects the initial values of global pointers when all functions are
+  generated, and `main` of the analyzer links them with `Refinements.setGlobalTarget`.
+  (`test/cases/allocator_safety/global_pointers/`)
+- **A const pointer in a global had a value of its own**, so what was stored in the global later
+  counted as undefined.
+- **`@fieldParentPtr` on a global pointer to a field was an error.** Constant addresses in globals
+  now record which field they come from.
+- **A global slice wasn't linked to its array.** Storing allocations through it was reported as a
+  leak.
+
+---
+
 ## Fix: Constant addresses in global arrays
 
 **Date:** 2026-12-29

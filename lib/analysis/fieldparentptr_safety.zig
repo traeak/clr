@@ -76,6 +76,33 @@ pub const FieldParentPtrSafety = struct {
         };
     }
 
+    /// The address of a part of a global. `field` is null if the part isn't a field.
+    pub fn init_global_part(refinements: *Refinements, gid: Gid, field: ?tag.GlobalFieldInfo) void {
+        const origin: ?FieldParentPtrSafety = if (field) |info| .{
+            .field_index = info.field_index,
+            .container_type_id = info.container_type_id,
+        } else null;
+        switch (refinements.at(gid).*) {
+            .pointer => |*p| p.analyte.fieldparentptr_safety = origin,
+            .pointer_union => |*p| p.analyte.fieldparentptr_safety = origin,
+            else => unreachable, // addGlobalPart makes only these
+        }
+    }
+
+    /// A global pointer starts as the address at `target_gid`.
+    pub fn init_global_target(refinements: *Refinements, gid: Gid, target_gid: Gid) void {
+        const origin = switch (refinements.at(target_gid).*) {
+            .pointer => |p| p.analyte.fieldparentptr_safety,
+            .pointer_union => |p| p.analyte.fieldparentptr_safety,
+            else => unreachable, // addGlobalPart makes only these
+        };
+        switch (refinements.at(gid).*) {
+            .pointer => |*p| p.analyte.fieldparentptr_safety = origin,
+            .pointer_union => |*p| p.analyte.fieldparentptr_safety = origin,
+            else => unreachable, // setGlobalTarget makes only these
+        }
+    }
+
     /// Merge fieldparentptr_safety from branches to original.
     /// If branches have conflicting origins (different field_index or container_type_id),
     /// clear fieldparentptr_safety to indicate ambiguous origin (will error on @fieldParentPtr).

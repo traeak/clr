@@ -1427,6 +1427,37 @@ test "parts of a global are linked to it whether or not the whole global is used
     }
 }
 
+test "global pointers are linked to their first target if that is a tracked global" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    const from_nav: clr.GlobalInfo = .{ .ip_idx = undefined, .type_str = ".{ .scalar = .{} }", .children = .{ .scalar = {} } };
+    for ([_]bool{ true, false }) |pointer_first| {
+        clr.resetGlobals();
+        defer clr.resetGlobals();
+        for ([_]u32{ 1, 2, 3, 4 }) |nav_idx| clr.registerNavGlobal(nav_idx, from_nav);
+        if (pointer_first) _ = clr.registerGlobalWithNav(101, 1, "from function", null, .{ .scalar = {} });
+        clr.registerGlobalPart(202, .{ .nav_idx = 2, .path = &.{.{ .element = 2 }} });
+        clr.registerGlobalPart(203, .{ .nav_idx = 9, .path = &.{} }); // not reported, so not tracked
+        if (!pointer_first) _ = clr.registerGlobalWithNav(101, 1, "from function", null, .{ .scalar = {} });
+        clr.registerGlobalTarget(1, 202, false);
+        clr.registerGlobalTarget(2, 203, false);
+        // Two globals that point to each other would never end
+        clr.registerGlobalPart(204, .{ .nav_idx = 4, .path = &.{} });
+        clr.registerGlobalPart(205, .{ .nav_idx = 3, .path = &.{} });
+        clr.registerGlobalTarget(3, 204, false);
+        clr.registerGlobalTarget(4, 205, true);
+        clr.applyNavGlobals();
+
+        const result = codegen.epilogue(123, ".{ .void = {} }", &.{});
+        const line = "    refinements.setGlobalTarget(101, 202, false);\n";
+        const position = std.mem.indexOf(u8, result, line) orelse return error.NotLinked;
+        try std.testing.expect(position > std.mem.lastIndexOf(u8, result, "addGlobalPart(").?);
+        try std.testing.expect(std.mem.indexOf(u8, result, ", 203, ") == null);
+        try std.testing.expectEqual(2, std.mem.count(u8, result, "setGlobalTarget("));
+    }
+}
+
 test "only whole names of descriptor functions are intercepted" {
     for ([_][]const u8{ "Io.File.close", "Io.Dir.openFile", "os.linux.close", "os.linux.errno__func_1234", "posix.openat" }) |fqn| {
         try std.testing.expect(codegen.shouldIntercept(fqn));
