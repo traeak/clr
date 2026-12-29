@@ -2,7 +2,8 @@
 
 ## Status
 
-Steps 1 to 3 are implemented. All four type changes are approved and made. Step 4 is open. The tables below show the state before step 2.
+Steps 1 to 3 are implemented. All four type changes are approved and made. Step 4 is
+implemented for heap slices with a constant length of up to 16, and open for the others. The tables below show the state before step 2.
 
 Step 1 needed one more type change, which was approved later: the state
 `proven_non_null` in `NullSafety`. The existing `non_null` is also set by stores
@@ -31,6 +32,8 @@ What differs from the design below:
 - A sweep over a slice needs its length at runtime. `PointerInfo.len` holds it, which was
   approved later. It is null if the length is unknown, and the loop then runs as before.
 - A pointer to the first elements of an array keeps the elements separate.
+- `allocator.alloc(T, n)` with a constant `n` of at most 16 returns a tracked array, so
+  heap slices use the same rules as arrays and don't need a sweep over a shared element.
 
 This proposal revises a documented decision. `LIMITATIONS.md` ("Per-Element
 Region Tracking") lists per-element tracking as a deliberate non-goal, because

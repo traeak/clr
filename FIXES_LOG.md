@@ -1024,6 +1024,29 @@ rules out null. C pointers and `allowzero` pointers stay a bitcast.
 
 ---
 
+## Fix: Track the elements of short heap slices of pointers
+
+**Date:** 2026-12-28
+
+**Symptom:** Filling a slice from `allocator.alloc(*u8, 4)` was reported as a leak at the
+line that fills it. Storing an allocated pointer in any heap slot, also one from
+`allocator.create(*u8)`, and freeing the slot was reported as a free of stack memory.
+
+**Root Cause:** All elements of a heap slice shared one entity, so each store seemed to
+overwrite the one before. And a store copied the `memory_safety` of the stored pointer
+value to the slot, so a slot on the heap became one on the stack.
+
+**The Fix:** A slot on the heap keeps its `memory_safety`. If the length given to `alloc` is
+a constant of at most 16 and the elements hold pointers, codegen gives the result the type
+of a tracked array and records the length (`Inst.setAllocatedLength`). What such an array
+holds is checked for leaks when the function returns, as for local arrays.
+
+**Unit Test:** `memory_safety_test.test.a pointer slot on the heap stays there when a pointer is stored`
+
+**Integration Tests:** `test/integration/array_elements.bats`, "Pointers on the heap, and heap slices"
+
+---
+
 ## Fix: Don't run loops over merged elements exactly
 
 **Date:** 2026-12-28

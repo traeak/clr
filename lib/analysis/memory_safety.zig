@@ -187,7 +187,11 @@ pub const MemorySafety = union(enum) {
         const dest_ref = refinements.at(dest_gid);
         if (dest_ref.* == .pointer and src_refinement.* == .pointer) {
             try checkPointerSlotClobber(state, dest_gid, src_refinement_idx);
-            dest_ref.pointer.analyte.memory_safety = src_refinement.pointer.analyte.memory_safety orelse .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+            // A slot on the heap stays there, wherever the stored pointer was
+            const slot_ms = &dest_ref.pointer.analyte.memory_safety;
+            if (slot_ms.* == null or slot_ms.*.? != .allocated) {
+                slot_ms.* = src_refinement.pointer.analyte.memory_safety orelse .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+            }
         }
         if (dest_ref.* == .@"struct" and src_refinement.* == .@"struct") {
             const dest_struct = dest_ref.@"struct";
@@ -1467,9 +1471,12 @@ pub const MemorySafety = union(enum) {
             if (ref.* != .pointer) continue; // allocation state is on the pointee
             try pointers.append(allocator, gid);
 
-            if (inst.inst_tag == null or inst.inst_tag.? != .alloc) continue; // not a local variable
-            const local = refinements.at(ref.pointer.info.to);
-            if (local.* != .@"struct" or !local.@"struct".hasSeparateElements()) continue;
+            const array = refinements.at(ref.pointer.info.to);
+            if (array.* != .@"struct" or !array.@"struct".hasSeparateElements()) continue;
+            const is_local = inst.inst_tag != null and inst.inst_tag.? == .alloc;
+            const array_ms = array.@"struct".analyte.memory_safety;
+            // Neither a local variable nor on the heap, so somebody else checks it
+            if (!is_local and (array_ms == null or array_ms.? != .allocated)) continue;
             try appendHeldPointers(allocator, refinements, ref.pointer.info.to, &pointers);
         }
         return pointers.toOwnedSlice(allocator);

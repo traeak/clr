@@ -2440,6 +2440,30 @@ test "store pointer into pointer slot does not paint old target as allocated" {
     try std.testing.expectEqual(.allocated, std.meta.activeTag(refinements.at(new_region_gid).scalar.analyte.memory_safety.?));
 }
 
+test "a pointer slot on the heap stays there when a pointer is stored" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var results: [3]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    const stack: MemorySafety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+    const heap: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = 0, .type_id = 1, .root_gid = null } };
+    const old = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .placeholder = {} }, .undefined_safety = .{ .defined = {} } } } });
+    const new = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = stack, .undefined_safety = .{ .defined = {} } } } });
+    const slot = try refinements.appendEntity(.{ .pointer = .{ .analyte = .{ .memory_safety = heap, .undefined_safety = .{ .defined = {} } }, .info = .{ .to = old } } });
+    results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .analyte = .{ .memory_safety = stack, .undefined_safety = .{ .defined = {} } }, .info = .{ .to = slot } } });
+    results[1].refinement = try refinements.appendEntity(.{ .pointer = .{ .analyte = .{ .memory_safety = stack, .undefined_safety = .{ .defined = {} } }, .info = .{ .to = new } } });
+
+    try Inst.apply(state, 2, .{ .store = .{ .ptr = .{ .inst = 0 }, .src = .{ .inst = 1 } } });
+    try std.testing.expectEqual(new, refinements.at(slot).pointer.info.to);
+    try std.testing.expect(refinements.at(slot).pointer.analyte.memory_safety.? == .allocated);
+}
+
 test "store pointer into pointer slot reports clobbered live allocation" {
     var ctx, var refinements = initTest();
     defer ctx.deinit();

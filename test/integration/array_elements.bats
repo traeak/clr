@@ -884,3 +884,187 @@ load test_helper
     [[ "$output" =~ "called from middle_in_place.main" ]]
     [[ "$output" =~ "middle_in_place.zig:11:32)" ]]
 }
+
+# Pointers on the heap, and heap slices of pointers with a constant length
+
+@test "no error when an allocated pointer is stored on the heap" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/pointer_in_heap_slot.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a heap slice holds one allocated pointer" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/one_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when loops fill a heap slice and free its elements" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/filled_and_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a heap slice holds allocated slices" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/slices_in_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function frees the elements of a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/freed_by_function.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a leak when only the heap slice is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/elements_never_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in elements_never_freed.main" ]]
+    [[ "$output" =~ "elements_never_freed.zig:14:4)" ]]
+    [[ "$output" =~ "'item' allocated in elements_never_freed.create" ]]
+    [[ "$output" =~ "elements_never_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from elements_never_freed.main" ]]
+    [[ "$output" =~ "elements_never_freed.zig:12:39)" ]]
+}
+
+@test "detects a leak when only the elements of a heap slice are freed" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/slice_never_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_never_freed.main" ]]
+    [[ "$output" =~ "slice_never_freed.zig:14:4)" ]]
+    [[ "$output" =~ "allocated in slice_never_freed.main" ]]
+    [[ "$output" =~ "slice_never_freed.zig:11:33)" ]]
+}
+
+@test "detects a leak when a loop stops freeing the elements of a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/break_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in break_leak.main" ]]
+    [[ "$output" =~ "break_leak.zig:21:4)" ]]
+    [[ "$output" =~ "'item' allocated in break_leak.create" ]]
+    [[ "$output" =~ "break_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from break_leak.main" ]]
+    [[ "$output" =~ "break_leak.zig:18:39)" ]]
+}
+
+@test "detects a leak when a loop skips an element of a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/continue_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in continue_leak.main" ]]
+    [[ "$output" =~ "continue_leak.zig:21:4)" ]]
+    [[ "$output" =~ "'item' allocated in continue_leak.create" ]]
+    [[ "$output" =~ "continue_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from continue_leak.main" ]]
+    [[ "$output" =~ "continue_leak.zig:18:39)" ]]
+}
+
+@test "detects double free of the elements of a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:14:40)" ]]
+    [[ "$output" =~ "'item' previously freed in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:13:40)" ]]
+    [[ "$output" =~ "'item' originally allocated in freed_twice.create" ]]
+    [[ "$output" =~ "freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:12:39)" ]]
+}
+
+@test "detects use after free of an element of a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/use_after_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:14:23)" ]]
+    [[ "$output" =~ "'item' freed in use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:13:40)" ]]
+    [[ "$output" =~ "'item' allocated in use_after_free.create" ]]
+    [[ "$output" =~ "use_after_free.zig:5:36)" ]]
+    [[ "$output" =~ "called from use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:12:39)" ]]
+}
+
+@test "detects a leak when only one element of a heap slice is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/one_freed.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in one_freed.main" ]]
+    [[ "$output" =~ "one_freed.zig:15:4)" ]]
+    [[ "$output" =~ "'item' allocated in one_freed.create" ]]
+    [[ "$output" =~ "one_freed.zig:5:36)" ]]
+    [[ "$output" =~ "called from one_freed.main" ]]
+    [[ "$output" =~ "one_freed.zig:12:39)" ]]
+}
+
+@test "detects double free when all elements of a heap slice are the same pointer" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/same_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in same_pointer.main" ]]
+    [[ "$output" =~ "same_pointer.zig:14:40)" ]]
+    [[ "$output" =~ "'item' previously freed in same_pointer.main" ]]
+    [[ "$output" =~ "same_pointer.zig:14:40)" ]]
+    [[ "$output" =~ "originally allocated in same_pointer.create" ]]
+    [[ "$output" =~ "same_pointer.zig:5:36)" ]]
+    [[ "$output" =~ "called from same_pointer.main" ]]
+    [[ "$output" =~ "same_pointer.zig:12:20)" ]]
+}
+
+@test "detects use of the elements after a heap slice is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/slice_freed_first.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in slice_freed_first.main" ]]
+    [[ "$output" =~ "slice_freed_first.zig:14:9)" ]]
+    [[ "$output" =~ "'items' freed in slice_freed_first.main" ]]
+    [[ "$output" =~ "slice_freed_first.zig:13:18)" ]]
+    [[ "$output" =~ "allocated in slice_freed_first.main" ]]
+    [[ "$output" =~ "slice_freed_first.zig:11:33)" ]]
+}
+
+@test "no error when a function returns a filled heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/returned.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a struct owns a heap slice of pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/in_struct.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a leak when a struct frees only its heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/in_struct_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in in_struct_leak.main" ]]
+    [[ "$output" =~ "in_struct_leak.zig:27:4)" ]]
+    [[ "$output" =~ "'item' allocated in in_struct_leak.create" ]]
+    [[ "$output" =~ "in_struct_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from in_struct_leak.List.init" ]]
+    [[ "$output" =~ "in_struct_leak.zig:15:43)" ]]
+    [[ "$output" =~ "called from in_struct_leak.main" ]]
+    [[ "$output" =~ "in_struct_leak.zig:25:24)" ]]
+}
+
+@test "no error when a global holds a heap slice of pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/in_global.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when pointers are moved out of a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/moved_out.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when errdefer cleans up a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/filled_with_errdefer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a heap slice holds structs with pointers" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/of_structs.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a leak when a loop overwrites the elements of a heap slice" {
+    run compile_and_run "$TEST_CASES/array_elements/heap/overwritten.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in overwritten.main" ]]
+    [[ "$output" =~ "overwritten.zig:13:39)" ]]
+    [[ "$output" =~ "'item' allocated in overwritten.create" ]]
+    [[ "$output" =~ "overwritten.zig:5:36)" ]]
+    [[ "$output" =~ "called from overwritten.main" ]]
+    [[ "$output" =~ "overwritten.zig:12:39)" ]]
+}

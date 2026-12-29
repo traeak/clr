@@ -1191,6 +1191,15 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
             if (isHashMapHeaderFqn(fqn)) {
                 break :blk clr_allocator.allocPrint(info.arena, "    try Inst.apply(state, {d}, .{{ .hashmap_header = .{{ .self = ({s})[0], .ty = {s} }} }});\n", .{ inst_index, call_parts.args, call_parts.return_type }, null);
             }
+            if (allocatedElements(info, datum, fqn)) |elements| {
+                // Every element gets an entity of its own, like those of a short array
+                const element_type = typeToString(info.name_map, info.field_map, info.arena, info.ip, elements.ty);
+                break :blk clr_allocator.allocPrint(info.arena,
+                    \\    try Inst.call(state, {d}, {s}, .{{ .errorunion = .{{ .to = &.{{ .pointer = .{{ .to = &.{{ .array = .{{ .len = {d}, .to = &{s} }} }} }} }} }} }}, {s}, "{s}");
+                    \\    Inst.setAllocatedLength(state, {d}, {d});
+                    \\
+                , .{ inst_index, call_parts.called, elements.len, element_type, call_parts.args, fqn, inst_index, elements.len }, null);
+            }
             break :blk clr_allocator.allocPrint(info.arena, "    try Inst.call(state, {d}, {s}, {s}, {s}, \"{s}\");\n", .{ inst_index, call_parts.called, call_parts.return_type, call_parts.args, fqn }, null);
         },
         .store, .store_safe => blk: {
@@ -1251,6 +1260,34 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
             break :blk clr_allocator.allocPrint(info.arena, "{s}{s}", .{ result, length_line }, null);
         },
     };
+}
+
+/// The elements of `allocator.alloc(T, n)`, if they hold pointers and n is a small constant.
+fn allocatedElements(info: *const FnInfo, datum: Data, fqn: []const u8) ?ElementType {
+    const name = "mem.Allocator.alloc";
+    const start = std.mem.indexOf(u8, fqn, name) orelse return null;
+    const rest = fqn[start + name.len ..];
+    if (rest.len != 0 and !std.mem.startsWith(u8, rest, "__")) return null; // e.g. allocSentinel
+
+    const args_len = info.extra[datum.pl_op.payload];
+    if (args_len == 0) return null; // not the function from std
+    const len = constantIndex(info, @enumFromInt(info.extra[datum.pl_op.payload + args_len])) orelse return null;
+    if (len == 0 or len > max_array_elements) return null;
+
+    var func_type = info.ip.indexToKey(info.ip.typeOf(datum.pl_op.operand.toInterned() orelse return null));
+    if (func_type == .ptr_type) func_type = info.ip.indexToKey(func_type.ptr_type.child);
+    if (func_type != .func_type) return null;
+    const result = func_type.func_type.return_type;
+    if (result == .none or isWellKnownType(result)) return null;
+    const result_key = info.ip.indexToKey(result);
+    if (result_key != .error_union_type) return null;
+    const slice = result_key.error_union_type.payload_type;
+    if (isWellKnownType(slice)) return null; // []const u8 holds no pointers
+    const slice_key = info.ip.indexToKey(slice);
+    if (slice_key != .ptr_type) return null;
+    const element = slice_key.ptr_type.child;
+    if (elementContent(info.ip, element, 0) != .pointers) return null;
+    return .{ .ty = element, .len = len };
 }
 
 /// What an instruction tells about the length of a slice of pointers. Loops over it depend on that.

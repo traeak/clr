@@ -97,16 +97,18 @@ constant of at most 16. Every `for` over an array has this form. If codegen can'
 prove it, the index stands for every element, so:
 
 - Freeing the elements of a slice in a loop is reported as a double free if its length
-  isn't known. It is known for a slice of a whole array and for the first elements up to a
-  constant, like `items[0..2]`, also in functions that take such a slice. It isn't known
-  if the slice starts at another element, ends at a runtime index, or has a different
-  length on some path.
+  isn't known. It is known for a slice of a whole array, for `alloc` with a constant
+  length and for the first elements up to a constant, like `items[0..2]`, also in
+  functions that take such a slice. It isn't known if the slice starts at another element,
+  ends at a runtime index, or has a different length on some path.
 - `while (i < items.len)` over a slice is reported as a double free as well. Use `for`.
 - Writing to `items.len` makes the length unknown. If the pointer to `len` is kept, the
   slice is set again, and the length is then changed through the old pointer, CLR still
   uses the length from before, so a leak can be missed.
 - After pointer arithmetic that doesn't start at element 0, like `items[1..2]`, CLR can't
   tell the elements apart anymore. A loop that frees them is reported as a double free.
+  Freeing one of them without a loop counts as freeing all, so a leak of the others is
+  missed. The same can happen if the slice is only loaded in a loop with a single run.
 - A `while` loop with another start or step is reported as a double free as well.
 - In a `while` loop, a leak is missed if `continue` skips freeing the element. The same
   happens when a labeled block is left early, with or without a loop.
@@ -358,11 +360,16 @@ element and does not scale to large arrays or slices. This may cause some
 problems if Zig's stdlib (or user code) uses an array instead of a tuple.
 For example, Zig's stdlib generates stdout/stdin as a pair using an array.
 
-Arrays of 1 to 16 elements that hold pointers are the exception. Their elements
+Arrays of 1 to 16 elements that hold pointers are the exception, and so are heap slices
+from `alloc` with such a constant length. Their elements
 are tracked separately while they are accessed with constant indices, or with the
 counter of a loop that is run exactly (see "Counted Loops"). An index that is only
 known at runtime refers to all of them, so freeing through it counts as freeing
 every element. See `ARRAY_ELEMENTS_PROPOSAL.md`.
+
+Longer arrays of pointers, and heap slices with a runtime length, share one element. Filling
+one in a loop is reported as a leak. Freeing the elements after `realloc` or `dupe` of a
+slice of pointers is reported as an error too.
 
 ### Bounds Checking
 

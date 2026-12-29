@@ -1217,6 +1217,12 @@ pub fn setSliceLength(state: State, slice: usize, len: usize) void {
     tag.setLength(state.refinements, state.results[slice].refinement.?, len);
 }
 
+/// Record how many elements an allocated slice has. `call` returned it in an error union.
+pub fn setAllocatedLength(state: State, call_inst: usize, len: usize) void {
+    const result = state.refinements.at(state.results[call_inst].refinement.?).errorunion; // from the function type
+    tag.setLength(state.refinements, result.to, len);
+}
+
 /// Something other than a store of a whole slice can change the length of the slice that `pointer` points to.
 pub fn forgetSliceLength(state: State, pointer: tag.Src) void {
     const pointer_gid = switch (pointer) {
