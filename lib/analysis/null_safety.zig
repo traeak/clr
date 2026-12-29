@@ -735,7 +735,7 @@ pub const NullSafety = union(enum) {
     }
 
     pub fn array_elem_val(state: State, index: usize, params: tag.ArrayElemVal) !void {
-        if (params.index != .unknown and hasSeparateElements(state, params.base)) return;
+        if (params.index.resolve(state.refinements) != .unknown and hasSeparateElements(state, params.base)) return;
         forgetKnown(state.refinements, state.results[index].refinement.?);
     }
 

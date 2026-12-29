@@ -329,7 +329,17 @@ pub const Bitcast = struct {
                     });
                     state.results[index].refinement = opt_gid;
                 } else {
-                    state.results[index].refinement = try state.refinements.valueCopy(src_gid);
+                    const copy_gid = try state.refinements.valueCopy(src_gid);
+                    state.results[index].refinement = copy_gid;
+                    if (self.ty == .pointer) for (pointerInfos(state.refinements, copy_gid)) |*info| {
+                        switch (self.ty.pointer.to.*) {
+                            .array => |array_type| info.len = array_type.len,
+                            // A slice stays as long as it was
+                            else => |to| if (typeMultiplicity(to) != .region) {
+                                info.len = null;
+                            },
+                        }
+                    };
                 }
             },
             .interned => |interned| {
@@ -358,7 +368,8 @@ fn keepsElements(refinements: *Refinements, src_gid: Gid, ty: Type) bool {
     const fields = refinements.at(array_gid).@"struct".fields;
     if (fields.len == 0) return true;
     const element_type = switch (ty) {
-        .array => |array_type| if (array_type.len == fields.len) array_type.to.* else return false,
+        // The first elements, or all of them. An index counts from the same one.
+        .array => |array_type| if (array_type.len <= fields.len) array_type.to.* else return false,
         // A pointer to one item, e.g. `*anyopaque`. It has to be cast again before it is indexed.
         else => if (typeMultiplicity(ty) == .region) ty else return true,
     };
@@ -672,6 +683,10 @@ pub const Load = struct {
             // No pointer refinement - this is a bug, panic
             @panic("Load: pointer source has no refinement");
         };
+        if (try narrowTargets(state.refinements, effective_ptr_gid)) |targets| {
+            defer restoreTargets(state.refinements, effective_ptr_gid, targets);
+            return self.apply(state, index);
+        }
 
         // Follow pointer to get pointee
         const pointee_idx = switch (state.refinements.at(effective_ptr_gid).*) {
@@ -1328,6 +1343,7 @@ fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid)
                 // Share the same target
                 p.info.to = src_ref.pointer.info.to;
                 p.info.empty = src_ref.pointer.info.empty;
+                p.info.len = src_ref.pointer.info.len;
             } else if (src_ref.* == .pointer_union) {
                 retargetPointerSlot(refinements, dest_gid, src_gid);
             }
@@ -1514,10 +1530,7 @@ fn addPointerCandidates(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) v
             var candidate = pointer_info;
             candidate.multiplicity = multiplicity; // describes the slot, not the target
             if (isUnassignedTarget(refinements, candidate.to)) continue;
-            const known = for (members.items) |existing| {
-                if (std.meta.eql(existing, candidate)) break true;
-            } else false;
-            if (!known) members.append(allocator, candidate) catch @panic("out of memory");
+            addCandidate(allocator, &members, candidate) catch @panic("out of memory");
         }
     }
     if (members.items.len == 0) return; // neither was assigned
@@ -1558,6 +1571,10 @@ pub const Store = struct {
             try splat(.store, state, index, self);
             return;
         };
+        if (try narrowTargets(state.refinements, effective_ptr_gid)) |targets| {
+            defer restoreTargets(state.refinements, effective_ptr_gid, targets);
+            return self.apply(state, index);
+        }
         const ptr_ref = state.refinements.at(effective_ptr_gid);
         if (ptr_ref.* == .pointer_union) {
             // Scalar writes through a multipointer conceptually execute for every
@@ -1656,6 +1673,7 @@ pub const Store = struct {
                         p.info.raw_bytes = src.pointer.info.raw_bytes;
                         p.info.packed_field = src.pointer.info.packed_field;
                         p.info.empty = src.pointer.info.empty;
+                        p.info.len = src.pointer.info.len;
                     } else if (src.* == .pointer_union) {
                         retargetPointerSlot(state.refinements, pointee_gid, src_ref);
                     }
@@ -2040,6 +2058,12 @@ pub const Memset = struct {
     value: Src,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
+        // Only a part of the elements can be set
+        if (self.dest == .inst) if (state.results[self.dest.inst].refinement) |gid| {
+            for (pointerInfos(state.refinements, gid)) |info| {
+                if (longerArray(state.refinements, info)) |array_gid| collapseArray(state.refinements, array_gid);
+            }
+        };
         _ = try Inst.clobberInst(state.refinements, state.results, index, .void);
         try splat(.memset, state, index, self);
     }
@@ -2398,6 +2422,7 @@ pub const Slice = struct {
                     const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
                     errdefer state.refinements.list.allocator.free(members);
                     @memcpy(members, pointer_union.members);
+                    for (members) |*member| member.len = null; // the result has another length
                     _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer_union = .{
                         .analyte = try pointer_union.analyte.copy(state.refinements.list.allocator),
                         .members = members,
@@ -2552,12 +2577,15 @@ pub const UnionInit = struct {
 pub const ElementIndex = union(enum) {
     /// Known at compile time
     constant: usize,
-    /// The counter of this loop, which is run with `Inst.counted_loop`. Run 0 uses element 0.
+    /// The counter of this loop. Run 0 uses element 0. If the loop isn't run a fixed number of
+    /// times, because the length of a slice is unknown, this is the same as `unknown`.
     sweep: usize,
     unknown,
 
-    fn resolve(self: @This(), refinements: *const Refinements) ElementIndex {
-        return if (self == .sweep) .{ .constant = refinements.currentRun(self.sweep) } else self;
+    pub fn resolve(self: @This(), refinements: *const Refinements) ElementIndex {
+        if (self != .sweep) return self;
+        if (!refinements.isCounted(self.sweep)) return .unknown;
+        return .{ .constant = refinements.currentRun(self.sweep) };
     }
 
     /// The field for this element, if it can only be that one.
@@ -2725,6 +2753,7 @@ pub fn PtrArith(comptime instr: anytype) type {
                         const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
                         errdefer state.refinements.list.allocator.free(members);
                         @memcpy(members, pointer_union.members);
+                        for (members) |*member| member.len = null; // the result has another length
                         break :blk try state.refinements.appendEntity(.{ .pointer_union = .{
                             .analyte = try pointer_union.analyte.copy(state.refinements.list.allocator),
                             .members = members,
@@ -2764,6 +2793,7 @@ pub const ArrayToSlice = struct {
                 .pointer_union => |p| .{ .pointer_union = .{
                     .members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, p.members),
                 } },
+                // Codegen sets the length with `Inst.setSliceLength`
                 else => @panic("ArrayToSlice: expected pointer source"),
             };
             const new_ptr_gid = try state.refinements.appendEntity(new_ref);
@@ -2809,6 +2839,7 @@ pub const SlicePtr = struct {
                 const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
                 errdefer state.refinements.list.allocator.free(members);
                 @memcpy(members, pointer_union.members);
+                for (members) |*member| member.len = null; // the result has another length
                 _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer_union = .{
                     .analyte = try pointer_union.analyte.copy(state.refinements.list.allocator),
                     .members = members,
@@ -2852,7 +2883,11 @@ pub const PtrElemPtr = struct {
         for (bases) |info| {
             const array_gid = pointedToArray(state.refinements, info) orelse {
                 // All elements of this memory are the entity itself
-                try elements.append(allocator, if (base_refinement == .pointer) .{ .to = info.to, .raw_bytes = info.raw_bytes } else info);
+                try elements.append(allocator, if (base_refinement == .pointer) .{ .to = info.to, .raw_bytes = info.raw_bytes } else blk: {
+                    var element = info;
+                    element.len = null; // that of the slice
+                    break :blk element;
+                });
                 continue;
             };
             const array = state.refinements.at(array_gid).@"struct";
@@ -3995,6 +4030,68 @@ fn followBranchGids(
 /// Recursively merge a refinement and its nested refinements.
 /// Calls analysis merge functions at each node, then recurses into children.
 /// Everything the pointer value at gid may point at. Borrows from the table.
+/// Everything a pointer can point to, to change it. Empty if this isn't a pointer.
+fn pointerInfos(refinements: *Refinements, gid: Gid) []Refinement.PointerInfo {
+    return switch (refinements.at(gid).*) {
+        .pointer => |*p| (&p.info)[0..1],
+        .pointer_union => |p| p.members,
+        else => &.{}, // e.g. an integer cast to a pointer
+    };
+}
+
+/// Set the length of a slice, or of everything it can be. Null means unknown.
+pub fn setLength(refinements: *Refinements, gid: Gid, len: ?usize) void {
+    for (pointerInfos(refinements, gid)) |*info| info.len = len;
+}
+
+/// The array this points to, if it has more elements than the pointer covers.
+fn longerArray(refinements: *Refinements, info: Refinement.PointerInfo) ?Gid {
+    const len = info.len orelse return null; // not known to be shorter
+    const array_gid = pointedToArray(refinements, info) orelse return null; // has no separate elements
+    return if (len < refinements.at(array_gid).@"struct".fields.len) array_gid else null;
+}
+
+/// Let a pointer to the first elements of a longer array point to an array of only these, so a load
+/// or store of the whole value leaves the others alone. The elements are the same entities. Returns
+/// the original targets for `restoreTargets`, or null if there is no longer array.
+fn narrowTargets(refinements: *Refinements, pointer_gid: Gid) !?[]Gid {
+    for (pointerInfos(refinements, pointer_gid)) |info| {
+        if (longerArray(refinements, info) != null) break;
+    } else return null;
+
+    const allocator = refinements.list.allocator;
+    const targets = try allocator.alloc(Gid, pointerInfos(refinements, pointer_gid).len);
+    for (targets, 0..) |*target, i| {
+        const info = pointerInfos(refinements, pointer_gid)[i];
+        target.* = info.to;
+        const array_gid = longerArray(refinements, info) orelse continue; // all of it is meant
+        const array = refinements.at(array_gid).@"struct";
+        const part_gid = try refinements.appendEntity(.{ .@"struct" = .{
+            .multiplicity = array.multiplicity,
+            .analyte = try array.analyte.copy(allocator),
+            .fields = try allocator.dupe(Gid, array.fields[0..info.len.?]),
+            .type_id = array.type_id,
+            .is_array = true,
+        } });
+        pointerInfos(refinements, pointer_gid)[i].to = part_gid; // the table can have moved
+    }
+    return targets;
+}
+
+fn restoreTargets(refinements: *Refinements, pointer_gid: Gid, targets: []Gid) void {
+    const allocator = refinements.list.allocator;
+    for (pointerInfos(refinements, pointer_gid), targets) |*info, target| {
+        if (info.to == target) continue; // wasn't replaced
+        const part_gid = info.to;
+        info.to = target;
+        const part = refinements.at(part_gid).@"struct";
+        part.analyte.deinit(allocator);
+        allocator.free(part.fields);
+        refinements.at(part_gid).* = .void; // nothing refers to it anymore
+    }
+    allocator.free(targets);
+}
+
 fn pointerCandidates(refinements: *Refinements, gid: Gid) []const Refinement.PointerInfo {
     return switch (refinements.at(gid).*) {
         .pointer => |*p| (&p.info)[0..1],
@@ -4003,10 +4100,27 @@ fn pointerCandidates(refinements: *Refinements, gid: Gid) []const Refinement.Poi
     };
 }
 
+/// Add a possible value of a pointer unless it's known. Slices of the same memory with different
+/// lengths are one candidate, and its length is unknown.
+fn addCandidate(
+    allocator: std.mem.Allocator,
+    members: *std.ArrayListUnmanaged(Refinement.PointerInfo),
+    candidate: Refinement.PointerInfo,
+) !void {
+    for (members.items) |*existing| {
+        var other = candidate;
+        other.len = existing.len;
+        if (!std.meta.eql(existing.*, other)) continue;
+        if (existing.len != candidate.len) existing.len = null;
+        return;
+    }
+    try members.append(allocator, candidate);
+}
+
 fn samePointerTargets(lhs: []const Refinement.PointerInfo, rhs: []const Refinement.PointerInfo) bool {
     if (lhs.len != rhs.len) return false;
     for (lhs, rhs) |l, r| {
-        if (l.to != r.to) return false;
+        if (l.to != r.to or l.len != r.len) return false;
     }
     return true;
 }
@@ -4100,10 +4214,7 @@ fn mergeCandidates(
                 member.to = try Refinement.copyValuePreservingPointerTargets(candidate.to, branch.refinements, refinements, shared_len);
             }
             // Targets that predate the branches can be candidates of several of them.
-            const known = for (members.items) |existing| {
-                if (std.meta.eql(existing, member)) break true;
-            } else false;
-            if (!known) try members.append(allocator, member);
+            try addCandidate(allocator, &members, member);
         }
     }
 
@@ -4205,12 +4316,15 @@ fn mergeRefinementRecursive(
             var first_refinements: *Refinements = undefined; // set together with first_target
             var all_same = true;
             var all_empty = true;
+            var common_len: ?usize = null; // unless every path has the same length
             var member_count: usize = 0;
             for (branches, branch_gids) |branch_opt, gid_opt| {
                 const branch = branch_opt orelse continue;
                 const gid = gid_opt orelse continue;
                 const branch_ref = branch.refinements.at(gid).*;
                 if (branch_ref != .pointer) @panic("pointer merge branch did not contain a pointer");
+                if (member_count == 0) common_len = branch_ref.pointer.info.len;
+                if (common_len != branch_ref.pointer.info.len) common_len = null;
                 member_count += 1;
                 if (!branch_ref.pointer.info.empty) all_empty = false;
                 if (first_target) |target| {
@@ -4226,6 +4340,7 @@ fn mergeRefinementRecursive(
 
             if (member_count == 0) return;
             refinements.at(orig_gid).pointer.info.empty = all_empty;
+            refinements.at(orig_gid).pointer.info.len = common_len;
             if (all_same) {
                 const target = first_target.?;
                 if (target == p.info.to) {
@@ -6916,4 +7031,49 @@ test "storing an optional or error union survives table growth at any point" {
         try storeWithPadding(.optional, padding);
         try storeWithPadding(.errorunion, padding);
     }
+}
+
+test "candidates that differ only in length become one of unknown length" {
+    const allocator = std.testing.allocator;
+    var members: std.ArrayListUnmanaged(Refinement.PointerInfo) = .empty;
+    defer members.deinit(allocator);
+    try addCandidate(allocator, &members, .{ .to = 1, .len = 3 });
+    try addCandidate(allocator, &members, .{ .to = 1, .len = 3 });
+    try addCandidate(allocator, &members, .{ .to = 2, .len = 2 });
+    try std.testing.expectEqual(2, members.items.len);
+    try std.testing.expectEqual(3, members.items[0].len);
+    try addCandidate(allocator, &members, .{ .to = 1, .len = 1 });
+    try std.testing.expectEqual(2, members.items.len);
+    try std.testing.expectEqual(null, members.items[0].len);
+    // Once unknown, it stays unknown
+    try addCandidate(allocator, &members, .{ .to = 1, .len = 3 });
+    try std.testing.expectEqual(null, members.items[0].len);
+    try std.testing.expectEqual(2, members.items[1].len);
+}
+
+test "a pointer to the first elements of an array only covers these for a moment" {
+    const allocator = std.testing.allocator;
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const first = try refinements.appendEntity(.{ .scalar = .{} });
+    const second = try refinements.appendEntity(.{ .scalar = .{} });
+    const array_gid = try refinements.appendEntity(.{ .@"struct" = .{
+        .fields = try allocator.dupe(Gid, &.{ first, second }),
+        .is_array = true,
+        .multiplicity = .region,
+        .type_id = 0,
+    } });
+    const pointer_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid, .len = 1 } } });
+
+    const targets = (try narrowTargets(&refinements, pointer_gid)).?;
+    const part = refinements.at(refinements.at(pointer_gid).pointer.info.to).@"struct";
+    try std.testing.expectEqualSlices(Gid, &.{first}, part.fields);
+    restoreTargets(&refinements, pointer_gid, targets);
+    try std.testing.expectEqual(array_gid, refinements.at(pointer_gid).pointer.info.to);
+    try std.testing.expectEqual(2, refinements.at(array_gid).@"struct".fields.len);
+
+    setLength(&refinements, pointer_gid, 2);
+    try std.testing.expectEqual(null, try narrowTargets(&refinements, pointer_gid));
+    setLength(&refinements, pointer_gid, null);
+    try std.testing.expectEqual(null, try narrowTargets(&refinements, pointer_gid));
 }

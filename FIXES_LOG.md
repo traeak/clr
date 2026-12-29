@@ -1024,6 +1024,36 @@ rules out null. C pointers and `allowzero` pointers stay a bitcast.
 
 ---
 
+## Fix: Know the length of slices of short pointer arrays
+
+**Date:** 2026-12-28
+
+**Symptom:** `for (items) |item| allocator.destroy(item);` was reported as a double free
+if `items` is a slice, for example the parameter of a function. Loading or storing a part
+of an array by value (`items[0..1].*`) crashed the analyzer.
+
+**Root Cause:** The number of runs has to be known to run a loop exactly, and nothing
+recorded the length of a slice. A pointer to a part of an array pointed to the whole
+array, so both sides of a load or store had different numbers of elements.
+
+**The Fix:** `PointerInfo.len` is the number of elements of a slice, or null if it is
+unknown. Codegen sets it for a slice of a whole array (`Inst.setSliceLength`), and a cast
+to a pointer to a shorter array sets it too. Everything that makes a slice of another
+length resets it, and so do merges of paths with different lengths and anything that can
+write to `slice.len` (`Inst.forgetSliceLength`). `Inst.slice_loop` counts the runs with it,
+or works like `Inst.loop` if it is unknown or the elements share an entity. Loads and
+stores of a part of an array only see its elements (`narrowTargets`).
+
+**Unit Tests:** `Inst.test.a loop over a slice is counted if the length is known`,
+`Inst.test.a loop over a slice isn't counted if the elements share an entity`,
+`tag.test.candidates that differ only in length become one of unknown length`,
+`tag.test.a pointer to the first elements of an array only covers these for a moment`,
+`src/counted_loops_test.zig`
+
+**Integration Tests:** `test/integration/array_elements.bats`, "Slices of tracked arrays"
+
+---
+
 ## Fix: Run loops over short pointer arrays exactly
 
 **Date:** 2026-12-28

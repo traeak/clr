@@ -318,6 +318,20 @@ pub fn cond_br(
     return runCondBr(state, index, true_fn, false_fn, null);
 }
 
+/// The check for another run in a `slice_loop`.
+pub fn slice_cond_br(
+    state: State,
+    comptime index: usize,
+    comptime loop_index: usize,
+    comptime block_index: usize,
+    comptime slice: usize,
+    comptime true_fn: fn (State) anyerror!void,
+    comptime false_fn: fn (State) anyerror!void,
+) !void {
+    if (!state.refinements.isCounted(loop_index)) return runCondBr(state, index, true_fn, false_fn, null);
+    return counted_cond_br(state, index, loop_index, block_index, runsOver(state, slice).?, true_fn, false_fn);
+}
+
 /// The `cond_br` that decides whether a counted loop does another run. Unlike for other conditions,
 /// it is known which branch runs.
 pub fn counted_cond_br(
@@ -325,7 +339,7 @@ pub fn counted_cond_br(
     comptime index: usize,
     comptime loop_index: usize,
     comptime block_index: usize,
-    comptime runs: usize,
+    runs: usize,
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
@@ -1144,6 +1158,70 @@ pub fn counted_loop(
     return runLoop(state, index, body_fn, runs);
 }
 
+/// A loop over the elements of a slice. It is a counted loop if the slice has a known length.
+pub fn slice_loop(
+    state: State,
+    comptime index: usize,
+    comptime slice: usize,
+    comptime body_fn: fn (State) anyerror!void,
+) !void {
+    // A single run would count as one over all elements if they share an entity
+    return runLoop(state, index, body_fn, if (hasMergedElements(state, slice)) null else runsOver(state, slice));
+}
+
+/// Longer loops aren't run exactly. No array with more elements is tracked element by element.
+const max_counted_runs = 16;
+
+/// The length of a slice, if it is known and small enough for a counted loop.
+fn runsOver(state: State, slice: usize) ?usize {
+    const members: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(state.results[slice].refinement.?).*) {
+        .pointer => |*p| (&p.info)[0..1],
+        .pointer_union => |p| p.members,
+        else => return null, // e.g. an integer cast to a pointer, which has no length
+    };
+    if (members.len == 0) return null; // nothing is known about it
+    const first: ?usize = if (members[0].empty) 0 else members[0].len;
+    for (members[1..]) |member| {
+        if ((if (member.empty) 0 else member.len) != first) return null; // depends on the path
+    }
+    const len = first orelse return null; // unknown
+    return if (len <= max_counted_runs) len else null;
+}
+
+/// Whether a slice can refer to an array whose elements CLR can't tell apart.
+fn hasMergedElements(state: State, slice: usize) bool {
+    const members: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(state.results[slice].refinement.?).*) {
+        .pointer => |*p| (&p.info)[0..1],
+        .pointer_union => |p| p.members,
+        else => return false, // refers to nothing
+    };
+    for (members) |member| {
+        const target = state.refinements.at(member.to);
+        if (target.* != .@"struct") continue; // not an array with separate elements to begin with
+        if (target.@"struct".is_array and !target.@"struct".hasSeparateElements()) return true;
+    }
+    return false;
+}
+
+/// Record how many elements a slice has.
+pub fn setSliceLength(state: State, slice: usize, len: usize) void {
+    tag.setLength(state.refinements, state.results[slice].refinement.?, len);
+}
+
+/// Something other than a store of a whole slice can change the length of the slice that `pointer` points to.
+pub fn forgetSliceLength(state: State, pointer: tag.Src) void {
+    const pointer_gid = switch (pointer) {
+        .inst => |inst| state.results[inst].refinement.?,
+        .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse return, // a constant
+        .fnptr => return, // not a slice
+    };
+    switch (state.refinements.at(pointer_gid).*) {
+        .pointer => |p| tag.setLength(state.refinements, p.info.to, null),
+        .pointer_union => |p| for (p.members) |member| tag.setLength(state.refinements, member.to, null),
+        else => {}, // e.g. an integer cast to a pointer, which refers to nothing
+    }
+}
+
 /// `runs` is null unless the number of runs is known.
 fn runLoop(
     state: State,
@@ -1899,4 +1977,80 @@ test "a counted loop uses one element per run and exits after the last" {
     try std.testing.expectEqual(2, runs_seen);
     try std.testing.expectEqual(1, exits_seen);
     try std.testing.expectEqual(0, refinements.counted_runs.items.len);
+}
+
+fn sliceLoopBody(state: State) anyerror!void {
+    try Inst.apply(state, 5, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.slice_cond_br(state, 6, 1, 5, 2, sliceBodyRuns, sliceBodyExits);
+    try Inst.apply(state, 7, .{ .repeat = .{ .loop_inst = 1 } });
+}
+
+fn sliceBodyRuns(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = true, .condition_idx = null } });
+    try Inst.apply(state, 3, .{ .br = .{ .block = 5, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+    runs_seen += 1;
+    if (state.refinements.isCounted(1)) counted_seen += 1;
+}
+
+fn sliceBodyExits(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = null } });
+    try Inst.apply(state, 3, .{ .br = .{ .block = 0, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+    exits_seen += 1;
+}
+
+var counted_seen: usize = 0;
+
+test "a loop over a slice is counted if the length is known" {
+    const allocator = std.testing.allocator;
+    for ([_]?usize{ 0, 1, 3, 17, null }) |len| {
+        var buf: [1024]u8 = undefined;
+        var discarding = std.Io.Writer.Discarding.init(&buf);
+        var ctx = Context.init(allocator, &discarding.writer);
+        defer ctx.deinit();
+        var refinements = Refinements.init(allocator);
+        defer refinements.deinit();
+        const results = try make_results_list(allocator, 8);
+        defer clear_results_list(results, allocator);
+        const element = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region } });
+        results[2].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = element, .len = len } } });
+        tag.splatInit(&refinements, element, &ctx, .defined);
+        tag.splatInit(&refinements, results[2].refinement.?, &ctx, .defined);
+
+        const state = testState(&ctx, results, &refinements);
+        runs_seen = 0;
+        exits_seen = 0;
+        counted_seen = 0;
+        try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+        try Inst.slice_loop(state, 1, 2, sliceLoopBody);
+        const is_counted = len != null and len.? <= 16;
+        try std.testing.expectEqual(if (is_counted) len.? else 0, counted_seen);
+        if (is_counted) try std.testing.expectEqual(1, exits_seen) else try std.testing.expect(runs_seen > 0);
+        try std.testing.expectEqual(0, refinements.counted_runs.items.len);
+    }
+}
+
+test "a loop over a slice isn't counted if the elements share an entity" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 8);
+    defer clear_results_list(results, allocator);
+    const element = try refinements.appendEntity(.{ .scalar = .{} });
+    const fields = try allocator.dupe(Gid, &.{ element, element });
+    const array_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .is_array = true, .multiplicity = .region, .type_id = 0 } });
+    results[2].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid, .len = 1 } } });
+    tag.splatInit(&refinements, array_gid, &ctx, .defined);
+    tag.splatInit(&refinements, results[2].refinement.?, &ctx, .defined);
+
+    runs_seen = 0;
+    counted_seen = 0;
+    const state = testState(&ctx, results, &refinements);
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.slice_loop(state, 1, 2, sliceLoopBody);
+    try std.testing.expect(runs_seen > 0);
+    try std.testing.expectEqual(0, counted_seen);
 }

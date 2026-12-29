@@ -101,6 +101,9 @@ pub const Refinement = union(enum) {
         /// This is a constant slice without elements, or derived from one. There is no memory
         /// behind it, so an allocator accepts it. False if the length is unknown.
         empty: bool = false,
+        /// For a slice or a pointer to an array: the number of elements, or null if it's unknown.
+        /// `to` can have more elements than this, but the first one is always the same.
+        len: ?usize = null,
     };
 
     pub const Pointer = struct {
@@ -341,6 +344,7 @@ pub const Refinement = union(enum) {
             dst_data.info.packed_field = src_data.info.packed_field;
             dst_data.info.raw_bytes = src_data.info.raw_bytes;
             dst_data.info.empty = src_data.info.empty;
+            dst_data.info.len = src_data.info.len;
         }
         const dst_to = if (ref_tag == .pointer) dst_data.info.to else dst_data.to;
         const src_to = if (ref_tag == .pointer) src_data.info.to else src_data.to;
@@ -591,6 +595,7 @@ pub const Refinement = union(enum) {
                         .packed_field = p.info.packed_field,
                         .raw_bytes = p.info.raw_bytes,
                         .empty = p.info.empty,
+                        .len = p.info.len,
                     },
                 } });
             },
@@ -696,6 +701,7 @@ pub const Refinement = union(enum) {
                     .packed_field = src_data.info.packed_field,
                     .raw_bytes = src_data.info.raw_bytes,
                     .empty = src_data.info.empty,
+                    .len = src_data.info.len,
                 },
             } }
         else
@@ -930,6 +936,12 @@ pub const CountedRun = struct {
     /// From 0
     run: usize,
 };
+
+/// Whether this function is running the loop a fixed number of times.
+pub fn isCounted(self: *const Refinements, loop: usize) bool {
+    for (self.counted_runs.items) |counted| if (counted.loop == loop) return true;
+    return false;
+}
 
 /// The current run of a loop. It has to be one that this function is running with `Inst.counted_loop`.
 pub fn currentRun(self: *const Refinements, loop: usize) usize {
@@ -1531,7 +1543,13 @@ fn hashCandidate(self: *Refinements, member: Refinement.PointerInfo) u64 {
     hasher.update(&.{@intFromEnum(member.multiplicity)});
     if (member.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
     hasher.update(&.{@intFromBool(member.empty)});
+    hashLength(member.len, &hasher);
     return hasher.final();
+}
+
+fn hashLength(len: ?usize, hasher: *std.hash.Wyhash) void {
+    const value: usize = len orelse std.math.maxInt(usize); // no array is that long
+    hasher.update(std.mem.asBytes(&value));
 }
 
 fn hashEntry(self: *Refinements, entry: Refinement.HashMapRef.Entry) u64 {
@@ -1564,6 +1582,7 @@ fn hashRefinement(ref: Refinement) u64 {
             hashAnalyte(p.analyte, &hasher);
             if (p.info.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
             hasher.update(&.{@intFromBool(p.info.empty)});
+            hashLength(p.info.len, &hasher);
         },
         .pointer_union => |p| {
             hashAnalyte(p.analyte, &hasher);

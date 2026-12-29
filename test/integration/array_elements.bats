@@ -568,6 +568,17 @@ load test_helper
     [[ "$output" =~ "fill_argument_never_freed.zig:16:8)" ]]
 }
 
+@test "detects a leak when a function frees a part of an array through a slice" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_of_first_in_function.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_of_first_in_function.main" ]]
+    [[ "$output" =~ "slice_of_first_in_function.zig:17:4)" ]]
+    [[ "$output" =~ "allocated in slice_of_first_in_function.create" ]]
+    [[ "$output" =~ "slice_of_first_in_function.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_of_first_in_function.main" ]]
+    [[ "$output" =~ "slice_of_first_in_function.zig:15:43)" ]]
+}
+
 # These programs leak. The loops aren't proven to use each element once, so an index stands for
 # every element, and CLR reports the second run as a double free instead.
 
@@ -582,23 +593,6 @@ load test_helper
     [[ "$output" =~ "slice_of_first.zig:5:36)" ]]
     [[ "$output" =~ "called from slice_of_first.main" ]]
     [[ "$output" =~ "slice_of_first.zig:11:32)" ]]
-}
-
-@test "reports an error when a function frees a part of an array through a slice" {
-    run compile_and_run "$TEST_CASES/array_elements/loops/slice_of_first_in_function.zig"
-    [ "$status" -ne 0 ]
-    [[ "$output" =~ "double free in slice_of_first_in_function.destroyAll" ]]
-    [[ "$output" =~ "slice_of_first_in_function.zig:11:40)" ]]
-    [[ "$output" =~ "called from slice_of_first_in_function.main" ]]
-    [[ "$output" =~ "slice_of_first_in_function.zig:16:14)" ]]
-    [[ "$output" =~ "'item' previously freed in slice_of_first_in_function.destroyAll" ]]
-    [[ "$output" =~ "slice_of_first_in_function.zig:11:40)" ]]
-    [[ "$output" =~ "called from slice_of_first_in_function.main" ]]
-    [[ "$output" =~ "slice_of_first_in_function.zig:16:14)" ]]
-    [[ "$output" =~ "originally allocated in slice_of_first_in_function.create" ]]
-    [[ "$output" =~ "slice_of_first_in_function.zig:5:36)" ]]
-    [[ "$output" =~ "called from slice_of_first_in_function.main" ]]
-    [[ "$output" =~ "slice_of_first_in_function.zig:15:32)" ]]
 }
 
 @test "reports an error when a loop frees the elements of a shortened slice" {
@@ -664,4 +658,216 @@ load test_helper
     [[ "$output" =~ "counter_changed_by_function.zig:5:36)" ]]
     [[ "$output" =~ "called from counter_changed_by_function.main" ]]
     [[ "$output" =~ "counter_changed_by_function.zig:15:32)" ]]
+}
+
+# Slices of tracked arrays
+
+@test "no error when a function frees the elements of an array through a slice" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_argument.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop frees the elements of a local slice" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_local.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function checks the length of a slice before freeing the elements" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_length_checked.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a method frees the elements of a slice in a struct" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_in_struct.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when functions fill and free an array through slices" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_filled_by_function.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function frees a part of an array and the rest is freed after it" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_rest_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop reads a slice of one of two arrays" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_either_array.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function gets an empty part of an array" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_empty.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when two slices of different lengths are swapped" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_swapped.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when the first element of an array is loaded as an array" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/part_loaded.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free when a function frees the elements of a slice twice" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in slice_freed_twice.destroyAll" ]]
+    [[ "$output" =~ "slice_freed_twice.zig:11:40)" ]]
+    [[ "$output" =~ "called from slice_freed_twice.main" ]]
+    [[ "$output" =~ "slice_freed_twice.zig:17:14)" ]]
+    [[ "$output" =~ "'item' previously freed in slice_freed_twice.destroyAll" ]]
+    [[ "$output" =~ "slice_freed_twice.zig:11:40)" ]]
+    [[ "$output" =~ "called from slice_freed_twice.main" ]]
+    [[ "$output" =~ "slice_freed_twice.zig:16:14)" ]]
+    [[ "$output" =~ "originally allocated in slice_freed_twice.create" ]]
+    [[ "$output" =~ "slice_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_freed_twice.main" ]]
+    [[ "$output" =~ "slice_freed_twice.zig:15:32)" ]]
+}
+
+@test "detects double free when two elements of a slice are the same pointer" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_same_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in slice_same_pointer.destroyAll" ]]
+    [[ "$output" =~ "slice_same_pointer.zig:11:40)" ]]
+    [[ "$output" =~ "called from slice_same_pointer.main" ]]
+    [[ "$output" =~ "slice_same_pointer.zig:17:14)" ]]
+    [[ "$output" =~ "'item' previously freed in slice_same_pointer.destroyAll" ]]
+    [[ "$output" =~ "slice_same_pointer.zig:11:40)" ]]
+    [[ "$output" =~ "called from slice_same_pointer.main" ]]
+    [[ "$output" =~ "slice_same_pointer.zig:17:14)" ]]
+    [[ "$output" =~ "originally allocated in slice_same_pointer.create" ]]
+    [[ "$output" =~ "slice_same_pointer.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_same_pointer.main" ]]
+    [[ "$output" =~ "slice_same_pointer.zig:15:26)" ]]
+}
+
+@test "detects use after free when a function freed the elements of a slice" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_use_after_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in slice_use_after_free.main" ]]
+    [[ "$output" =~ "slice_use_after_free.zig:17:16)" ]]
+    [[ "$output" =~ "'item' freed in slice_use_after_free.destroyAll" ]]
+    [[ "$output" =~ "slice_use_after_free.zig:11:40)" ]]
+    [[ "$output" =~ "called from slice_use_after_free.main" ]]
+    [[ "$output" =~ "slice_use_after_free.zig:16:14)" ]]
+    [[ "$output" =~ "allocated in slice_use_after_free.create" ]]
+    [[ "$output" =~ "slice_use_after_free.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_use_after_free.main" ]]
+    [[ "$output" =~ "slice_use_after_free.zig:15:43)" ]]
+}
+
+@test "detects a leak when a function frees only the first elements of an array" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_part_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_part_leak.main" ]]
+    [[ "$output" =~ "slice_part_leak.zig:17:4)" ]]
+    [[ "$output" =~ "allocated in slice_part_leak.create" ]]
+    [[ "$output" =~ "slice_part_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_part_leak.main" ]]
+    [[ "$output" =~ "slice_part_leak.zig:15:54)" ]]
+}
+
+@test "detects a leak when a loop frees only the first elements of an array" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_part_leak_in_place.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_part_leak_in_place.main" ]]
+    [[ "$output" =~ "slice_part_leak_in_place.zig:13:4)" ]]
+    [[ "$output" =~ "allocated in slice_part_leak_in_place.create" ]]
+    [[ "$output" =~ "slice_part_leak_in_place.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_part_leak_in_place.main" ]]
+    [[ "$output" =~ "slice_part_leak_in_place.zig:11:54)" ]]
+}
+
+@test "detects a leak when a function stops freeing the elements of a slice" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_break_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_break_leak.main" ]]
+    [[ "$output" =~ "slice_break_leak.zig:26:4)" ]]
+    [[ "$output" =~ "allocated in slice_break_leak.create" ]]
+    [[ "$output" =~ "slice_break_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_break_leak.main" ]]
+    [[ "$output" =~ "slice_break_leak.zig:24:32)" ]]
+}
+
+@test "detects a leak when a function shortens the slice in a struct" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_shortened_by_function.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_shortened_by_function.main" ]]
+    [[ "$output" =~ "slice_shortened_by_function.zig:17:4)" ]]
+    [[ "$output" =~ "allocated in slice_shortened_by_function.create" ]]
+    [[ "$output" =~ "slice_shortened_by_function.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_shortened_by_function.main" ]]
+    [[ "$output" =~ "slice_shortened_by_function.zig:13:41)" ]]
+}
+
+@test "detects a leak when only the loaded part of an array is freed" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/part_loaded_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in part_loaded_leak.main" ]]
+    [[ "$output" =~ "part_loaded_leak.zig:14:4)" ]]
+    [[ "$output" =~ "allocated in part_loaded_leak.create" ]]
+    [[ "$output" =~ "part_loaded_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_loaded_leak.main" ]]
+    [[ "$output" =~ "part_loaded_leak.zig:11:54)" ]]
+}
+
+@test "detects double free of an element that was loaded as part of an array" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/part_loaded_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in part_loaded_freed_twice.main" ]]
+    [[ "$output" =~ "part_loaded_freed_twice.zig:14:40)" ]]
+    [[ "$output" =~ "previously freed in part_loaded_freed_twice.main" ]]
+    [[ "$output" =~ "part_loaded_freed_twice.zig:13:21)" ]]
+    [[ "$output" =~ "originally allocated in part_loaded_freed_twice.create" ]]
+    [[ "$output" =~ "part_loaded_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_loaded_freed_twice.main" ]]
+    [[ "$output" =~ "part_loaded_freed_twice.zig:11:32)" ]]
+}
+
+@test "detects a leak when a store to a part of an array overwrites an element" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/part_stored_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in part_stored_leak.main" ]]
+    [[ "$output" =~ "part_stored_leak.zig:12:28)" ]]
+    [[ "$output" =~ "allocated in part_stored_leak.create" ]]
+    [[ "$output" =~ "part_stored_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from part_stored_leak.main" ]]
+    [[ "$output" =~ "part_stored_leak.zig:11:30)" ]]
+}
+
+# These two programs leak, but the elements to free aren't known, so CLR reports a double free.
+
+@test "reports an error when the length of a slice depends on a branch" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_length_from_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in slice_length_from_branch.main" ]]
+    [[ "$output" =~ "slice_length_from_branch.zig:20:40)" ]]
+    [[ "$output" =~ "'item' previously freed in slice_length_from_branch.main" ]]
+    [[ "$output" =~ "slice_length_from_branch.zig:20:40)" ]]
+    [[ "$output" =~ "originally allocated in slice_length_from_branch.create" ]]
+    [[ "$output" =~ "slice_length_from_branch.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_length_from_branch.main" ]]
+    [[ "$output" =~ "slice_length_from_branch.zig:17:30)" ]]
+}
+
+@test "reports an error when a function frees only the middle element of an array" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/slice_middle.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in slice_middle.destroyAll" ]]
+    [[ "$output" =~ "slice_middle.zig:11:40)" ]]
+    [[ "$output" =~ "called from slice_middle.main" ]]
+    [[ "$output" =~ "slice_middle.zig:16:14)" ]]
+    [[ "$output" =~ "'item' previously freed in slice_middle.destroyAll" ]]
+    [[ "$output" =~ "slice_middle.zig:11:40)" ]]
+    [[ "$output" =~ "called from slice_middle.main" ]]
+    [[ "$output" =~ "slice_middle.zig:16:14)" ]]
+    [[ "$output" =~ "originally allocated in slice_middle.create" ]]
+    [[ "$output" =~ "slice_middle.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_middle.main" ]]
+    [[ "$output" =~ "slice_middle.zig:15:32)" ]]
 }

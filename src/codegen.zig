@@ -1229,9 +1229,39 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
                 else => altName(tag),
             };
             const result = clr_allocator.allocPrint(info.arena, "    try Inst.apply(state, {d}, .{{ .{s} = {s} }});\n", .{ inst_index, name, tag_payload }, null);
-            break :blk result;
+            const length_line = sliceLengthLine(info, tag, datum, inst_index) orelse break :blk result;
+            break :blk clr_allocator.allocPrint(info.arena, "{s}{s}", .{ result, length_line }, null);
         },
     };
+}
+
+/// What an instruction tells about the length of a slice of pointers. Loops over it depend on that.
+fn sliceLengthLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize) ?[]const u8 {
+    switch (tag) {
+        .array_to_slice => {
+            const array = datum.ty_op.operand;
+            if (array.toIndex() == null or !holdsPointers(info, array)) return null;
+            return clr_allocator.allocPrint(info.arena, "    Inst.setSliceLength(state, {d}, {d});\n", .{ inst_index, elementType(info, array).?.len }, null);
+        },
+        .ptr_slice_len_ptr => {
+            if (isOnlyLoaded(info, inst_index)) return null;
+            return clr_allocator.allocPrint(info.arena, "    Inst.forgetSliceLength(state, {s});\n", .{srcString(info, datum.ty_op.operand)}, null);
+        },
+        else => return null,
+    }
+}
+
+/// Whether nothing can be written through this pointer, because it is used for loads only.
+fn isOnlyLoaded(info: *const FnInfo, pointer: usize) bool {
+    const raw: u32 = @intFromEnum(@as(Air.Inst.Index, @enumFromInt(pointer)).toRef());
+    // A number that only looks like the reference makes this give up, which is safe
+    if (std.mem.indexOfScalar(u32, info.extra, raw) != null) return false;
+    for (info.tags, info.data) |tag, *datum| {
+        if (tag == .load) continue;
+        const words: *const [@sizeOf(Data) / 4]u32 = @ptrCast(@alignCast(datum));
+        if (std.mem.indexOfScalar(u32, words, raw) != null) return false;
+    }
+    return true;
 }
 
 /// Generate payload for .arg tag.
@@ -5053,10 +5083,14 @@ fn generateOneFunction(
 fn generateCondBrLine(info: *const FnInfo, cond_br_idx: u32, func_index: u32) []const u8 {
     const arena = info.arena;
     if (info.counted.byCondBr(cond_br_idx)) |counted| {
+        const name, const runs = switch (counted.runs) {
+            .constant => |n| .{ "counted_cond_br", n },
+            .slice => |inst| .{ "slice_cond_br", inst },
+        };
         return clr_allocator.allocPrint(arena,
-            \\    try Inst.counted_cond_br(state, {d}, {d}, {d}, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d});
+            \\    try Inst.{s}(state, {d}, {d}, {d}, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d});
             \\
-        , .{ cond_br_idx, counted.loop, counted.block, counted.runs, func_index, cond_br_idx, func_index, cond_br_idx }, null);
+        , .{ name, cond_br_idx, counted.loop, counted.block, runs, func_index, cond_br_idx, func_index, cond_br_idx }, null);
     }
     return clr_allocator.allocPrint(arena,
         \\    try Inst.cond_br(state, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d});
@@ -5114,10 +5148,14 @@ fn generateDotQCondBrLine(arena: std.mem.Allocator, cond_br_idx: u32, condition_
 fn generateLoopLine(info: *const FnInfo, loop_idx: u32, func_index: u32) []const u8 {
     const arena = info.arena;
     if (info.counted.byLoop(loop_idx)) |counted| {
+        const name, const runs = switch (counted.runs) {
+            .constant => |n| .{ "counted_loop", n },
+            .slice => |inst| .{ "slice_loop", inst },
+        };
         return clr_allocator.allocPrint(arena,
-            \\    try Inst.counted_loop(state, {d}, {d}, fn_{d}_loop_body_{d});
+            \\    try Inst.{s}(state, {d}, {d}, fn_{d}_loop_body_{d});
             \\
-        , .{ loop_idx, counted.runs, func_index, loop_idx }, null);
+        , .{ name, loop_idx, runs, func_index, loop_idx }, null);
     }
     return clr_allocator.allocPrint(arena,
         \\    try Inst.loop(state, {d}, fn_{d}_loop_body_{d});

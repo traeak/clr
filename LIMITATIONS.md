@@ -96,9 +96,17 @@ raised by 1 at the end of every run, be changed nowhere else, and be compared wi
 constant of at most 16. Every `for` over an array has this form. If codegen can't
 prove it, the index stands for every element, so:
 
-- Freeing the elements of a slice in a loop is reported as a double free, also if the
-  slice covers the whole array or has a constant length. A function that frees the
-  elements can take a pointer to the array instead.
+- Freeing the elements of a slice in a loop is reported as a double free if its length
+  isn't known. It is known for a slice of a whole array and for the first elements up to a
+  constant, like `items[0..2]`, also in functions that take such a slice. It isn't known
+  if the slice starts at another element, ends at a runtime index, or has a different
+  length on some path.
+- `while (i < items.len)` over a slice is reported as a double free as well. Use `for`.
+- Writing to `items.len` makes the length unknown. If the pointer to `len` is kept, the
+  slice is set again, and the length is then changed through the old pointer, CLR still
+  uses the length from before, so a leak can be missed.
+- A `for` loop directly over one middle element, like `items[1..2]`, counts as using every
+  element, so a leak of the others is missed.
 - A `while` loop with another start or step is reported as a double free as well.
 - In a `while` loop, a leak is missed if `continue` skips freeing the element. The same
   happens when a labeled block is left early, with or without a loop.

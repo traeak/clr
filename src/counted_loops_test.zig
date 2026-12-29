@@ -92,10 +92,28 @@ test "a for loop over an array is counted" {
     const program: ForLoop = .{};
     const result = program.find(arena.allocator());
     try std.testing.expectEqual(1, result.loops.items.len);
-    try std.testing.expectEqual(counted_loops.CountedLoop{ .loop = 3, .block = 5, .cond_br = 10, .runs = 3 }, result.loops.items[0]);
+    try std.testing.expectEqual(counted_loops.CountedLoop{ .loop = 3, .block = 5, .cond_br = 10, .runs = .{ .constant = 3 } }, result.loops.items[0]);
     try std.testing.expectEqual(counted_loops.Counter{ .run_of = 3 }, result.counters.get(4).?);
     // After the loop, the counter isn't the number of a run
     try std.testing.expectEqual(null, result.counters.get(14));
+}
+
+test "a loop is counted by the length of a slice that is taken before it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var program: ForLoop = .{};
+    program.data[6].bin_op.rhs = inst(14);
+    program.tags[14] = .slice_len;
+    program.data[14].ty_op.operand = inst(20);
+    const result = program.find(arena.allocator());
+    try std.testing.expectEqual(1, result.loops.items.len);
+    try std.testing.expectEqual(counted_loops.Runs{ .slice = 20 }, result.loops.items[0].runs);
+
+    program = .{};
+    program.data[6].bin_op.rhs = inst(7);
+    program.tags[7] = .slice_len; // in the loop, so it can change
+    program.data[7] = .{ .ty_op = .{ .ty = no_type, .operand = inst(20) } };
+    try program.expectUncounted();
 }
 
 test "a loop isn't counted if the counter doesn't take every value once" {

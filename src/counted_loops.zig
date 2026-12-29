@@ -19,7 +19,13 @@ pub const CountedLoop = struct {
     block: u32,
     /// Decides between another run (true) and the exit
     cond_br: u32,
-    runs: u32,
+    runs: Runs,
+};
+
+pub const Runs = union(enum) {
+    constant: u32,
+    /// As many as this slice has elements. Its length can still turn out to be unknown.
+    slice: u32,
 };
 
 /// The value of an integer variable where it is loaded.
@@ -144,8 +150,10 @@ fn Finder(comptime Constants: type) type {
                 const condition = (self.data[cond_br].pl_op.operand.toIndex() orelse continue);
                 if (self.tags[@intFromEnum(condition)] != .cmp_lt) continue;
                 const compared = self.data[@intFromEnum(condition)].bin_op;
-                const runs = self.constants.get(compared.rhs) orelse return;
-                if (runs == 0 or runs > max_runs) return;
+                const runs: Runs = if (self.constants.get(compared.rhs)) |constant| blk: {
+                    if (constant == 0 or constant > max_runs) return;
+                    break :blk .{ .constant = @intCast(constant) };
+                } else .{ .slice = self.measuredSlice(compared.rhs, body) orelse return };
                 const variable = self.loadedVariable(compared.lhs, body) orelse return;
                 const uses = self.usesOf(variable) orelse return;
 
@@ -165,7 +173,7 @@ fn Finder(comptime Constants: type) type {
                 if (!self.isIncrement(self.data[step].bin_op.rhs, variable, body)) return;
                 if (self.constants.get(self.data[start].bin_op.rhs) != 0 or !self.runsBeforeLoop(start)) return;
 
-                self.result.loops.append(self.arena, .{ .loop = loop, .block = block, .cond_br = cond_br, .runs = @intCast(runs) }) catch @panic("out of memory");
+                self.result.loops.append(self.arena, .{ .loop = loop, .block = block, .cond_br = cond_br, .runs = runs }) catch @panic("out of memory");
                 for (uses.loads.items) |load| {
                     // The step is the last thing a run does, so every load in the loop comes before it
                     if (!self.contains(body, load)) continue;
@@ -173,6 +181,13 @@ fn Finder(comptime Constants: type) type {
                 }
                 return;
             }
+        }
+
+        /// The slice whose length this is, if it is taken before the loop with this body.
+        fn measuredSlice(self: *Self, ref: Ref, body: []const u32) ?u32 {
+            const length = strip(self.tags, self.data, ref) orelse return null;
+            if (self.tags[length] != .slice_len or self.contains(body, length)) return null;
+            return @intFromEnum(self.data[length].ty_op.operand.toIndex() orelse return null);
         }
 
         const Uses = struct {

@@ -1459,6 +1459,7 @@ pub const UndefinedSafety = union(enum) {
                                 if (refinements.at(global_gid).* == .pointer) {
                                     const global_ptr = refinements.at(global_gid).pointer;
                                     p.info.to = global_ptr.info.to;
+                                    p.info.len = global_ptr.info.len;
                                     p.analyte.undefined_safety = .{ .defined = {} };
                                 } else {
                                     p.analyte.undefined_safety = .{ .defined = {} };

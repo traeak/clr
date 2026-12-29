@@ -2,8 +2,7 @@
 
 ## Status
 
-Steps 1 and 2 are implemented, and step 3 for loops with a constant length. All four type changes are
-approved and made. Step 4 is open. The tables below show the state before step 2.
+Steps 1 to 3 are implemented. All four type changes are approved and made. Step 4 is open. The tables below show the state before step 2.
 
 Step 1 needed one more type change, which was approved later: the state
 `proven_non_null` in `NullSafety`. The existing `non_null` is also set by stores
@@ -29,9 +28,9 @@ What differs from the design below:
   exit is taken after the last run. With the rule, freeing one element and leaving the
   loop would have counted as freeing all of them.
 - The recorded progress (change 4) is only the number of the current run.
-- A sweep over a slice isn't supported if its length isn't constant. Freeing the
-  elements in a function that takes a slice still reports DoubleFree. This needs the
-  length of the slice at runtime, which is another type change.
+- A sweep over a slice needs its length at runtime. `PointerInfo.len` holds it, which was
+  approved later. It is null if the length is unknown, and the loop then runs as before.
+- A pointer to the first elements of an array keeps the elements separate.
 
 This proposal revises a documented decision. `LIMITATIONS.md` ("Per-Element
 Region Tracking") lists per-element tracking as a deliberate non-goal, because
