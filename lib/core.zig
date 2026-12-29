@@ -138,6 +138,13 @@ pub const StructType = struct {
     is_packed: bool = false, // true for packed structs (read-modify-write initialization)
 };
 
+/// A short array whose elements are tracked one by one. Other arrays are their element type with
+/// `.region` multiplicity.
+pub const ArrayType = struct {
+    len: usize,
+    to: *const Type,
+};
+
 /// Union type descriptor with type_id for variant name lookup.
 pub const UnionType = struct {
     type_id: u32, // InternPool index for getFieldId lookup
@@ -156,6 +163,7 @@ pub const Type = union(enum) {
     undefined: IndirectedType, // signals undefined value; inner is the actual type
     @"struct": *const StructType, // struct with type_id and field types
     @"union": *const UnionType, // union with type_id and variant types
+    array: ArrayType, // short array with separately tracked elements
     allocator: AllocatorType, // pseudo-allocator, should always be pointed to, the allocator
     hashmap: HashMapType, // privileged stdlib HashMap with canonical storage identities
     // pointer represents the pointer to metadata + pointer to vtable.

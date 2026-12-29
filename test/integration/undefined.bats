@@ -347,9 +347,13 @@ load test_helper
     [[ "$output" =~ "array_of_pointers_undefined.zig:5:" ]]
 }
 
-@test "no error when array of pointers element is defined (uniform region model)" {
+@test "detects undefined pointer in array when only another element is defined" {
     run compile_and_run "$TEST_CASES/undefined_safety/regions/array_of_pointers_defined.zig"
-    [ "$status" -eq 0 ]
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in array_of_pointers_defined.main" ]]
+    [[ "$output" =~ "array_of_pointers_defined.zig:6:15)" ]]
+    [[ "$output" =~ "undefined value assigned to 'ptrs' in array_of_pointers_defined.main" ]]
+    [[ "$output" =~ "array_of_pointers_defined.zig:4:4)" ]]
 }
 
 @test "detects undefined array element passed to function" {

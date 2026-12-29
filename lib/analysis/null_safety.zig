@@ -524,6 +524,7 @@ pub const NullSafety = union(enum) {
                         applyInternedNullSafety(refinements, field_gid, struct_ty.fields[i], meta);
                     }
                 },
+                .array => |array_ty| for (s.fields) |field_gid| applyInternedNullSafety(refinements, field_gid, array_ty.to.*, meta),
                 else => {},
             },
             .@"union" => |u| switch (src_ty) {
@@ -672,7 +673,9 @@ pub const NullSafety = union(enum) {
 
     /// Whether this memory is part of an array element. All elements share one refinement.
     fn isInRegion(refinements: *Refinements, gid: Gid) bool {
-        if (refinements.at(gid).getMultiplicity() == .region) return true;
+        const value = refinements.at(gid);
+        const has_separate_elements = value.* == .@"struct" and value.@"struct".hasSeparateElements();
+        if (value.getMultiplicity() == .region and !has_separate_elements) return true;
         for (refinements.list.items, 0..) |ref, container| {
             const contains = switch (ref) {
                 .optional => |o| o.to == gid,
@@ -826,6 +829,22 @@ pub const NullSafety = union(enum) {
         if (result) |r| {
             o.analyte.null_safety = r;
         }
+    }
+
+    /// The optional at `dst_gid` now stands for the one at `src_gid` too. Nothing is known about an
+    /// element that wasn't assigned yet, so the state of the other one stays.
+    pub fn absorb_value(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
+        const dst = refinements.at(dst_gid);
+        const src = refinements.at(src_gid);
+        if (dst.* != .optional or src.* != .optional) return;
+        const src_state = src.optional.analyte.null_safety orelse return; // not initialized
+        const dst_state = dst.optional.analyte.null_safety orelse src_state;
+        dst.optional.analyte.null_safety = if (dst_state == .unknown and src_state == .non_null)
+            src_state
+        else if (dst_state == .non_null and src_state == .unknown)
+            dst_state
+        else
+            mergeNullStates(dst_state, src_state);
     }
 
     fn mergeNullStates(a: NullSafety, b: NullSafety) NullSafety {

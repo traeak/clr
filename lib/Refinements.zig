@@ -127,6 +127,15 @@ pub const Refinement = union(enum) {
         type_id: Tid,
         /// Only used on std HashMap iterators: how far next() got.
         iteration: Iteration = .not_started,
+        /// This is an array with one field per element. Its multiplicity is `.region`.
+        /// If CLR can't tell the elements apart anymore, all fields are the same entity.
+        is_array: bool = false,
+
+        /// Whether every element of this array has an entity of its own.
+        pub fn hasSeparateElements(self: Struct) bool {
+            if (!self.is_array) return false;
+            return self.fields.len < 2 or self.fields[0] != self.fields[1];
+        }
     };
 
     /// Progress of a std HashMap iterator. The first next() yields every entry CLR
@@ -353,7 +362,10 @@ pub const Refinement = union(enum) {
         // would otherwise be shared between entities.
         const new_analyte = @field(src, @tagName(ref_tag)).analyte.copy(allocator) catch @panic("out of memory");
         @field(dst, @tagName(ref_tag)).analyte = new_analyte;
-        if (ref_tag == .@"struct") dst.@"struct".iteration = src.@"struct".iteration;
+        if (ref_tag == .@"struct") {
+            dst.@"struct".iteration = src.@"struct".iteration;
+            dst.@"struct".is_array = src.@"struct".is_array;
+        }
 
         // Recurse into each field
         const dst_fields = @field(dst, @tagName(ref_tag)).fields;
@@ -759,7 +771,8 @@ pub const Refinement = union(enum) {
         return switch (self) {
             .void, .noreturn, .unimplemented => .single,
             .pointer => |pointer| pointer.info.multiplicity,
-            .pointer_union => .single,
+            // Every member describes the same slot
+            .pointer_union => |pointer| if (pointer.members.len == 0) .single else pointer.members[0].multiplicity,
             inline else => |data| data.multiplicity,
         };
     }
@@ -768,7 +781,9 @@ pub const Refinement = union(enum) {
         switch (self.*) {
             .void, .noreturn, .unimplemented => {},
             .pointer => |*pointer| pointer.info.multiplicity = multiplicity,
-            .pointer_union => {},
+            .pointer_union => |*pointer| for (pointer.members) |*member| {
+                member.multiplicity = multiplicity;
+            },
             inline else => |*data| data.multiplicity = multiplicity,
         }
     }
@@ -1367,6 +1382,7 @@ pub fn valueCopy(self: *Refinements, src_gid: Gid) error{OutOfMemory}!Gid {
                 .fields = new_fields,
                 .type_id = s.type_id,
                 .iteration = s.iteration,
+                .is_array = s.is_array,
             } });
         },
 
@@ -1539,7 +1555,7 @@ fn hashRefinement(ref: Refinement) u64 {
         .@"struct" => |s| {
             hashAnalyte(s.analyte, &hasher);
             // The optional held by .first is new on every pass, so hash only the tag.
-            hasher.update(&.{@intFromEnum(s.iteration)});
+            hasher.update(&.{ @intFromEnum(s.iteration), @intFromBool(s.is_array) });
         },
         .@"union" => |u| hashAnalyte(u.analyte, &hasher),
         .allocator => |a| hashAnalyte(a.analyte, &hasher),
@@ -1773,6 +1789,26 @@ test "copies of a struct keep whether an iterator yielded its entries" {
     const clobbered = try dst.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 1 } });
     try Refinement.clobber_structured(dst.at(clobbered), &dst, src.at(src_gid).*, &src);
     try std.testing.expect(dst.at(clobbered).@"struct".iteration == .repeated);
+}
+
+test "copies of an array are arrays" {
+    const allocator = std.testing.allocator;
+    var src = Refinements.init(allocator);
+    defer src.deinit();
+    const src_gid = try src.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 0, .is_array = true } });
+    try std.testing.expect(src.at(try src.valueCopy(src_gid)).@"struct".is_array);
+
+    var dst = Refinements.init(allocator);
+    defer dst.deinit();
+    const copied = try Refinement.copyTo(src.at(src_gid).*, &src, &dst);
+    try std.testing.expect(dst.at(copied).@"struct".is_array);
+    const clobbered = try dst.appendEntity(.{ .@"struct" = .{ .fields = &.{}, .type_id = 0 } });
+    try Refinement.clobber_structured(dst.at(clobbered), &dst, src.at(src_gid).*, &src);
+    try std.testing.expect(dst.at(clobbered).@"struct".is_array);
+
+    const before = src.hash();
+    src.at(src_gid).@"struct".is_array = false;
+    try std.testing.expect(before != src.hash());
 }
 
 test "hash distinguishes an iterator that yielded its entries" {

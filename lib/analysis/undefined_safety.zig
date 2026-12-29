@@ -1183,6 +1183,20 @@ pub const UndefinedSafety = union(enum) {
         }
     }
 
+    /// The value at `dst_gid` now stands for the value at `src_gid` too. Like for other arrays, one
+    /// defined element is enough.
+    pub fn absorb_value(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
+        const src_state: UndefinedSafety = switch (refinements.at(src_gid).*) {
+            inline .scalar, .pointer, .pointer_union, .allocator, .fnptr, .hashmap => |data| data.analyte.undefined_safety orelse return, // not initialized
+            else => return, // containers don't track it
+        };
+        if (src_state != .defined) return;
+        switch (refinements.at(dst_gid).*) {
+            inline .scalar, .pointer, .pointer_union, .allocator, .fnptr, .hashmap => |*data| data.analyte.undefined_safety = src_state,
+            else => {},
+        }
+    }
+
     /// Apply defined/undefined state from an interned type to a refinement.
     /// Handles field-level undefined for structs where some fields may be undefined.
     /// Uses setSafetyState because explicit stores should overwrite existing undefined states.
@@ -1208,6 +1222,10 @@ pub const UndefinedSafety = union(enum) {
                         setSafetyState(refinements, idx, .{ .defined = {} });
                     },
                 }
+            },
+            .array => |array_type| switch (refinements.at(idx).*) {
+                .@"struct" => |s| for (s.fields) |field_gid| applyInternedType(refinements, field_gid, array_type.to.*, ctx),
+                else => setSafetyState(refinements, idx, .{ .defined = {} }),
             },
             .scalar => {
                 switch (refinements.at(idx).*) {
@@ -2164,15 +2182,23 @@ pub const UndefinedSafety = union(enum) {
             const region_ref = refinements.at(ref.pointer.info.to);
             if (region_ref.getMultiplicity() == .region or ref.pointer.info.raw_bytes != null) {
                 setDefinedRecursive(refinements, gid);
-                // The bytes have a new value, also if they were undefined. If the elements are
-                // pointers, this is a list of buffers, and a read fills what they point to.
-                const defined: UndefinedSafety = .{ .defined = {} };
-                switch (region_ref.*) {
-                    .pointer => |p| setSafetyState(refinements, p.info.to, defined),
-                    .pointer_union => |p| for (p.members) |member| setSafetyState(refinements, member.to, defined),
-                    else => setSafetyState(refinements, ref.pointer.info.to, defined),
+                // The bytes have a new value, also if they were undefined.
+                if (region_ref.* == .@"struct" and region_ref.@"struct".is_array) {
+                    for (region_ref.@"struct".fields) |field_gid| markReadDestinationAsDefined(refinements, field_gid);
+                } else {
+                    markReadDestinationAsDefined(refinements, ref.pointer.info.to);
                 }
             }
+        }
+    }
+
+    /// If the elements are pointers, this is a list of buffers, and a read fills what they point to.
+    fn markReadDestinationAsDefined(refinements: *Refinements, element_gid: Gid) void {
+        const defined: UndefinedSafety = .{ .defined = {} };
+        switch (refinements.at(element_gid).*) {
+            .pointer => |p| setSafetyState(refinements, p.info.to, defined),
+            .pointer_union => |p| for (p.members) |member| setSafetyState(refinements, member.to, defined),
+            else => setSafetyState(refinements, element_gid, defined),
         }
     }
 

@@ -315,14 +315,20 @@ follows memory that flows through it.
 
 ### Per-Element Region Tracking
 
-Arrays and slices use a uniform region model: all elements share one refinement
-state. Setting any element can mark the whole region defined; if the region is
-undefined, accessing any element can report undefined.
+Most arrays and slices use a uniform region model: all elements share one
+refinement state. Setting any element can mark the whole region defined; if the
+region is undefined, accessing any element can report undefined.
 
 This is deliberate. Per-element tracking would require one refinement per
 element and does not scale to large arrays or slices. This may cause some
 problems if Zig's stdlib (or user code) uses an array instead of a tuple.
 For example, Zig's stdlib generates stdout/stdin as a pair using an array.
+
+Arrays of 1 to 16 elements that hold pointers are the exception. Their elements
+are tracked separately while they are accessed with constant indices. An index
+that is only known at runtime refers to all of them, so freeing through it counts
+as freeing every element. That includes loops: freeing each element in a `for`
+loop is reported as a double free. See `ARRAY_ELEMENTS_PROPOSAL.md`.
 
 ### Bounds Checking
 

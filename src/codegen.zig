@@ -478,22 +478,39 @@ fn payloadUnOp(info: *const FnInfo, datum: Data) []const u8 {
 }
 
 /// Payload for array_elem_val - gets a value from an array/region at an index.
-/// bin_op: lhs = array/region, rhs = index (ignored for uniform region model)
+/// bin_op: lhs = array/region, rhs = index
 fn payloadArrayElemVal(info: *const FnInfo, datum: Data) []const u8 {
     // lhs is the array/region source
     const base_str = srcString(info, datum.bin_op.lhs);
+    return elementPayload(info, base_str, datum.bin_op.rhs);
+}
+
+fn elementPayload(info: *const FnInfo, base_str: []const u8, index_ref: Ref) []const u8 {
+    if (constantIndex(info, index_ref)) |i| {
+        return clr_allocator.allocPrint(info.arena, ".{{ .base = {s}, .index = .{{ .constant = {d} }} }}", .{ base_str, i }, null);
+    }
     return clr_allocator.allocPrint(info.arena, ".{{ .base = {s} }}", .{base_str}, null);
 }
 
+fn constantIndex(info: *const FnInfo, ref: Ref) ?u64 {
+    const key = info.ip.indexToKey(ref.toInterned() orelse return null);
+    if (key != .int) return null; // e.g. undefined
+    return switch (key.int.storage) {
+        .u64 => |value| value,
+        .i64 => |value| std.math.cast(u64, value),
+        .big_int => null, // too large for an index
+    };
+}
+
 /// Payload for ptr_elem_ptr - gets a pointer to an array/region element.
-/// ty_pl with Bin payload: lhs = pointer to array/region, rhs = index (ignored for uniform region model)
+/// ty_pl with Bin payload: lhs = pointer to array/region, rhs = index
 fn payloadPtrElemPtr(info: *const FnInfo, datum: Data) []const u8 {
     const payload_index = datum.ty_pl.payload;
     // Bin: lhs (Ref as u32), rhs (Ref as u32)
     const lhs_raw = info.extra[payload_index];
     const lhs_ref: Ref = @enumFromInt(lhs_raw);
     const base_str = srcString(info, lhs_ref);
-    return clr_allocator.allocPrint(info.arena, ".{{ .base = {s} }}", .{base_str}, null);
+    return elementPayload(info, base_str, @enumFromInt(info.extra[payload_index + 1]));
 }
 
 /// Payload for slice_ptr - extracts the pointer from a slice.
@@ -646,34 +663,24 @@ fn payloadAggregateInit(info: *const FnInfo, datum: Data) []const u8 {
     // ty_pl: { ty: Ref (u32), payload: u32 }
     const payload_index: usize = @intCast(raw_ptr[1]);
 
-    // Build elements for up to 5 fields (covers common structs)
-    const elem0 = getAggregateElement(info, payload_index, 0);
-    if (elem_count == 1) {
-        return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .elements = &.{{ {s} }} }}", .{ type_str, elem0 }, null);
-    }
+    // lib/ gives long arrays one shared state and reads only the first element
+    const emitted_count = switch (type_key) {
+        .array_type, .vector_type => if (elem_count > max_array_elements) 1 else elem_count,
+        else => elem_count,
+    };
+    const elements = _aggregateElements(info, payload_index, emitted_count);
+    return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .elements = &.{{ {s} }} }}", .{ type_str, elements }, null);
+}
 
-    const elem1 = getAggregateElement(info, payload_index, 1);
-    if (elem_count == 2) {
-        return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .elements = &.{{ {s}, {s} }} }}", .{ type_str, elem0, elem1 }, null);
-    }
+/// Longest array whose elements are all emitted.
+const max_array_elements = 16;
 
-    const elem2 = getAggregateElement(info, payload_index, 2);
-    if (elem_count == 3) {
-        return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .elements = &.{{ {s}, {s}, {s} }} }}", .{ type_str, elem0, elem1, elem2 }, null);
-    }
-
-    const elem3 = getAggregateElement(info, payload_index, 3);
-    if (elem_count == 4) {
-        return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .elements = &.{{ {s}, {s}, {s}, {s} }} }}", .{ type_str, elem0, elem1, elem2, elem3 }, null);
-    }
-
-    const elem4 = getAggregateElement(info, payload_index, 4);
-    if (elem_count == 5) {
-        return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .elements = &.{{ {s}, {s}, {s}, {s}, {s} }} }}", .{ type_str, elem0, elem1, elem2, elem3, elem4 }, null);
-    }
-
-    // For more than 5 elements, return empty (rare case)
-    return clr_allocator.allocPrint(info.arena, ".{{ .ty = {s}, .elements = &.{{}} }}", .{type_str}, null);
+/// Comma-separated sources of the first `count` elements of an aggregate.
+/// Exported for testing.
+pub fn _aggregateElements(info: *const FnInfo, payload_index: usize, count: usize) []const u8 {
+    const elements = info.arena.alloc([]const u8, count) catch @panic("out of memory");
+    for (elements, 0..) |*element, i| element.* = getAggregateElement(info, payload_index, i);
+    return std.mem.join(info.arena, ", ", elements) catch @panic("out of memory");
 }
 
 /// Extract the return type string for a function given its InternPool index.
@@ -1602,7 +1609,60 @@ pub fn typeToStringForGlobal(arena: std.mem.Allocator, ip: *const InternPool, ty
     return typeToString(null, null, arena, ip, ty);
 }
 
+const array_type_prefix = ".{ .array = .{ .len = ";
+
+/// Short arrays that hold pointers are tracked element by element, the others as one element that
+/// stands for all of them.
+fn arrayTypeString(arena: std.mem.Allocator, ip: *const InternPool, arr: InternPool.Key.ArrayType, child_str: []const u8) []const u8 {
+    const is_tracked = arr.len > 0 and arr.len <= max_array_elements and
+        !std.mem.startsWith(u8, child_str, deferred_type_prefix) and
+        elementContent(ip, arr.child, 0) == .pointers;
+    if (!is_tracked) return typeStringWithRegionMultiplicity(arena, child_str);
+    return clr_allocator.allocPrint(arena, "{s}{d}, .to = &{s} }} }}", .{ array_type_prefix, arr.len, child_str }, null);
+}
+
+/// What the elements of an array hold. The elements can only be merged into one again if they
+/// consist of plain values, pointers, optionals, structs and arrays.
+fn elementContent(ip: *const InternPool, ty: InternPool.Index, depth: u8) enum { plain, pointers, unsupported } {
+    if (depth > 8) return .unsupported; // nested too deeply, maybe recursive
+    switch (ty) {
+        .manyptr_u8_type, .manyptr_const_u8_type, .manyptr_const_u8_sentinel_0_type => return .pointers,
+        .slice_const_u8_type, .slice_const_u8_sentinel_0_type => return .pointers,
+        .none => return .unsupported,
+        else => {},
+    }
+    const field_types = switch (ip.indexToKey(ty)) {
+        .simple_type, .int_type, .enum_type, .vector_type => return .plain,
+        .ptr_type => |ptr| return if (ip.indexToKey(ptr.child) == .func_type) .unsupported else .pointers,
+        .opt_type => |child| return elementContent(ip, child, depth + 1),
+        .array_type => |arr| return elementContent(ip, arr.child, depth + 1),
+        .tuple_type => |t| t.types.get(ip),
+        .struct_type => blk: {
+            if (isAllocatorType(ip, ty) or isHashMapType(ip, ty)) return .unsupported;
+            const loaded = ip.loadStructType(ty);
+            if (loaded.layout == .@"packed" or !hasFieldTypes(loaded.field_types.get(ip))) return .unsupported;
+            break :blk loaded.field_types.get(ip);
+        },
+        else => return .unsupported,
+    };
+    var has_pointers = false;
+    for (field_types) |field_type| switch (elementContent(ip, field_type, depth + 1)) {
+        .plain => {},
+        .pointers => has_pointers = true,
+        .unsupported => return .unsupported,
+    };
+    return if (has_pointers) .pointers else .plain;
+}
+
 pub fn typeStringWithRegionMultiplicity(arena: std.mem.Allocator, type_str: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, type_str, array_type_prefix)) {
+        // The elements of the inner arrays aren't told apart either
+        const child_start = std.mem.indexOfScalar(u8, type_str, '&').? + 1;
+        const child_str = type_str[child_start .. type_str.len - " } }".len];
+        return typeStringWithRegionMultiplicity(arena, child_str);
+    }
+    // An array of arrays is one element as well
+    if (std.mem.endsWith(u8, type_str, ".multiplicity = .region } }")) return type_str;
     if (std.mem.eql(u8, type_str, ".{ .scalar = .{} }")) {
         return ".{ .scalar = .{ .multiplicity = .region } }";
     }
@@ -1767,7 +1827,7 @@ fn typeToStringLookupNoNames(arena: std.mem.Allocator, ip: *const InternPool, ty
         },
         .array_type => |arr| blk: {
             const child_str = typeToStringInner(null, null, arena, ip, arr.child, visited);
-            break :blk typeStringWithRegionMultiplicity(arena, child_str);
+            break :blk arrayTypeString(arena, ip, arr, child_str);
         },
         // Only struct/union types can cause cycles - check visited only for these
         .struct_type => blk: {
@@ -2095,7 +2155,7 @@ fn typeToStringLookup(name_map: *std.AutoHashMapUnmanaged(u32, []const u8), fiel
         },
         .array_type => |arr| blk: {
             const child_str = typeToStringInner(name_map, field_map, arena, ip, arr.child, visited);
-            break :blk typeStringWithRegionMultiplicity(arena, child_str);
+            break :blk arrayTypeString(arena, ip, arr, child_str);
         },
         // Only struct/union types can cause cycles - check visited only for these
         .struct_type => blk: {

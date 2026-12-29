@@ -1445,3 +1445,42 @@ test "the body of a block runs before what follows the block, whatever its indic
         };
     }
 }
+
+test "aggregate elements are emitted for more than five fields" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+    var name_map = std.AutoHashMapUnmanaged(u32, []const u8).empty;
+
+    var extra: [7]u32 = undefined;
+    for (&extra, 0..) |*slot, i| {
+        const inst: Air.Inst.Index = @enumFromInt(i);
+        slot.* = @intFromEnum(inst.toRef());
+    }
+    const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &extra, &.{});
+
+    // The elements start at index 1 of extra
+    try std.testing.expectEqualStrings(
+        ".{ .inst = 1 }, .{ .inst = 2 }, .{ .inst = 3 }, .{ .inst = 4 }, .{ .inst = 5 }, .{ .inst = 6 }",
+        codegen._aggregateElements(&info, 1, 6),
+    );
+    try std.testing.expectEqualStrings("", codegen._aggregateElements(&info, 1, 0));
+}
+
+test "a region of short arrays is one element without separate inner elements" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+    const pointer = ".{ .pointer = .{ .to = &.{ .scalar = .{} } } }";
+    const expected = ".{ .pointer = .{ .to = &.{ .scalar = .{} }, .multiplicity = .region } }";
+
+    try std.testing.expectEqualStrings(expected, codegen.typeStringWithRegionMultiplicity(arena.allocator(), pointer));
+    const array = ".{ .array = .{ .len = 2, .to = &" ++ pointer ++ " } }";
+    try std.testing.expectEqualStrings(expected, codegen.typeStringWithRegionMultiplicity(arena.allocator(), array));
+    const nested = ".{ .array = .{ .len = 3, .to = &" ++ array ++ " } }";
+    try std.testing.expectEqualStrings(expected, codegen.typeStringWithRegionMultiplicity(arena.allocator(), nested));
+}

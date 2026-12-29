@@ -998,6 +998,39 @@ refinements instead of reading global closure state.
 
 ---
 
+## Fix: Track the elements of short pointer arrays separately
+
+**Date:** 2026-12-28
+
+**Symptom:** Freeing the elements of `[_]*u8{ p, q }` by index failed with
+`InvalidReallocInput`. After `a[0] = p; a[1] = q;`, `p` was reported as leaked.
+Tuples and struct literals with more than five fields failed the same way.
+
+**Root Cause:** All elements of an array shared one refinement, and codegen
+dropped the index and the elements of array literals. For tuples and structs,
+codegen emitted no elements at all above five.
+
+**The Fix:** Arrays of 1 to 16 elements that hold pointers are now a `Struct`
+refinement with `is_array` set and one field per element. `PtrElemPtr` and
+`ArrayElemVal` get constant indices from codegen. Pointer arithmetic, `@memcpy`
+and stores from or to arrays that aren't tracked this way turn the elements into
+one entity that holds all their targets.
+
+Three related changes also affect other code: loading through a pointer with
+several targets returns the values of all of them, storing through one adds the
+stored pointer to each, and a region slot stays a region when it holds a pointer
+with several targets.
+
+**Unit Tests:**
+- `tag.test.a constant index selects one element of a tracked array`
+- `tag.test.only a nonzero offset makes the elements of a tracked array one entity`
+- `tag.test.a region slot with several targets is still a region`
+- `Refinements.test.copies of an array are arrays`
+
+**Integration Tests:** `test/integration/array_elements.bats`
+
+---
+
 ## Fix: Clear source allocation tracking when bitcast creates new region
 
 **Date:** 2026-03-30

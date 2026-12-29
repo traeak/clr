@@ -3893,6 +3893,9 @@ pub const MemorySafety = union(enum) {
             .@"struct" => |struct_type| for (refinements.at(gid).@"struct".fields, struct_type.fields) |field_gid, field_type| {
                 init_interned_targets(refinements, field_gid, field_type);
             },
+            .array => |array_type| for (refinements.at(gid).@"struct".fields) |field_gid| {
+                init_interned_targets(refinements, field_gid, array_type.to.*);
+            },
             // There is no payload or value that points to something
             .null, .undefined => {},
             // The type doesn't say whether the constant is an error, which has no payload. Only a
@@ -3913,6 +3916,7 @@ pub const MemorySafety = union(enum) {
             .@"struct" => |struct_type| for (struct_type.fields) |field_type| {
                 if (hasEmptySlice(field_type)) break true;
             } else false,
+            .array => |array_type| hasEmptySlice(array_type.to.*),
             .null, .undefined, .@"union", .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .unimplemented => false,
         };
     }

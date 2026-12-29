@@ -139,6 +139,13 @@ pub fn typeToRefinement(ty: Type, refinements: *Refinements) !Refinement {
             }
             break :blk .{ .@"struct" = .{ .fields = fields, .type_id = struct_type.type_id } };
         },
+        .array => |array_type| blk: {
+            const fields = refinements.list.allocator.alloc(Gid, array_type.len) catch @panic("out of memory");
+            for (fields) |*field| {
+                field.* = try refinements.appendEntity(try typeToRefinement(array_type.to.*, refinements));
+            }
+            break :blk .{ .@"struct" = .{ .fields = fields, .type_id = 0, .is_array = true } };
+        },
         .@"union" => |union_type| blk: {
             const allocator = refinements.list.allocator;
             // Union variants start as inactive (null)
@@ -179,6 +186,7 @@ fn typeMultiplicity(ty: Type) core.Multiplicity {
         .recursive => .single,
         .@"struct" => |payload| payload.multiplicity,
         .@"union" => |payload| payload.multiplicity,
+        .array => .region,
         .void, .unimplemented => .single,
     };
 }
@@ -308,6 +316,9 @@ pub const Bitcast = struct {
         switch (self.src) {
             .inst => |src| {
                 const src_gid = state.results[src].refinement orelse return;
+                if (self.ty == .pointer and !keepsElements(state.refinements, src_gid, self.ty.pointer.to.*)) {
+                    collapsePointedToArrays(state.refinements, src_gid);
+                }
 
                 // The only structural exception is wrapping a pointer in an optional-pointer.
                 // Otherwise bitcast is just a valueCopy that preserves the existing pointee shape.
@@ -338,6 +349,26 @@ pub const Bitcast = struct {
         try splat(.bitcast, state, index, self);
     }
 };
+
+/// Whether an index counts the same elements after a pointer to an array is cast to a pointer to `ty`.
+fn keepsElements(refinements: *Refinements, src_gid: Gid, ty: Type) bool {
+    const src = refinements.at(src_gid);
+    if (src.* != .pointer) return false;
+    const array_gid = pointedToArray(refinements, src.pointer.info) orelse return true; // no elements to keep
+    const fields = refinements.at(array_gid).@"struct".fields;
+    if (fields.len == 0) return true;
+    const element_type = switch (ty) {
+        .array => |array_type| if (array_type.len == fields.len) array_type.to.* else return false,
+        // A pointer to one item, e.g. `*anyopaque`. It has to be cast again before it is indexed.
+        else => if (typeMultiplicity(ty) == .region) ty else return true,
+    };
+    return switch (refinements.at(fields[0]).*) {
+        .pointer, .pointer_union => element_type == .pointer,
+        .optional => element_type == .optional,
+        .@"struct" => |s| if (s.is_array) element_type == .array else element_type == .@"struct",
+        else => false,
+    };
+}
 
 /// Block creates a labeled scope that can be the target of `br` (break) instructions.
 /// The block's result type is known from codegen; br instructions may override with actual value.
@@ -656,6 +687,12 @@ pub const Load = struct {
         const new_idx = try state.refinements.valueCopy(pointee_idx);
         state.results[index].refinement = new_idx;
         try splat(.load, state, index, self);
+
+        // The value can come from any of the places the pointer may refer to
+        const ptr_ref = state.refinements.at(effective_ptr_gid).*;
+        if (ptr_ref == .pointer_union) {
+            for (ptr_ref.pointer_union.members[1..]) |member| absorbValue(state.refinements, new_idx, member.to);
+        }
     }
 };
 
@@ -1275,8 +1312,10 @@ fn retargetPointerSlot(refinements: *Refinements, dest_gid: Gid, src_gid: Gid) v
         } },
         else => @panic("retargetPointerSlot: source is not a pointer"),
     };
+    const multiplicity = dest.getMultiplicity(); // describes the slot, not the value
     if (dest.* == .pointer_union) allocator.free(dest.pointer_union.members);
     dest.* = new_value;
+    dest.setMultiplicity(multiplicity);
 }
 
 fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid) void {
@@ -1372,6 +1411,134 @@ fn retargetRefinementEdges(refinements: *Refinements, old_gid: Gid, new_gid: Gid
     }
 }
 
+/// The tracked array that a pointer or slice refers to. Null for other memory, and for memory
+/// that is accessed as raw bytes.
+fn pointedToArray(refinements: *Refinements, info: Refinement.PointerInfo) ?Gid {
+    if (info.raw_bytes != null) return null;
+    const target = refinements.at(info.to);
+    if (target.* != .@"struct" or !target.@"struct".is_array) return null;
+    return info.to;
+}
+
+/// Give up telling the elements of an array apart. All of them become the first element, which
+/// then holds what any of them held.
+fn collapseArray(refinements: *Refinements, array_gid: Gid) void {
+    const array = refinements.at(array_gid).@"struct";
+    if (array.fields.len == 0 or !array.hasSeparateElements()) return;
+    const shared_gid = array.fields[0];
+    for (array.fields[1..]) |element_gid| {
+        absorbValue(refinements, shared_gid, element_gid);
+        // Also replaces the field, and lets pointers to the element refer to the shared one
+        retargetRefinementEdges(refinements, element_gid, shared_gid);
+    }
+}
+
+fn isTrackedArray(refinements: *Refinements, gid: Gid) bool {
+    const ref = refinements.at(gid);
+    return ref.* == .@"struct" and ref.@"struct".is_array;
+}
+
+/// The entity that stands for every element of an array, also of the arrays in it.
+fn collapseToElement(refinements: *Refinements, array_gid: Gid) Gid {
+    var gid = array_gid;
+    while (isTrackedArray(refinements, gid)) {
+        collapseArray(refinements, gid);
+        gid = refinements.at(gid).@"struct".fields[0]; // codegen only tracks arrays with elements
+    }
+    return gid;
+}
+
+fn collapsePointedToArrays(refinements: *Refinements, pointer_gid: Gid) void {
+    switch (refinements.at(pointer_gid).*) {
+        .pointer => |p| if (pointedToArray(refinements, p.info)) |array_gid| collapseArray(refinements, array_gid),
+        .pointer_union => |p| for (p.members) |member| {
+            if (pointedToArray(refinements, member)) |array_gid| collapseArray(refinements, array_gid);
+        },
+        else => {},
+    }
+}
+
+/// Let the value at `dst_gid` stand for either itself or the value at `src_gid`, which has the same type.
+fn absorbValue(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
+    if (dst_gid == src_gid) return;
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "absorb_value")) Analysis.absorb_value(refinements, dst_gid, src_gid);
+    }
+    const src = refinements.at(src_gid).*;
+    switch (refinements.at(dst_gid).*) {
+        .pointer, .pointer_union => addPointerCandidates(refinements, dst_gid, src_gid),
+        .optional => |o| if (src == .optional) absorbValue(refinements, o.to, src.optional.to),
+        .errorunion => |e| if (src == .errorunion) absorbValue(refinements, e.to, src.errorunion.to),
+        .@"struct" => |s| if (src == .@"struct") {
+            for (s.fields, src.@"struct".fields) |dst_field, src_field| absorbValue(refinements, dst_field, src_field);
+        },
+        // Only the state of the first value is kept for these. Codegen doesn't track arrays of them.
+        .@"union", .allocator, .hashmap, .fnptr => {},
+        // These have no targets
+        .scalar, .recursive, .void, .noreturn, .unimplemented => {},
+    }
+}
+
+/// Let the values in a slot also point to everything that `src_gid` points to. Unlike a store,
+/// this keeps what the slot pointed to.
+fn addTargets(refinements: *Refinements, slot_gid: Gid, src_gid: Gid) !void {
+    if (slot_gid == src_gid) return;
+    const src = refinements.at(src_gid).*;
+    switch (refinements.at(slot_gid).*) {
+        .pointer, .pointer_union => addPointerCandidates(refinements, slot_gid, src_gid),
+        .optional => |o| switch (src) {
+            .optional => |src_optional| try addTargets(refinements, o.to, src_optional.to),
+            // A pointer is stored to an optional pointer
+            .pointer, .pointer_union => try addTargets(refinements, o.to, src_gid),
+            else => {},
+        },
+        .errorunion => |e| if (src == .errorunion) try addTargets(refinements, e.to, src.errorunion.to),
+        .@"struct" => |s| if (src == .@"struct") {
+            for (s.fields, src.@"struct".fields) |slot_field, src_field| try addTargets(refinements, slot_field, src_field);
+        },
+        else => {},
+    }
+}
+
+/// Add everything that the pointer at `src_gid` may point at to the candidates of the pointer at
+/// `dst_gid`. A pointer that nothing was assigned to has no candidates.
+fn addPointerCandidates(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
+    const src = refinements.at(src_gid);
+    if (src.* != .pointer and src.* != .pointer_union) return; // e.g. an integer cast to a pointer
+    const allocator = refinements.list.allocator;
+    const multiplicity = refinements.at(dst_gid).getMultiplicity();
+    var members: std.ArrayListUnmanaged(Refinement.PointerInfo) = .empty;
+    defer members.deinit(allocator);
+    for ([_]Gid{ dst_gid, src_gid }) |gid| {
+        for (pointerCandidates(refinements, gid)) |pointer_info| {
+            var candidate = pointer_info;
+            candidate.multiplicity = multiplicity; // describes the slot, not the target
+            if (isUnassignedTarget(refinements, candidate.to)) continue;
+            const known = for (members.items) |existing| {
+                if (std.meta.eql(existing, candidate)) break true;
+            } else false;
+            if (!known) members.append(allocator, candidate) catch @panic("out of memory");
+        }
+    }
+    if (members.items.len == 0) return; // neither was assigned
+
+    const dst = refinements.at(dst_gid);
+    const analyte = switch (dst.*) {
+        inline .pointer, .pointer_union => |p| p.analyte,
+        else => unreachable, // the caller only passes pointers
+    };
+    const new_value: Refinement = if (members.items.len == 1)
+        .{ .pointer = .{ .gid = dst_gid, .analyte = analyte, .info = members.items[0] } }
+    else
+        .{ .pointer_union = .{
+            .gid = dst_gid,
+            .analyte = analyte,
+            .members = allocator.dupe(Refinement.PointerInfo, members.items) catch @panic("out of memory"),
+        } };
+    if (dst.* == .pointer_union) allocator.free(dst.pointer_union.members);
+    dst.* = new_value;
+}
+
 pub const Store = struct {
     /// Pointer being stored through - can be local inst, global (interned), or constant.
     ptr: Src,
@@ -1396,6 +1563,15 @@ pub const Store = struct {
             // Scalar writes through a multipointer conceptually execute for every
             // possible destination. Analysis handlers fan out the state update.
             try splat(.store, state, index, self);
+            // Only one destination really gets the value, so all of them keep their targets.
+            const stored_gid = switch (self.src) {
+                .inst => |src| state.results[src].refinement orelse return, // e.g. a value of a void call
+                .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse return, // points to constants
+                .fnptr => return, // has no target
+            };
+            for (state.refinements.at(effective_ptr_gid).pointer_union.members) |member| {
+                try addTargets(state.refinements, member.to, stored_gid);
+            }
             return;
         }
         if (ptr_ref.* != .pointer) {
@@ -1403,7 +1579,6 @@ pub const Store = struct {
             return;
         }
         const pointee_gid = ptr_ref.pointer.info.to;
-        const pointee = state.refinements.at(pointee_gid);
 
         // Get source refinement GID
         const src_gid: ?Gid = switch (self.src) {
@@ -1412,6 +1587,28 @@ pub const Store = struct {
             .fnptr => null,
         };
 
+        // An array can be tracked on one side only, e.g. if the other is part of a longer array.
+        // Then both sides use one element that stands for all of them.
+        if (src_gid) |gid| {
+            const dst_is_array = isTrackedArray(state.refinements, pointee_gid);
+            const src_is_array = isTrackedArray(state.refinements, gid);
+            if (src_is_array and !dst_is_array) {
+                // The array itself keeps its elements
+                const element_gid = collapseToElement(state.refinements, try state.refinements.valueCopy(gid));
+                const src_inst = self.src.inst; // globals are pointers, not arrays
+                state.results[src_inst].refinement = element_gid;
+                defer state.results[src_inst].refinement = gid;
+                return self.apply(state, index);
+            }
+            if (dst_is_array and !src_is_array) {
+                const element_gid = collapseToElement(state.refinements, pointee_gid);
+                state.refinements.at(effective_ptr_gid).pointer.info.to = element_gid;
+                defer state.refinements.at(effective_ptr_gid).pointer.info.to = pointee_gid;
+                return self.apply(state, index);
+            }
+        }
+        const pointee = state.refinements.at(pointee_gid);
+
         // IMPORTANT: Call splat BEFORE structural updates!
         // Analysis handlers (like undefined_safety.store) read ptr_ref.pointer.info.to
         // to find the destination. If we modify it first, they would copy from
@@ -1419,6 +1616,12 @@ pub const Store = struct {
         //
         // Privileged identity refinements are stored by retargeting the slot to
         // the canonical entity after analyses observe the original destination.
+        // An array whose elements are one entity can only take over what all elements of the source have in common.
+        if (src_gid) |gid| {
+            const src_ref = state.refinements.at(gid);
+            const shares_elements = pointee.* == .@"struct" and pointee.@"struct".is_array and !pointee.@"struct".hasSeparateElements();
+            if (shares_elements and src_ref.* == .@"struct" and src_ref.@"struct".is_array) collapseArray(state.refinements, gid);
+        }
         const is_identity = if (src_gid) |gid| switch (state.refinements.at(gid).*) {
             .allocator, .hashmap => true,
             else => false,
@@ -1543,6 +1746,11 @@ fn retargetToConstant(refinements: *Refinements, slot_gid: Gid, ty: Type) !void 
                 .analyte = analyte,
                 .info = .{ .to = target_gid, .empty = pointer.empty },
             } };
+        },
+        .array => |array_type| {
+            const slot = refinements.at(slot_gid).*;
+            if (slot != .@"struct") return;
+            for (slot.@"struct".fields) |field_gid| try retargetToConstant(refinements, field_gid, array_type.to.*);
         },
         .@"struct" => |struct_type| {
             const slot = refinements.at(slot_gid).*;
@@ -1811,6 +2019,15 @@ pub const Memcpy = struct {
     src: Src,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
+        // Which element is copied where depends on lengths that aren't known here
+        for ([_]Src{ self.dest, self.src }) |operand| {
+            const gid = switch (operand) {
+                .inst => |inst| state.results[inst].refinement orelse continue, // not tracked
+                .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse continue, // a constant
+                .fnptr => continue, // not an array
+            };
+            collapsePointedToArrays(state.refinements, gid);
+        }
         _ = try Inst.clobberInst(state.refinements, state.results, index, .void);
         try splat(.memcpy, state, index, self);
     }
@@ -1835,6 +2052,15 @@ pub const Memmove = struct {
     src: Src,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
+        // Which element is copied where depends on lengths that aren't known here
+        for ([_]Src{ self.dest, self.src }) |operand| {
+            const gid = switch (operand) {
+                .inst => |inst| state.results[inst].refinement orelse continue, // not tracked
+                .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse continue, // a constant
+                .fnptr => continue, // not an array
+            };
+            collapsePointedToArrays(state.refinements, gid);
+        }
         _ = try Inst.clobberInst(state.refinements, state.results, index, .void);
         try splat(.memmove, state, index, self);
     }
@@ -2322,12 +2548,31 @@ pub const UnionInit = struct {
     }
 };
 
+/// Which element of an array an instruction accesses.
+pub const ElementIndex = union(enum) {
+    /// Known at compile time
+    constant: usize,
+    unknown,
+
+    /// The field for this element, if it can only be that one.
+    fn fieldOf(self: @This(), fields: []const Gid) ?Gid {
+        if (fields.len == 1) return fields[0];
+        return switch (self) {
+            // The sentinel comes after the last element
+            .constant => |i| if (i < fields.len) fields[i] else null,
+            .unknown => null,
+        };
+    }
+};
+
 /// Entity operation: TRANSFER (from region's uniform element)
 /// ArrayElemVal extracts a value from an array/region at a given index.
 /// With uniform regions, all indices share the same element entity.
 pub const ArrayElemVal = struct {
     /// Base containing the array/region or slice
     base: Src,
+    /// Only matters if the elements are tracked separately
+    index: ElementIndex = .unknown,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
         const base_ref: ?Gid = switch (self.base) {
@@ -2349,11 +2594,13 @@ pub const ArrayElemVal = struct {
                         break :blk_elem interned.ty;
                     },
                 };
-                const element_ref = try typeToRefinement(element_type, state.refinements);
+                // Elements of a tracked array have a type of their own, which can be an array again
+                const value_type = if (element_type == .array) element_type.array.to.* else element_type;
+                const element_ref = try typeToRefinement(value_type, state.refinements);
                 const element_gid = try state.refinements.appendEntity(element_ref);
-                state.refinements.at(element_gid).setMultiplicity(.single);
+                if (element_type != .array) state.refinements.at(element_gid).setMultiplicity(.single);
                 // Comptime values have interned memory_safety
-                splatInitInternedValue(state.refinements, element_gid, element_type);
+                splatInitInternedValue(state.refinements, element_gid, value_type);
                 state.results[index].refinement = element_gid;
                 try splat(.array_elem_val, state, index, self);
                 return;
@@ -2375,6 +2622,36 @@ pub const ArrayElemVal = struct {
         };
 
         const base_refinement = state.refinements.at(effective_base_ref).*;
+        const array_gid: ?Gid = switch (base_refinement) {
+            .@"struct" => |s| if (s.is_array) effective_base_ref else null,
+            .pointer => |p| if (base_refinement.getMultiplicity() == .region) null else pointedToArray(state.refinements, p.info),
+            .pointer_union => |p| if (p.members.len == 0) null else pointedToArray(state.refinements, p.members[0]),
+            else => null,
+        };
+        if (array_gid) |gid| {
+            const fields = state.refinements.at(gid).@"struct".fields;
+            if (fields.len == 0) @panic("ArrayElemVal: array has no elements");
+            const element_gid = self.index.fieldOf(fields);
+            const new_gid = try state.refinements.valueCopy(element_gid orelse fields[0]);
+            if (element_gid == null) {
+                for (fields[1..]) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
+            }
+            // The base can be one of several arrays
+            if (base_refinement == .pointer_union) for (base_refinement.pointer_union.members[1..]) |member| {
+                const member_gid = pointedToArray(state.refinements, member) orelse {
+                    // All elements of this memory are the entity itself
+                    absorbValue(state.refinements, new_gid, member.to);
+                    continue;
+                };
+                const member_fields = state.refinements.at(member_gid).@"struct".fields;
+                if (self.index.fieldOf(member_fields)) |field_gid| {
+                    absorbValue(state.refinements, new_gid, field_gid);
+                } else for (member_fields) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
+            };
+            state.results[index].refinement = new_gid;
+            try splat(.array_elem_val, state, index, self);
+            return;
+        }
         switch (base_refinement) {
             .pointer => |p| {
                 const new_gid = if (base_refinement.getMultiplicity() == .region) blk: {
@@ -2428,6 +2705,8 @@ pub fn PtrArith(comptime instr: anytype) type {
                     try state.ctx.meta.print(state.ctx.writer, "pointer arithmetic on non-region pointer in ", .{});
                     return error.PtrArithmeticOnNonRegion;
                 }
+                // An index into the result counts from another element
+                if (!self.offset_is_zero) collapsePointedToArrays(state.refinements, src_gid);
                 const new_ptr_gid = switch (src_ref.*) {
                     .pointer => |pointer| try state.refinements.appendEntity(.{ .pointer = .{ .info = .{
                         .to = pointer.info.to,
@@ -2539,6 +2818,8 @@ pub const SlicePtr = struct {
 pub const PtrElemPtr = struct {
     /// Base containing the pointer to array/region
     base: Src,
+    /// Only matters if the elements are tracked separately
+    index: ElementIndex = .unknown,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
         const base = switch (self.base) {
@@ -2552,16 +2833,34 @@ pub const PtrElemPtr = struct {
         const base_refinement = state.refinements.at(base_ref).*;
         // Slice is pointer → region
         if (!base_refinement.hasRegionAccess(state.refinements)) @panic("ptr_elem_ptr: expected pointer to region");
-        const result: Refinement = switch (base_refinement) {
-            .pointer => |ptr| .{ .pointer = .{ .info = .{
-                .to = ptr.info.to,
-                .raw_bytes = ptr.info.raw_bytes,
-            } } },
-            .pointer_union => |ptr| .{ .pointer_union = .{
-                .members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, ptr.members),
-            } },
+        const bases: []const Refinement.PointerInfo = switch (base_refinement) {
+            .pointer => |*ptr| (&ptr.info)[0..1],
+            .pointer_union => |ptr| ptr.members,
             else => @panic("ptr_elem_ptr: expected pointer base"),
         };
+        const allocator = state.refinements.list.allocator;
+        var elements: std.ArrayListUnmanaged(Refinement.PointerInfo) = .empty;
+        defer elements.deinit(allocator);
+        for (bases) |info| {
+            const array_gid = pointedToArray(state.refinements, info) orelse {
+                // All elements of this memory are the entity itself
+                try elements.append(allocator, if (base_refinement == .pointer) .{ .to = info.to, .raw_bytes = info.raw_bytes } else info);
+                continue;
+            };
+            const array = state.refinements.at(array_gid).@"struct";
+            if (array.fields.len == 0) @panic("ptr_elem_ptr: array has no elements");
+            if (self.index.fieldOf(array.fields)) |field_gid| {
+                try elements.append(allocator, .{ .to = field_gid });
+            } else if (!array.hasSeparateElements()) {
+                try elements.append(allocator, .{ .to = array.fields[0] });
+            } else {
+                for (array.fields) |field_gid| try elements.append(allocator, .{ .to = field_gid });
+            }
+        }
+        const result: Refinement = if (base_refinement == .pointer and elements.items.len == 1)
+            .{ .pointer = .{ .info = elements.items[0] } }
+        else
+            .{ .pointer_union = .{ .members = try allocator.dupe(Refinement.PointerInfo, elements.items) } };
         _ = try Inst.clobberInst(state.refinements, state.results, index, result);
         try splat(.ptr_elem_ptr, state, index, self);
     }
@@ -3818,6 +4117,25 @@ fn mergeCandidates(
     slot.* = new_value;
 }
 
+/// If one path can't tell the elements of an array apart, no path can after the merge.
+fn collapseIfAnyBranchDid(refinements: *Refinements, orig_gid: Gid, branches: []const ?State, branch_gids: []const ?Gid) void {
+    const collapsed = !refinements.at(orig_gid).@"struct".hasSeparateElements() or for (branches, branch_gids) |branch_opt, gid_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        const gid = gid_opt orelse continue; // not present in this branch
+        const ref = branch.refinements.at(gid);
+        if (ref.* == .@"struct" and ref.@"struct".is_array and !ref.@"struct".hasSeparateElements()) break true;
+    } else false;
+    if (!collapsed) return;
+
+    collapseArray(refinements, orig_gid);
+    for (branches, branch_gids) |branch_opt, gid_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        const gid = gid_opt orelse continue; // not present in this branch
+        const ref = branch.refinements.at(gid);
+        if (ref.* == .@"struct" and ref.@"struct".is_array) collapseArray(branch.refinements, gid);
+    }
+}
+
 fn mergeRefinementRecursive(
     comptime merge_tag: anytype,
     allocator: std.mem.Allocator,
@@ -4064,7 +4382,9 @@ fn mergeRefinementRecursive(
             }
             try mergeRefinementRecursive(merge_tag, allocator, ctx, refinements, inner_to_merge, branches, branch_gids, merged, copied_from_branch, base_len);
         },
-        .@"struct" => |s| {
+        .@"struct" => {
+            if (refinements.at(orig_gid).@"struct".is_array) collapseIfAnyBranchDid(refinements, orig_gid, branches, branch_gids);
+            const s = refinements.at(orig_gid).@"struct";
             // Need separate array for struct fields since we recurse multiple times
             const field_gids = try allocator.alloc(?Gid, branches.len);
             defer allocator.free(field_gids);
@@ -5798,6 +6118,130 @@ test "bitcast from [*]T to *T preserves region structure" {
     try std.testing.expect(results[1].refinement.? != ptr_gid);
     try std.testing.expectEqual(.pointer, std.meta.activeTag(refinements.at(results[1].refinement.?).*));
     try std.testing.expectEqual(region_gid, refinements.at(results[1].refinement.?).pointer.info.to);
+}
+
+test "a region slot with several targets is still a region" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const target_analyte: Analyte = .{
+        .memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } },
+        .undefined_safety = .{ .defined = {} },
+    };
+    const first = try refinements.appendEntity(.{ .scalar = .{ .analyte = target_analyte } });
+    const second = try refinements.appendEntity(.{ .scalar = .{ .analyte = target_analyte } });
+    const slot = try refinements.appendEntity(.{ .pointer = .{ .analyte = target_analyte, .info = .{ .to = first, .multiplicity = .region } } });
+    const value = try refinements.appendEntity(.{ .pointer = .{ .analyte = target_analyte, .info = .{ .to = second } } });
+
+    try addTargets(&refinements, slot, value);
+
+    try std.testing.expectEqual(@as(usize, 2), refinements.at(slot).pointer_union.members.len);
+    try std.testing.expectEqual(core.Multiplicity.region, refinements.at(slot).getMultiplicity());
+    refinements.at(slot).setMultiplicity(.single);
+    try std.testing.expectEqual(core.Multiplicity.single, refinements.at(slot).getMultiplicity());
+}
+
+test "a region slot is still a region after a pointer with several targets is stored to it" {
+    var refinements = Refinements.init(std.testing.allocator);
+    defer refinements.deinit();
+    const first = try refinements.appendEntity(.{ .scalar = .{} });
+    const second = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = first, .multiplicity = .region } } });
+    const value = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = try std.testing.allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = first }, .{ .to = second } }),
+    } });
+
+    retargetPointerSlot(&refinements, slot, value);
+
+    try std.testing.expectEqual(@as(usize, 2), refinements.at(slot).pointer_union.members.len);
+    try std.testing.expectEqual(core.Multiplicity.region, refinements.at(slot).getMultiplicity());
+}
+
+const TestArray = struct {
+    array_gid: Gid,
+    pointer_gid: Gid,
+    target_gids: [2]Gid,
+
+    /// A pointer to an array of two pointers with different targets
+    fn init(ctx: *Context, refinements: *Refinements) !TestArray {
+        const analyte: Analyte = .{
+            .memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } },
+            .undefined_safety = .{ .defined = {} },
+        };
+        const container_analyte: Analyte = .{ .memory_safety = analyte.memory_safety };
+        var target_gids: [2]Gid = undefined;
+        const fields = try refinements.list.allocator.alloc(Gid, 2);
+        for (&target_gids, fields) |*target_gid, *field_gid| {
+            target_gid.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = analyte } });
+            field_gid.* = try refinements.appendEntity(.{ .pointer = .{ .analyte = analyte, .info = .{ .to = target_gid.* } } });
+        }
+        const array_gid = try refinements.appendEntity(.{ .@"struct" = .{
+            .analyte = container_analyte,
+            .fields = fields,
+            .type_id = 0,
+            .is_array = true,
+            .multiplicity = .region,
+        } });
+        const pointer_gid = try refinements.appendEntity(.{ .pointer = .{ .analyte = analyte, .info = .{ .to = array_gid } } });
+        return .{ .array_gid = array_gid, .pointer_gid = pointer_gid, .target_gids = target_gids };
+    }
+};
+
+test "a constant index selects one element of a tracked array" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var results: [4]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    const test_array = try TestArray.init(&ctx, &refinements);
+    results[0].refinement = test_array.pointer_gid;
+
+    try Inst.apply(state, 1, .{ .ptr_elem_ptr = .{ .base = .{ .inst = 0 }, .index = .{ .constant = 1 } } });
+    try Inst.apply(state, 2, .{ .ptr_elem_val = .{ .base = .{ .inst = 0 }, .index = .{ .constant = 0 } } });
+    try Inst.apply(state, 3, .{ .ptr_elem_val = .{ .base = .{ .inst = 0 } } });
+
+    const fields = refinements.at(test_array.array_gid).@"struct".fields;
+    try std.testing.expectEqual(fields[1], refinements.at(results[1].refinement.?).pointer.info.to);
+    try std.testing.expectEqual(test_array.target_gids[0], refinements.at(results[2].refinement.?).pointer.info.to);
+    // A value from an unknown index can be any of them, and the array stays as it is
+    try std.testing.expectEqual(@as(usize, 2), refinements.at(results[3].refinement.?).pointer_union.members.len);
+    try std.testing.expect(refinements.at(test_array.array_gid).@"struct".hasSeparateElements());
+    refinements.testValid(state.base_gid);
+}
+
+test "only a nonzero offset makes the elements of a tracked array one entity" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var results: [3]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    const test_array = try TestArray.init(&ctx, &refinements);
+    results[0].refinement = test_array.pointer_gid;
+
+    try Inst.apply(state, 1, .{ .ptr_add = .{ .ptr = .{ .inst = 0 }, .offset_is_zero = true } });
+    try std.testing.expect(refinements.at(test_array.array_gid).@"struct".hasSeparateElements());
+
+    try Inst.apply(state, 2, .{ .ptr_add = .{ .ptr = .{ .inst = 0 } } });
+    const array = refinements.at(test_array.array_gid).@"struct";
+    try std.testing.expect(!array.hasSeparateElements());
+    const members = refinements.at(array.fields[0]).pointer_union.members;
+    try std.testing.expectEqual(@as(usize, 2), members.len);
+    try std.testing.expectEqual(test_array.target_gids[0], members[0].to);
+    try std.testing.expectEqual(test_array.target_gids[1], members[1].to);
+    refinements.testValid(state.base_gid);
 }
 
 test "ptr_elem_ptr on a pointer union keeps every candidate region" {
