@@ -328,8 +328,8 @@ pub fn slice_cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
-    if (!state.refinements.isCounted(loop_index)) return runCondBr(state, index, true_fn, false_fn, null);
-    return counted_cond_br(state, index, loop_index, block_index, runsOver(state, slice).?, true_fn, false_fn);
+    const runs = if (state.refinements.isCounted(loop_index)) runsOver(state, slice).? else 0; // isn't used then
+    return counted_cond_br(state, index, loop_index, block_index, runs, true_fn, false_fn);
 }
 
 /// The `cond_br` that decides whether a counted loop does another run. Unlike for other conditions,
@@ -343,6 +343,7 @@ pub fn counted_cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
+    if (!state.refinements.isCounted(loop_index)) return runCondBr(state, index, true_fn, false_fn, null);
     if (state.refinements.currentRun(loop_index) >= runs) return runCondBr(state, index, true_fn, false_fn, false);
 
     // Several paths can end the run, e.g. with `continue`. Each skips what follows it, so their
@@ -1153,9 +1154,14 @@ pub fn counted_loop(
     state: State,
     comptime index: usize,
     comptime runs: usize,
+    comptime bases: []const usize,
     comptime body_fn: fn (State) anyerror!void,
 ) !void {
-    return runLoop(state, index, body_fn, runs);
+    // A single run would count as one over all elements if they share an entity
+    const is_exact = for (bases) |base| {
+        if (hasMergedElements(state, base)) break false;
+    } else true;
+    return runLoop(state, index, body_fn, if (is_exact) runs else null);
 }
 
 /// A loop over the elements of a slice. It is a counted loop if the slice has a known length.
@@ -1188,19 +1194,22 @@ fn runsOver(state: State, slice: usize) ?usize {
     return if (len <= max_counted_runs) len else null;
 }
 
-/// Whether a slice can refer to an array whose elements CLR can't tell apart.
-fn hasMergedElements(state: State, slice: usize) bool {
-    const members: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(state.results[slice].refinement.?).*) {
+/// Whether this is, or can refer to, an array whose elements CLR can't tell apart.
+fn hasMergedElements(state: State, base: usize) bool {
+    const gid = state.results[base].refinement orelse return false; // is only made in the loop
+    const members: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(gid).*) {
         .pointer => |*p| (&p.info)[0..1],
         .pointer_union => |p| p.members,
-        else => return false, // refers to nothing
+        else => return isMergedArray(state, gid),
     };
-    for (members) |member| {
-        const target = state.refinements.at(member.to);
-        if (target.* != .@"struct") continue; // not an array with separate elements to begin with
-        if (target.@"struct".is_array and !target.@"struct".hasSeparateElements()) return true;
-    }
+    for (members) |member| if (isMergedArray(state, member.to)) return true;
     return false;
+}
+
+fn isMergedArray(state: State, gid: Gid) bool {
+    const ref = state.refinements.at(gid);
+    if (ref.* != .@"struct") return false; // had no separate elements to begin with
+    return ref.@"struct".is_array and !ref.@"struct".hasSeparateElements();
 }
 
 /// Record how many elements a slice has.
@@ -1973,7 +1982,7 @@ test "a counted loop uses one element per run and exits after the last" {
     runs_seen = 0;
     exits_seen = 0;
     try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
-    try Inst.counted_loop(state, 1, 2, countedLoopBody);
+    try Inst.counted_loop(state, 1, 2, &.{2}, countedLoopBody);
     try std.testing.expectEqual(2, runs_seen);
     try std.testing.expectEqual(1, exits_seen);
     try std.testing.expectEqual(0, refinements.counted_runs.items.len);
@@ -2053,4 +2062,37 @@ test "a loop over a slice isn't counted if the elements share an entity" {
     try Inst.slice_loop(state, 1, 2, sliceLoopBody);
     try std.testing.expect(runs_seen > 0);
     try std.testing.expectEqual(0, counted_seen);
+}
+
+test "a loop with a constant length isn't counted if the elements share an entity" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 8);
+    defer clear_results_list(results, allocator);
+    const element = try refinements.appendEntity(.{ .scalar = .{} });
+    const fields = try allocator.dupe(Gid, &.{ element, element });
+    const array_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .is_array = true, .multiplicity = .region, .type_id = 0 } });
+    results[2].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid } } });
+    tag.splatInit(&refinements, array_gid, &ctx, .defined);
+    tag.splatInit(&refinements, results[2].refinement.?, &ctx, .defined);
+
+    runs_seen = 0;
+    counted_seen = 0;
+    const state = testState(&ctx, results, &refinements);
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+    // The base at 4 is only made in the loop
+    try Inst.counted_loop(state, 1, 1, &.{ 4, 2 }, constantLoopBody);
+    try std.testing.expect(runs_seen > 0);
+    try std.testing.expectEqual(0, counted_seen);
+}
+
+fn constantLoopBody(state: State) anyerror!void {
+    try Inst.apply(state, 5, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.counted_cond_br(state, 6, 1, 5, 1, sliceBodyRuns, sliceBodyExits);
+    try Inst.apply(state, 7, .{ .repeat = .{ .loop_inst = 1 } });
 }

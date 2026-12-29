@@ -840,7 +840,7 @@ load test_helper
     [[ "$output" =~ "part_stored_leak.zig:11:30)" ]]
 }
 
-# These two programs leak, but the elements to free aren't known, so CLR reports a double free.
+# These programs leak, but the elements to free aren't known, so CLR reports a double free.
 
 @test "reports an error when the length of a slice depends on a branch" {
     run compile_and_run "$TEST_CASES/array_elements/loops/slice_length_from_branch.zig"
@@ -870,4 +870,17 @@ load test_helper
     [[ "$output" =~ "slice_middle.zig:5:36)" ]]
     [[ "$output" =~ "called from slice_middle.main" ]]
     [[ "$output" =~ "slice_middle.zig:15:32)" ]]
+}
+
+@test "reports an error when a loop frees only the middle element of an array" {
+    run compile_and_run "$TEST_CASES/array_elements/loops/middle_in_place.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in middle_in_place.main" ]]
+    [[ "$output" =~ "middle_in_place.zig:12:46)" ]]
+    [[ "$output" =~ "'item' previously freed in middle_in_place.main" ]]
+    [[ "$output" =~ "middle_in_place.zig:12:46)" ]]
+    [[ "$output" =~ "originally allocated in middle_in_place.create" ]]
+    [[ "$output" =~ "middle_in_place.zig:5:36)" ]]
+    [[ "$output" =~ "called from middle_in_place.main" ]]
+    [[ "$output" =~ "middle_in_place.zig:11:32)" ]]
 }

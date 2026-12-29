@@ -566,14 +566,7 @@ fn payloadPtrElemPtr(info: *const FnInfo, datum: Data) []const u8 {
 fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
     var accesses: std.ArrayListUnmanaged(Ref) = .empty; // the index of each access
     for (info.tags, info.data) |tag, datum| {
-        const base: Ref, const index: Ref = switch (tag) {
-            .array_elem_val, .slice_elem_val, .ptr_elem_val => .{ datum.bin_op.lhs, datum.bin_op.rhs },
-            .ptr_elem_ptr, .slice_elem_ptr => .{
-                @enumFromInt(info.extra[datum.ty_pl.payload]),
-                @enumFromInt(info.extra[datum.ty_pl.payload + 1]),
-            },
-            else => continue,
-        };
+        const base, const index = elementAccess(info, tag, datum) orelse continue; // does something else
         if (index.toIndex() == null or !holdsPointers(info, base)) continue;
         accesses.append(info.arena, index) catch @panic("out of memory");
     }
@@ -602,6 +595,31 @@ fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
         result.counters.put(info.arena, entry.key_ptr.*, entry.value_ptr.*) catch @panic("out of memory");
     }
     return result;
+}
+
+/// The array, or the pointer or slice to it, and the index of an access to an element.
+fn elementAccess(info: *const FnInfo, tag: Tag, datum: Data) ?struct { Ref, Ref } {
+    return switch (tag) {
+        .array_elem_val, .slice_elem_val, .ptr_elem_val => .{ datum.bin_op.lhs, datum.bin_op.rhs },
+        .ptr_elem_ptr, .slice_elem_ptr => .{
+            @enumFromInt(info.extra[datum.ty_pl.payload]),
+            @enumFromInt(info.extra[datum.ty_pl.payload + 1]),
+        },
+        else => null,
+    };
+}
+
+/// The instructions that make what a loop indexes with its counter, e.g. "2, 7".
+fn sweptBases(info: *const FnInfo, loop: u32) []const u8 {
+    var list: []const u8 = "";
+    for (info.tags, info.data) |tag, datum| {
+        const base, const index = elementAccess(info, tag, datum) orelse continue; // does something else
+        const base_inst = base.toIndex() orelse continue; // a constant, whose elements are never merged
+        const counter = info.counted.counterOf(info.tags, info.data, index) orelse continue; // not a counter
+        if (counter != .run_of or counter.run_of != loop) continue;
+        list = clr_allocator.allocPrint(info.arena, "{s}{s}{d}", .{ list, if (list.len == 0) "" else ", ", @intFromEnum(base_inst) }, null);
+    }
+    return list;
 }
 
 /// Whether this is an array of elements that hold pointers, or a pointer or slice to such elements.
@@ -5148,14 +5166,16 @@ fn generateDotQCondBrLine(arena: std.mem.Allocator, cond_br_idx: u32, condition_
 fn generateLoopLine(info: *const FnInfo, loop_idx: u32, func_index: u32) []const u8 {
     const arena = info.arena;
     if (info.counted.byLoop(loop_idx)) |counted| {
-        const name, const runs = switch (counted.runs) {
-            .constant => |n| .{ "counted_loop", n },
-            .slice => |inst| .{ "slice_loop", inst },
-        };
-        return clr_allocator.allocPrint(arena,
-            \\    try Inst.{s}(state, {d}, {d}, fn_{d}_loop_body_{d});
-            \\
-        , .{ name, loop_idx, runs, func_index, loop_idx }, null);
+        switch (counted.runs) {
+            .constant => |runs| return clr_allocator.allocPrint(arena,
+                \\    try Inst.counted_loop(state, {d}, {d}, &.{{ {s} }}, fn_{d}_loop_body_{d});
+                \\
+            , .{ loop_idx, runs, sweptBases(info, loop_idx), func_index, loop_idx }, null),
+            .slice => |slice| return clr_allocator.allocPrint(arena,
+                \\    try Inst.slice_loop(state, {d}, {d}, fn_{d}_loop_body_{d});
+                \\
+            , .{ loop_idx, slice, func_index, loop_idx }, null),
+        }
     }
     return clr_allocator.allocPrint(arena,
         \\    try Inst.loop(state, {d}, fn_{d}_loop_body_{d});

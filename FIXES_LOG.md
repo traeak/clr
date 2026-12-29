@@ -1024,6 +1024,28 @@ rules out null. C pointers and `allowzero` pointers stay a bitcast.
 
 ---
 
+## Fix: Don't run loops over merged elements exactly
+
+**Date:** 2026-12-28
+
+**Symptom:** `for (items[1..2]) |item| allocator.destroy(item);` passed, although the other
+elements of `items` leak.
+
+**Root Cause:** Taking a slice that starts at another element merges all elements into one
+entity. The loop has a constant length, so it was run exactly, and its only run freed that
+one entity.
+
+**The Fix:** Codegen passes what a loop indexes with its counter to `Inst.counted_loop`. If
+the elements of one of these arrays share an entity, the loop runs like `Inst.loop`. Loops
+over slices already did that.
+
+**Unit Test:** `Inst.test.a loop with a constant length isn't counted if the elements share an entity`
+
+**Integration Test:** `test/integration/array_elements.bats`,
+"reports an error when a loop frees only the middle element of an array"
+
+---
+
 ## Fix: Know the length of slices of short pointer arrays
 
 **Date:** 2026-12-28

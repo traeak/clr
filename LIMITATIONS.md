@@ -105,8 +105,8 @@ prove it, the index stands for every element, so:
 - Writing to `items.len` makes the length unknown. If the pointer to `len` is kept, the
   slice is set again, and the length is then changed through the old pointer, CLR still
   uses the length from before, so a leak can be missed.
-- A `for` loop directly over one middle element, like `items[1..2]`, counts as using every
-  element, so a leak of the others is missed.
+- After pointer arithmetic that doesn't start at element 0, like `items[1..2]`, CLR can't
+  tell the elements apart anymore. A loop that frees them is reported as a double free.
 - A `while` loop with another start or step is reported as a double free as well.
 - In a `while` loop, a leak is missed if `continue` skips freeing the element. The same
   happens when a labeled block is left early, with or without a loop.
