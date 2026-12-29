@@ -2,15 +2,17 @@
 
 ## Status
 
-Step 2 is implemented, with the tuple half of step 1. Type changes 1 to 3 are
-approved and made. Change 4 is approved and not needed before step 3. Steps 3
+Steps 1 and 2 are implemented. Type changes 1 to 3 are approved and made. Change 4 is approved and not needed before step 3. Steps 3
 and 4 are open. The tables below show the state before step 2.
 
-Still open from step 1: the pointer that becomes an optional. The payload is
-marked as non-null, but `cond_br` does not skip the null branch. It can't rely
-on that mark, because stores and HashMap iterators also set it for values that
-are not known to be non-null. The fix needs a separate mark in `NullSafety`,
-which is a type change and not approved yet.
+Step 1 needed one more type change, which was approved later: the state
+`proven_non_null` in `NullSafety`. The existing `non_null` is also set by stores
+and HashMap iterators for values that may be null, so `cond_br` can't skip the
+null branch because of it. Codegen now emits `wrap_optional` for a pointer that
+can't be null, and `bitcast` for C pointers and everything it isn't sure about.
+
+A `null` in an array literal is still not recorded as null, so
+`[_]?*u8{ p, null }` is reported wrongly when both elements are checked.
 
 What differs from the design below:
 

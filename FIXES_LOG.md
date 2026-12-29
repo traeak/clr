@@ -998,6 +998,32 @@ refinements instead of reading global closure state.
 
 ---
 
+## Fix: Skip the null branch of optionals that can't be null
+
+**Date:** 2026-12-28
+
+**Symptom:** `const o: ?*u8 = p; if (o) |q| destroy(q);` was reported as a leak.
+
+**Root Cause:** The branch for null was analyzed although it can't run. There, the
+memory isn't freed, and `p` still refers to it. The state `non_null` can't be
+used to skip that branch, because stores and HashMap iterators also set it for
+values that may be null.
+
+**The Fix:** A new state `proven_non_null`, set only by `wrap_optional`. `cond_br`
+skips the null branch for it, the way it skips the other branch of a known null.
+The state is forgotten in the same places as a known null: ambiguous pointers,
+array elements, atomics, `@memcpy`, `@memset`, `@memmove` and C functions.
+Codegen emits `wrap_optional` instead of `bitcast` if the type of the source
+rules out null. C pointers and `allowzero` pointers stay a bitcast.
+
+**Unit Tests:**
+- `null_safety_test.test.only optionals proven on every path stay proven`
+- `null_safety_test.test.the branch for null can't run if the optional is proven to hold a value`
+
+**Integration Tests:** `test/cases/null_safety/known_non_null/`
+
+---
+
 ## Fix: Track the elements of short pointer arrays separately
 
 **Date:** 2026-12-28

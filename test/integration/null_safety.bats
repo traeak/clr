@@ -220,3 +220,169 @@ load test_helper
     [[ "$output" =~ "unchecked optional unwrap in ambiguous_at_runtime.main" ]]
     [[ "$output" =~ "ambiguous_at_runtime.zig:7:" ]]
 }
+
+# =============================================================================
+# Optionals that can't be null
+# =============================================================================
+
+@test "no error when memory is freed through an optional copy of its pointer" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/optional_from_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when memory is freed through an optional variable" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/optional_variable.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a slice is freed through an optional" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/optional_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when memory is freed through an optional field" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/optional_field.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when memory is freed through an optional parameter" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/optional_argument.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when memory is freed through optional array elements" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/array_element.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a while loop frees an optional and sets it to null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/while_until_null.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a while loop over a non-null optional breaks" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/while_with_break.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when the body of a while loop over an optional returns" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/while_body_returns.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when the branch for a non-null optional returns" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/value_branch_returns.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects leak of memory that an optional refers to" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak.main" ]]
+    [[ "$output" =~ "leak.zig:14:4)" ]]
+    [[ "$output" =~ "allocated in leak.create" ]]
+    [[ "$output" =~ "leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from leak.main" ]]
+    [[ "$output" =~ "leak.zig:11:26)" ]]
+}
+
+@test "detects double free on the null path of a C pointer" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/c_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in c_pointer.read" ]]
+    [[ "$output" =~ "c_pointer.zig:15:21)" ]]
+    [[ "$output" =~ "called from c_pointer.main" ]]
+    [[ "$output" =~ "c_pointer.zig:20:15)" ]]
+    [[ "$output" =~ "'other' previously freed in c_pointer.read" ]]
+    [[ "$output" =~ "c_pointer.zig:14:21)" ]]
+    [[ "$output" =~ "originally allocated in c_pointer.create" ]]
+    [[ "$output" =~ "c_pointer.zig:5:36)" ]]
+}
+
+@test "detects leak when an optional may have been set to null by a function" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/reassigned.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in reassigned.main" ]]
+    [[ "$output" =~ "reassigned.zig:25:4)" ]]
+    [[ "$output" =~ "allocated in reassigned.create" ]]
+    [[ "$output" =~ "reassigned.zig:5:36)" ]]
+    [[ "$output" =~ "called from reassigned.main" ]]
+    [[ "$output" =~ "reassigned.zig:21:26)" ]]
+}
+
+@test "detects leak when one branch sets an optional to null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/null_in_one_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in null_in_one_branch.main" ]]
+    [[ "$output" =~ "null_in_one_branch.zig:21:4)" ]]
+    [[ "$output" =~ "allocated in null_in_one_branch.create" ]]
+    [[ "$output" =~ "null_in_one_branch.zig:5:36)" ]]
+    [[ "$output" =~ "called from null_in_one_branch.main" ]]
+    [[ "$output" =~ "null_in_one_branch.zig:17:26)" ]]
+}
+
+@test "detects leak when an optional may have been set to null through a pointer" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/null_through_either_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in null_through_either_pointer.main" ]]
+    [[ "$output" =~ "null_through_either_pointer.zig:23:4)" ]]
+    [[ "$output" =~ "allocated in null_through_either_pointer.create" ]]
+    [[ "$output" =~ "null_through_either_pointer.zig:5:36)" ]]
+    [[ "$output" =~ "called from null_through_either_pointer.main" ]]
+    [[ "$output" =~ "null_through_either_pointer.zig:17:26)" ]]
+}
+
+@test "detects leak when any element may have been set to null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/null_element_at_runtime_index.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in null_element_at_runtime_index.main" ]]
+    [[ "$output" =~ "null_element_at_runtime_index.zig:17:4)" ]]
+    [[ "$output" =~ "allocated in null_element_at_runtime_index.create" ]]
+    [[ "$output" =~ "null_element_at_runtime_index.zig:5:36)" ]]
+    [[ "$output" =~ "called from null_element_at_runtime_index.main" ]]
+    [[ "$output" =~ "null_element_at_runtime_index.zig:11:26)" ]]
+}
+
+@test "detects leak after memset with null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/memset_null.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in memset_null.main" ]]
+    [[ "$output" =~ "memset_null.zig:15:4)" ]]
+    [[ "$output" =~ "allocated in memset_null.create" ]]
+    [[ "$output" =~ "memset_null.zig:5:36)" ]]
+    [[ "$output" =~ "called from memset_null.main" ]]
+    [[ "$output" =~ "memset_null.zig:11:26)" ]]
+}
+
+@test "detects leak after memcpy of nulls" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/memcpy_null.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in memcpy_null.main" ]]
+    [[ "$output" =~ "memcpy_null.zig:17:4)" ]]
+    [[ "$output" =~ "allocated in memcpy_null.create" ]]
+    [[ "$output" =~ "memcpy_null.zig:5:36)" ]]
+    [[ "$output" =~ "called from memcpy_null.main" ]]
+    [[ "$output" =~ "memcpy_null.zig:11:26)" ]]
+}
+
+@test "detects leak after an atomic store of null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/atomic_null.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in atomic_null.main" ]]
+    [[ "$output" =~ "atomic_null.zig:15:4)" ]]
+    [[ "$output" =~ "allocated in atomic_null.create" ]]
+    [[ "$output" =~ "atomic_null.zig:5:36)" ]]
+    [[ "$output" =~ "called from atomic_null.main" ]]
+    [[ "$output" =~ "atomic_null.zig:11:26)" ]]
+}
+
+@test "detects leak when an extern function may set an optional to null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_non_null/extern_call.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in extern_call.main" ]]
+    [[ "$output" =~ "extern_call.zig:17:4)" ]]
+    [[ "$output" =~ "allocated in extern_call.create" ]]
+    [[ "$output" =~ "extern_call.zig:7:36)" ]]
+    [[ "$output" =~ "called from extern_call.main" ]]
+    [[ "$output" =~ "extern_call.zig:13:26)" ]]
+}

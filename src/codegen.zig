@@ -428,6 +428,49 @@ fn payloadWrapErrunionPayload(info: *const FnInfo, datum: Data) []const u8 {
 
 /// Payload for wrap_optional - wraps a value in an optional (non-null case).
 /// Takes a payload value and creates an optional containing that value.
+/// Whether a cast turns a pointer that can't be null into an optional. The compiler uses the same
+/// cast for pointers that can be null, e.g. C pointers. Those stay a bitcast, and so does everything
+/// whose type isn't known here.
+fn wrapsNonNullPointer(info: *const FnInfo, datum: Data) bool {
+    const result_type_index = datum.ty_op.ty.ip_index;
+    if (isWellKnownType(result_type_index)) return false; // none of them is an optional pointer
+    const result_type = info.ip.indexToKey(result_type_index);
+    if (result_type != .opt_type or !isNonNullPointer(info.ip, result_type.opt_type)) return false;
+    // Constants already have the type of the result
+    const operand = datum.ty_op.operand.toIndex() orelse return false;
+    const operand_type = operandType(info, @intFromEnum(operand)) orelse return false;
+    return isNonNullPointer(info.ip, operand_type);
+}
+
+/// Function pointers aren't included, they are tracked as functions.
+fn isNonNullPointer(ip: *const InternPool, ty: InternPool.Index) bool {
+    const key = ip.indexToKey(ty);
+    if (key != .ptr_type) return false;
+    const pointer = key.ptr_type;
+    if (pointer.flags.size == .c or pointer.flags.is_allowzero) return false;
+    return ip.indexToKey(pointer.child) != .func_type;
+}
+
+/// The type of an instruction that can produce a pointer. Null for others.
+fn operandType(info: *const FnInfo, inst: usize) ?InternPool.Index {
+    if (getInstResultType(info.ip, info.tags, info.data, inst)) |ty| return ty;
+    if (inst >= info.tags.len or inst >= info.data.len) return null;
+    const datum = info.data[inst];
+    return switch (info.tags[inst]) {
+        .arg => datum.arg.ty.toIntern(),
+        .ret_ptr => datum.ty.toIntern(),
+        .unwrap_errunion_payload, .optional_payload, .slice_ptr, .array_to_slice => datum.ty_op.ty.toIntern(),
+        .struct_field_ptr, .agg_field_val, .field_parent_ptr, .ptr_elem_ptr, .slice_elem_ptr, .ptr_add, .ptr_sub => datum.ty_pl.ty.toIntern(),
+        .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+            const callee = datum.pl_op.operand.toInterned() orelse return null; // called through a pointer
+            var callee_type = info.ip.indexToKey(info.ip.typeOf(callee));
+            if (callee_type == .ptr_type) callee_type = info.ip.indexToKey(callee_type.ptr_type.child);
+            return if (callee_type == .func_type) callee_type.func_type.return_type else null;
+        },
+        else => null,
+    };
+}
+
 fn payloadWrapOptional(info: *const FnInfo, datum: Data) []const u8 {
     const operand = datum.ty_op.operand;
     const src_str = srcString(info, operand);
@@ -1098,7 +1141,12 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
         },
         else => blk: {
             const tag_payload = payload(info, tag, datum, arg_counter, inst_index);
-            const result = clr_allocator.allocPrint(info.arena, "    try Inst.apply(state, {d}, .{{ .{s} = {s} }});\n", .{ inst_index, altName(tag), tag_payload }, null);
+            const name = switch (tag) {
+                // Both have the same payload
+                .bit_cast, .bit_cast_safe, .ptr_cast => if (wrapsNonNullPointer(info, datum)) "wrap_optional" else altName(tag),
+                else => altName(tag),
+            };
+            const result = clr_allocator.allocPrint(info.arena, "    try Inst.apply(state, {d}, .{{ .{s} = {s} }});\n", .{ inst_index, name, tag_payload }, null);
             break :blk result;
         },
     };

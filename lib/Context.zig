@@ -193,9 +193,9 @@ pub fn buildPathName(self: *Context, results: []const Inst, refinements: *Refine
             };
             return self.buildPathName(results, refinements, ptr);
         },
-        .bitcast => |bc| {
-            // A cast keeps the name of what it casts
-            const src = switch (bc.src) {
+        inline .bitcast, .wrap_optional => |cast| {
+            // A cast keeps the name of what it casts, also a cast to an optional
+            const src = switch (cast.src) {
                 .inst => |idx| idx,
                 .interned, .fnptr => return null,
             };

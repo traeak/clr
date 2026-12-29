@@ -828,3 +828,46 @@ test "code after a known null that jumps past it is analyzed as if the value exi
 test "a known null that reaches unreachable is reported" {
     try std.testing.expectError(error.NullUnwrap, known_null_branches.run(known_null_branches.fails));
 }
+
+test "only optionals proven on every path stay proven" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const NullSafety = @import("null_safety.zig").NullSafety;
+    const proven: NullSafety = .{ .proven_non_null = test_meta };
+    const Case = struct { other: NullSafety, expected: std.meta.Tag(NullSafety) };
+    const cases = [_]Case{
+        .{ .other = proven, .expected = .proven_non_null },
+        .{ .other = .{ .non_null = test_meta }, .expected = .non_null },
+        .{ .other = .{ .null = test_meta }, .expected = .unknown },
+        .{ .other = .{ .unknown = {} }, .expected = .unknown },
+    };
+    for (cases) |case| {
+        for ([_][2]NullSafety{ .{ proven, case.other }, .{ case.other, proven } }) |states| {
+            const merged = try testOptional(&refinements, .{ .unknown = {} });
+            var results: [1]Inst = @splat(.{});
+            const state = testState(&ctx, &results, &refinements);
+            const branch_gids = [_]?Gid{ try testOptional(&refinements, states[0]), try testOptional(&refinements, states[1]) };
+            try NullSafety.merge(&ctx, .cond_br, &refinements, merged, &.{ state, state }, &branch_gids);
+            try std.testing.expectEqual(case.expected, nullState(&refinements, merged));
+        }
+    }
+}
+
+test "the branch for null can't run if the optional is proven to hold a value" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [3]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    results[1].refinement = try testOptional(&refinements, .{ .proven_non_null = test_meta });
+    results[2].inst_tag = .{ .is_non_null = .{ .src = .{ .inst = 1 } } };
+
+    const for_null: tag.CondBr = .{ .branch = false, .condition_idx = 2 };
+    try std.testing.expectError(error.BranchCannotRun, Inst.apply(state, 0, .{ .cond_br = for_null }));
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = true, .condition_idx = 2 } });
+
+    // A check alone doesn't prove anything
+    results[1].refinement = try testOptional(&refinements, .{ .non_null = test_meta });
+    try Inst.apply(state, 0, .{ .cond_br = for_null });
+}

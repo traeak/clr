@@ -451,7 +451,12 @@ fn skipBranch(state: State, comptime branch_fn: fn (State) anyerror!void, branch
     const params = branch.results[0].inst_tag.?.cond_br; // the first thing a branch function applies
     const other_fails = !other.branch_returns.?.* and endsInUnreachable(other.results);
     const block_idx = enclosingBlock(state.results, params.condition_idx.?);
-    if (!other_fails and (continuesAfter(state, other, block_idx) or isWhileBody(state, block_idx))) {
+    const goes_on = if (isWhileBody(state, block_idx))
+        // The skipped branch is the body, or the exit and then the body has to go on
+        params.branch or !other.branch_returns.?.* or continuesAfter(state, other, state.ctx.loop_stack.getLast().block_idx)
+    else
+        continuesAfter(state, other, block_idx);
+    if (!other_fails and goes_on) {
         branch.branch_returns.?.* = true;
         return;
     }
