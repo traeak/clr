@@ -1215,9 +1215,29 @@ pub fn sampled_loop(
     return runLoop(state, index, body_fn, if (is_exact) Refinements.sample_len else null, is_exact);
 }
 
+/// Whether a loop that indexes these globals with its counter can be run once per element. The lists
+/// are like those of `sampled_loop`, but hold the addresses of globals. `is_sampled` is false if every
+/// run uses an element of its own.
+pub fn globalsFitLoop(state: State, comptime same_length: []const u32, comptime others: []const u32, comptime is_sampled: bool) bool {
+    for (same_length) |ip_idx| {
+        const gid = state.refinements.getGlobal(ip_idx) orelse continue; // a constant table, which never changes
+        if (gidHasMergedElements(state, gid)) return false;
+        if (is_sampled and !gidRefersToSample(state, gid)) return false;
+    }
+    for (others) |ip_idx| {
+        const gid = state.refinements.getGlobal(ip_idx) orelse continue; // a constant table, which never changes
+        if (gidHasMergedElements(state, gid)) return false;
+        if (is_sampled and gidRefersToSample(state, gid)) return false;
+    }
+    return true;
+}
+
 /// Whether this is, or can refer to, an array with more elements than CLR tracks.
 fn refersToSample(state: State, base: usize) bool {
-    const gid = state.results[base].refinement.?; // checked by the caller
+    return gidRefersToSample(state, state.results[base].refinement.?); // checked by the caller
+}
+
+fn gidRefersToSample(state: State, gid: Gid) bool {
     const members: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(gid).*) {
         .pointer => |*p| (&p.info)[0..1],
         .pointer_union => |p| p.members,
@@ -1254,7 +1274,10 @@ fn runsOver(state: State, slice: usize) ?usize {
 
 /// Whether this is, or can refer to, an array whose elements CLR can't tell apart.
 fn hasMergedElements(state: State, base: usize) bool {
-    const gid = state.results[base].refinement orelse return false; // is only made in the loop
+    return gidHasMergedElements(state, state.results[base].refinement orelse return false); // is only made in the loop
+}
+
+fn gidHasMergedElements(state: State, gid: Gid) bool {
     const members: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(gid).*) {
         .pointer => |*p| (&p.info)[0..1],
         .pointer_union => |p| p.members,
@@ -1290,6 +1313,12 @@ pub fn setSampled(state: State, array_inst: usize) !void {
 pub fn mergeElements(state: State, pointer: usize) void {
     const gid = state.results[pointer].refinement orelse return; // not tracked, like in `Bitcast`
     tag.collapsePointedToArrays(state.refinements, gid);
+}
+
+/// A constant slice of a global doesn't start with the first element, or covers a part of a sampled
+/// array. The elements that it is about to be used with can't be told apart.
+pub fn mergeGlobalElements(state: State, comptime ip_idx: u32) void {
+    tag.collapsePointedToArrays(state.refinements, state.refinements.getGlobal(ip_idx).?); // codegen registers it
 }
 
 /// Give a value that was loaded as an array of `len` elements that many. If they come from a sampled

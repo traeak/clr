@@ -1390,6 +1390,43 @@ test "the initial value of a global is kept whether it is reported before or aft
     }
 }
 
+test "parts of a global are linked to it whether or not the whole global is used" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    const nav_idx = 5;
+    const from_nav: clr.GlobalInfo = .{ .ip_idx = undefined, .type_str = ".{ .scalar = .{} }", .children = .{ .scalar = {} } };
+    for ([_]bool{ true, false }) |uses_whole| {
+        clr.resetGlobals();
+        defer clr.resetGlobals();
+        clr.registerNavGlobal(nav_idx, from_nav);
+        // Not reported, because it is declared elsewhere
+        clr.registerGlobalPart(203, .{ .nav_idx = nav_idx + 1, .path = &.{.{ .element = 1 }} });
+        // The element is found first, e.g. in another function
+        clr.registerGlobalPart(201, .{ .nav_idx = nav_idx, .path = &.{ .{ .field = 1 }, .{ .element = 3 } } });
+        clr.registerGlobalPart(202, .{ .nav_idx = nav_idx, .path = &.{}, .slice = .{ .first = 1, .len = 2, .array_len = 5 } });
+        if (uses_whole) {
+            _ = clr.registerGlobalWithNav(100, nav_idx, "from function", null, .{ .scalar = {} });
+            _ = clr.registerGlobalWithNav(101, nav_idx, "from function", null, .{ .scalar = {} }); // e.g. a const pointer
+        }
+        clr.applyNavGlobals();
+
+        const root: u32 = if (uses_whole) 100 else clr.unusedGlobalId(nav_idx);
+        const result = codegen.epilogue(123, ".{ .void = {} }", &.{});
+        for ([_][]const u8{
+            try std.fmt.allocPrint(std.testing.allocator, ".{{ .ip_idx = {d}, .ty = .{{ .scalar = .{{}} }}", .{root}),
+            try std.fmt.allocPrint(std.testing.allocator, "    refinements.addGlobalPart({d}, 201, &.{{ .{{ .field = 1 }}, .{{ .element = 3 }} }});\n", .{root}),
+            try std.fmt.allocPrint(std.testing.allocator, "    refinements.addGlobalSlice({d}, 202, &.{{  }}, 1, 2, 5);\n", .{root}),
+        }) |expected| {
+            defer std.testing.allocator.free(expected);
+            try std.testing.expect(std.mem.indexOf(u8, result, expected) != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, result, "203") == null);
+        const alias = "    refinements.addGlobalPart(100, 101, &.{  });\n";
+        try std.testing.expectEqual(uses_whole, std.mem.indexOf(u8, result, alias) != null);
+    }
+}
+
 test "only whole names of descriptor functions are intercepted" {
     for ([_][]const u8{ "Io.File.close", "Io.Dir.openFile", "os.linux.close", "os.linux.errno__func_1234", "posix.openat" }) |fqn| {
         try std.testing.expect(codegen.shouldIntercept(fqn));

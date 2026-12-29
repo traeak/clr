@@ -541,7 +541,11 @@ fn elementPayload(info: *const FnInfo, base_str: []const u8, index_ref: Ref) []c
 }
 
 fn constantIndex(info: *const FnInfo, ref: Ref) ?u64 {
-    const key = info.ip.indexToKey(ref.toInterned() orelse return null);
+    return constantInt(info.ip, ref.toInterned() orelse return null);
+}
+
+fn constantInt(ip: *const InternPool, index: InternPool.Index) ?u64 {
+    const key = ip.indexToKey(index);
     if (key != .int) return null; // e.g. undefined
     return switch (key.int.storage) {
         .u64 => |value| value,
@@ -605,6 +609,10 @@ fn isLong(counted: counted_loops.CountedLoop) bool {
 
 /// The number of elements of an array, or of the array that a pointer points to. Null for a slice.
 fn arrayLength(info: *const FnInfo, base: Ref) ?u64 {
+    if (base.toInterned()) |value| {
+        const key = info.ip.indexToKey(value);
+        if (key == .slice) return constantInt(info.ip, key.slice.len);
+    }
     const element = elementType(info, base) orelse return null; // not known
     return if (element.len == 0) null else element.len;
 }
@@ -639,6 +647,23 @@ fn sweptBases(info: *const FnInfo, loop: u32, which: enum { all, same_length, ot
             if (is_same != (which == .same_length)) continue;
         }
         list = clr_allocator.allocPrint(info.arena, "{s}{s}{d}", .{ list, if (list.len == 0) "" else ", ", @intFromEnum(base_inst) }, null);
+    }
+    return list;
+}
+
+/// Like `sweptBases`, but lists the InternPool indices of constants, which can be addresses of globals.
+fn sweptConstants(info: *const FnInfo, loop: u32, which: enum { same_length, others }) []const u8 {
+    const counted = info.counted.byLoop(loop).?;
+    var list: []const u8 = "";
+    for (info.tags, info.data) |tag, datum| {
+        const base, const index = elementAccess(info, tag, datum) orelse continue; // does something else
+        const base_value = base.toInterned() orelse continue; // see sweptBases
+        const counter = info.counted.counterOf(info.tags, info.data, index) orelse continue; // not a counter
+        if (counter != .run_of or counter.run_of != loop) continue;
+        const is_same = counted.runs == .constant and arrayLength(info, base) == counted.runs.constant;
+        if (is_same != (which == .same_length)) continue;
+        registerAddress(info, base_value); // merges the elements before the loop if that is needed
+        list = clr_allocator.allocPrint(info.arena, "{s}{s}{d}", .{ list, if (list.len == 0) "" else ", ", @intFromEnum(base_value) }, null);
     }
     return list;
 }
@@ -1266,8 +1291,7 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
                                     clr_allocator.allocPrint(info.arena, ".{{ .inst = {d} }}", .{@intFromEnum(idx)}, null)
                                 else if (datum.bin_op.lhs.toInterned()) |ptr_interned_idx| blk2: {
                                     // Register globals (side effect)
-                                    _ = tryFieldPtrRef(info, ptr_interned_idx);
-                                    _ = tryGlobalRef(info, ptr_interned_idx);
+                                    registerAddress(info, ptr_interned_idx);
                                     const ptr_ip_idx: u32 = @intFromEnum(ptr_interned_idx);
                                     const ptr_ty = info.ip.typeOf(ptr_interned_idx);
                                     const ptr_ty_str = typeToString(null, null, info.arena, info.ip, ptr_ty);
@@ -1468,8 +1492,7 @@ fn srcString(info: *const FnInfo, ref: Ref) []const u8 {
 
         // Try to register as global (side effect: adds to global_map if applicable)
         // We call these for their side effects, not their return values
-        _ = tryFieldPtrRef(info, interned_idx);
-        _ = tryGlobalRef(info, interned_idx);
+        registerAddress(info, interned_idx);
 
         // Determine type string for this interned value
         const ty = ip.typeOf(interned_idx);
@@ -1559,6 +1582,151 @@ fn activeUnionFieldIndex(ip: *const InternPool, interned_idx: InternPool.Index) 
     const int_key = ip.indexToKey(tag_key.enum_tag.int);
     if (int_key != .int) return null;
     return @intCast(int_key.int.storage.u64);
+}
+
+/// Register the global that a constant refers to, if it is an address in one.
+fn registerAddress(info: *const FnInfo, interned_idx: InternPool.Index) void {
+    if (tryFieldPtrRef(info, interned_idx) != null) return;
+    if (tryGlobalRef(info, interned_idx) != null) return;
+    tryGlobalPart(info, interned_idx);
+}
+
+/// A place in a global that a constant address leads to.
+const Place = struct {
+    nav_idx: InternPool.Nav.Index,
+    /// Leads to a value of type `ty`
+    path: std.ArrayListUnmanaged(clr.PartStep) = .empty,
+    ty: InternPool.Index,
+    /// How many bytes after the start of that value the place is
+    offset: u64,
+};
+
+/// Register constant addresses of elements like `&slots[3]`, of parts that are nested deeper, and
+/// constant slices like `slots[1..3]`.
+fn tryGlobalPart(info: *const FnInfo, interned_idx: InternPool.Index) void {
+    const ip = info.ip;
+    if (info.zcu == null) return; // unit tests don't know the sizes of types
+    var len: ?u64 = null;
+    const pointer = switch (ip.indexToKey(interned_idx)) {
+        .ptr => |ptr| ptr,
+        .slice => |slice| blk: {
+            len = constantInt(ip, slice.len);
+            if (len == null or len == 0) return; // an empty slice refers to no elements
+            const ptr = ip.indexToKey(slice.ptr);
+            break :blk if (ptr == .ptr) ptr.ptr else return; // undefined
+        },
+        else => return,
+    };
+    const pointer_type = ip.indexToKey(pointer.ty).ptr_type;
+    if (pointer_type.packed_offset.host_size != 0) return; // bits of a packed struct
+    const child = pointer_type.child;
+    const place = globalPlace(info, pointer) orelse return;
+
+    if (pointer_type.flags.size == .one) {
+        var exact = place;
+        exact.path = place.path.clone(info.arena) catch @panic("out of memory");
+        while (exact.offset != 0 or exact.ty != child) {
+            if (!stepInto(info, &exact)) break;
+        } else return registerPart(interned_idx, exact, null);
+    }
+
+    // A slice, a many-pointer, or a pointer to an array that is only a part of another array
+    var element = child;
+    if (pointer_type.flags.size == .one) {
+        const child_key = ip.indexToKey(child);
+        if (child_key != .array_type) return; // the memory is used as another type
+        element = child_key.array_type.child;
+        len = child_key.array_type.len;
+        if (len == 0) return;
+    }
+    var array = place;
+    while (true) {
+        const key = ip.indexToKey(array.ty);
+        if (key == .array_type and key.array_type.child == element) {
+            const size = AirType.fromInterned(element).abiSize(info.zcu.?);
+            if (size == 0) return; // there is no memory
+            if (array.offset % size == 0) {
+                const first = array.offset / size;
+                registerPart(interned_idx, array, .{ .first = first, .len = len, .array_len = key.array_type.len });
+                const merged = info.merged_slices orelse return; // only null in unit tests
+                if (elementContent(ip, element, 0) != .pointers) return; // has no separate elements
+                // An index into the slice counts from another element, or the sample isn't one of the slice
+                if (first != 0 or (len != key.array_type.len and isSampledArray(ip, key.array_type))) {
+                    merged.append(info.arena, @intFromEnum(interned_idx)) catch @panic("out of memory");
+                }
+                return;
+            }
+        }
+        if (!stepInto(info, &array)) return; // the memory is used as another type
+    }
+}
+
+fn registerPart(interned_idx: InternPool.Index, place: Place, slice: ?clr.GlobalPart.Slice) void {
+    clr.registerGlobalPart(@intFromEnum(interned_idx), .{
+        .nav_idx = @intFromEnum(place.nav_idx),
+        .path = clr_allocator.allocator().dupe(clr.PartStep, place.path.items) catch @panic("out of memory"),
+        .slice = slice,
+    });
+}
+
+/// Where a pointer points to, if that is in a global that is tracked.
+fn globalPlace(info: *const FnInfo, pointer: InternPool.Key.Ptr) ?Place {
+    const ip = info.ip;
+    switch (pointer.base_addr) {
+        .nav => |nav_idx| {
+            const nav = ip.getNav(nav_idx);
+            const resolved = nav.resolved orelse return null; // nothing is known about it
+            if (resolved.@"const") return null; // constants aren't tracked
+            if (!std.mem.startsWith(u8, nav.fqn.toSlice(ip), info.root_name)) return null; // only user globals are
+            return .{ .nav_idx = nav_idx, .ty = resolved.type, .offset = pointer.byte_offset };
+        },
+        .field => |field| {
+            const base_key = ip.indexToKey(field.base);
+            if (base_key != .ptr) return null; // not an address
+            var place = globalPlace(info, base_key.ptr) orelse return null;
+            const container = ip.indexToKey(base_key.ptr.ty).ptr_type.child;
+            if (ip.indexToKey(container) != .struct_type) return null; // a union, slice or tuple
+            while (place.offset != 0 or place.ty != container) {
+                if (!stepInto(info, &place)) return null;
+            }
+            place.path.append(info.arena, .{ .field = @intCast(field.index) }) catch @panic("out of memory");
+            place.ty = ip.loadStructType(container).field_types.get(ip)[@intCast(field.index)];
+            place.offset = pointer.byte_offset;
+            return place;
+        },
+        else => return null, // e.g. the payload of an optional
+    }
+}
+
+/// Continue with the element or field at the offset. False if there is none.
+fn stepInto(info: *const FnInfo, place: *Place) bool {
+    const ip = info.ip;
+    switch (ip.indexToKey(place.ty)) {
+        .array_type => |array| {
+            const size = AirType.fromInterned(array.child).abiSize(info.zcu.?);
+            if (size == 0 or place.offset / size >= array.len) return false; // no memory, or the end
+            place.path.append(info.arena, .{ .element = @intCast(place.offset / size) }) catch @panic("out of memory");
+            place.offset %= size;
+            place.ty = array.child;
+            return true;
+        },
+        .struct_type => {
+            const struct_type = ip.loadStructType(place.ty);
+            // The compiler refers to the fields of other structs by index
+            if (struct_type.layout != .@"extern") return false;
+            var found: ?usize = null;
+            const offsets = struct_type.field_offsets.get(ip);
+            for (offsets, 0..) |offset, i| {
+                if (offset <= place.offset) found = i;
+            }
+            const index = found orelse return false; // has no fields
+            place.path.append(info.arena, .{ .field = index }) catch @panic("out of memory");
+            place.offset -= offsets[index];
+            place.ty = struct_type.field_types.get(ip)[index];
+            return true;
+        },
+        else => return false,
+    }
 }
 
 /// Check if an interned value is a pointer to a user global variable.
@@ -1750,6 +1918,9 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
                     // The base pointer should have nav as its base_addr
                     switch (base_ptr_key.ptr.base_addr) {
                         .nav => |nav| {
+                            // A struct inside of another one, or in an array. tryGlobalPart handles these.
+                            if (base_ptr_key.ptr.byte_offset != 0) return null;
+                            if (ip.indexToKey(base_ptr_key.ptr.ty).ptr_type.child != ip.getNav(nav).resolved.?.type) return null;
                             nav_idx = nav;
                         },
                         else => return null, // Base isn't a nav-based pointer
@@ -1813,6 +1984,11 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
     const struct_type = ip.loadStructType(container_type);
     const field_types = struct_type.field_types.get(ip);
     const num_fields = field_types.len;
+
+    // The address can also be that of a part of the field, which tryGlobalPart handles
+    const address_type = ip.indexToKey(ptr.ty).ptr_type;
+    if (address_type.flags.size != .one or address_type.child != field_types[field_index]) return null;
+    if (ptr.base_addr == .field and ptr.byte_offset != 0) return null;
 
     // For a variable, the resolved value is its initializer. It says which fields start undefined.
     const init_val = nav.resolved.?.value;
@@ -2707,8 +2883,7 @@ fn payloadStore(info: *const FnInfo, datum: Data) []const u8 {
         clr_allocator.allocPrint(info.arena, ".{{ .inst = {d} }}", .{@intFromEnum(idx)}, null)
     else if (datum.bin_op.lhs.toInterned()) |interned_idx| blk: {
         // Register globals (side effect)
-        _ = tryFieldPtrRef(info, interned_idx);
-        _ = tryGlobalRef(info, interned_idx);
+        registerAddress(info, interned_idx);
         const ip_idx: u32 = @intFromEnum(interned_idx);
         const ty = info.ip.typeOf(interned_idx);
         const ty_str = typeToString(null, null, info.arena, info.ip, ty);
@@ -2759,8 +2934,7 @@ fn payloadLoad(info: *const FnInfo, datum: Data, inst_index: usize) []const u8 {
         return clr_allocator.allocPrint(info.arena, ".{{ .ptr = .{{ .inst = {d} }}{s}{s} }}", .{ ptr, rmw_str, name_str }, null);
     } else if (datum.ty_op.operand.toInterned()) |interned_idx| {
         // Register globals and pointers to their fields (side effect)
-        _ = tryFieldPtrRef(info, interned_idx);
-        _ = tryGlobalRef(info, interned_idx);
+        registerAddress(info, interned_idx);
         const ip_idx: u32 = @intFromEnum(interned_idx);
         const ty = info.ip.typeOf(interned_idx);
         const ty_str = typeToString(null, null, info.arena, info.ip, ty);
@@ -5148,6 +5322,7 @@ fn generateOneFunction(
     while (stack.items.len > 0) {
         const instr = stack.pop().?;
         var line: []const u8 = undefined;
+        if (info.merged_slices) |merged| merged.clearRetainingCapacity();
 
         if (instr.is_noop) {
             // Generate noop for unreferenced instruction
@@ -5193,6 +5368,10 @@ fn generateOneFunction(
         } else {
             line = _instLine(info, instr.tag, instr.datum, instr.idx, &arg_counter);
         }
+
+        if (info.merged_slices) |merged| for (merged.items) |ip_idx| {
+            line = clr_allocator.allocPrint(info.arena, "    Inst.mergeGlobalElements(state, {d});\n{s}", .{ ip_idx, line }, line.len + 64);
+        };
 
         lines.append(info.arena, line) catch @panic("out of memory");
         total_len += line.len;
@@ -5300,6 +5479,22 @@ fn generateDotQCondBrLine(arena: std.mem.Allocator, cond_br_idx: u32, condition_
 
 /// Generate the Inst.loop call line with body function reference
 fn generateLoopLine(info: *const FnInfo, loop_idx: u32, func_index: u32) []const u8 {
+    const line = generateLoopCall(info, loop_idx, func_index);
+    const counted = info.counted.byLoop(loop_idx) orelse return line;
+    const same_length = sweptConstants(info, loop_idx, .same_length);
+    const others = sweptConstants(info, loop_idx, .others);
+    if (same_length.len == 0 and others.len == 0) return line;
+    // What the loop indexes can be a global, whose elements may not be told apart
+    return clr_allocator.allocPrint(info.arena,
+        \\    if (Inst.globalsFitLoop(state, &.{{ {s} }}, &.{{ {s} }}, {})) {{
+        \\{s}    }} else {{
+        \\    try Inst.loop(state, {d}, fn_{d}_loop_body_{d});
+        \\    }}
+        \\
+    , .{ same_length, others, isLong(counted) or counted.runs == .slice, line, loop_idx, func_index, loop_idx }, null);
+}
+
+fn generateLoopCall(info: *const FnInfo, loop_idx: u32, func_index: u32) []const u8 {
     const arena = info.arena;
     if (info.counted.byLoop(loop_idx)) |counted| {
         switch (counted.runs) {
@@ -5544,6 +5739,26 @@ pub fn emitGetFieldId(field_map: *clr.FieldHashMap) []const u8 {
 }
 
 /// Format ChildInfo union for code generation
+fn formatGlobalParts(parts: []const clr.LinkedPart) []const u8 {
+    const allocator = clr_allocator.allocator();
+    var result: std.ArrayListUnmanaged(u8) = .empty;
+    for (parts) |linked| {
+        var path: []const u8 = "";
+        for (linked.part.path) |step| {
+            const separator = if (path.len == 0) "" else ", ";
+            path = switch (step) {
+                inline else => |i| clr_allocator.allocPrint(allocator, "{s}{s}.{{ .{s} = {d} }}", .{ path, separator, @tagName(step), i }, null),
+            };
+        }
+        const line = if (linked.part.slice) |slice| blk: {
+            const len = if (slice.len) |len| clr_allocator.allocPrint(allocator, "{d}", .{len}, null) else "null";
+            break :blk clr_allocator.allocPrint(allocator, "    refinements.addGlobalSlice({d}, {d}, &.{{ {s} }}, {d}, {s}, {d});\n", .{ linked.root, linked.ip_idx, path, slice.first, len, slice.array_len }, null);
+        } else clr_allocator.allocPrint(allocator, "    refinements.addGlobalPart({d}, {d}, &.{{ {s} }});\n", .{ linked.root, linked.ip_idx, path }, null);
+        result.appendSlice(allocator, line) catch @panic("out of memory");
+    }
+    return result.items;
+}
+
 fn formatChildInfo(children: clr.ChildInfo) []const u8 {
     const allocator = clr_allocator.allocator();
     return switch (children) {
@@ -5609,6 +5824,8 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
     }
     global_defs_str.appendSlice(clr_allocator.allocator(), "\n};\n") catch @panic("out of memory");
 
+    const parts_init = formatGlobalParts(clr.linkedGlobalParts(clr_allocator.allocator()));
+
     // Generate the return slot initialization
     const return_slot_init = if (return_type) |rt|
         clr_allocator.allocPrint(clr_allocator.allocator(),
@@ -5670,7 +5887,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
         \\
         \\{s}
         \\    defer refinements.deinit();
-        \\{s}{s}
+        \\{s}{s}{s}
         \\
         \\    _ = fn_{d}(&ctx, &refinements, return_gid, {s}) catch |err| {{
         \\        std.debug.print("Error: {{}}\\n", .{{err}});
@@ -5685,7 +5902,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
         \\    }};
         \\}}
         \\
-    , .{ global_defs_str.items, init_call, return_slot_init, args_init.items, entrypoint_index, args_ref }, global_defs_str.items.len + return_slot_init.len + args_init.items.len + 4096);
+    , .{ global_defs_str.items, init_call, parts_init, return_slot_init, args_init.items, entrypoint_index, args_ref }, global_defs_str.items.len + parts_init.len + return_slot_init.len + args_init.items.len + 4096);
 }
 
 /// Generate a stub function for a missing call target

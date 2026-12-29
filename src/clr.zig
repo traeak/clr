@@ -75,6 +75,11 @@ pub const FnInfo = struct {
     call_targets: *std.ArrayListUnmanaged(CallTarget) = undefined,
     /// Loops that the runtime runs exactly, and the values of their counters
     counted: counted_loops.Result = .{},
+    /// Knows the sizes of types. Null in unit tests.
+    zcu: ?*const Zcu = null,
+    /// Constant slices of globals that the current instruction uses, and whose elements have to be
+    /// merged before. Null in unit tests.
+    merged_slices: ?*std.ArrayListUnmanaged(u32) = null,
 };
 
 pub const FuncMir = struct {
@@ -124,6 +129,27 @@ pub const GlobalInfo = struct {
     children: ChildInfo = .{ .scalar = {} },
 };
 
+/// A step from a value to a part of it - mirrors Refinements.PartStep
+pub const PartStep = union(enum) {
+    field: usize,
+    element: usize,
+};
+
+/// A constant address in a global, such as `&slots[3]`.
+pub const GlobalPart = struct {
+    nav_idx: u32,
+    /// How to get to the part, or to the array if this is a slice
+    path: []const PartStep,
+    slice: ?Slice = null,
+
+    pub const Slice = struct {
+        first: u64,
+        /// Null for a many-pointer
+        len: ?u64,
+        array_len: u64,
+    };
+};
+
 /// Registry of global variables encountered during codegen.
 /// Maps ip_idx to GlobalInfo to avoid duplicates.
 var global_registry: std.AutoHashMapUnmanaged(u32, GlobalInfo) = .empty;
@@ -138,6 +164,11 @@ var nav_globals: std.AutoHashMapUnmanaged(u32, GlobalInfo) = .empty;
 /// Maps the ip_idx of each pointer that refers to a whole global to the nav_idx of that global.
 var ip_to_nav: std.AutoHashMapUnmanaged(u32, u32) = .empty;
 
+/// Constant addresses in globals, by InternPool index. applyNavGlobals adds other pointers to a whole
+/// global to these, and `global_part_roots` gets the global_registry key of each one's global.
+var global_parts: std.AutoArrayHashMapUnmanaged(u32, GlobalPart) = .empty;
+var global_part_roots: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+
 /// Functions are generated on several threads, in any order relative to updateNav. Protects the
 /// tables above. Flush runs after all of them, so it doesn't need the lock.
 var globals_lock: clr_allocator.SpinLock = .{};
@@ -148,6 +179,8 @@ pub fn resetGlobals() void {
     nav_to_ip = .empty;
     nav_globals = .empty;
     ip_to_nav = .empty;
+    global_parts = .empty;
+    global_part_roots = .empty;
     globals_lock = .{};
 }
 
@@ -176,6 +209,75 @@ pub fn applyNavGlobals() void {
         }
         global_registry.put(clr_allocator.allocator(), ip_idx, global) catch @panic("out of memory");
     }
+    linkGlobalParts();
+}
+
+/// Record a constant address in a global. The path has to stay valid until the analyzer is written.
+pub fn registerGlobalPart(ip_idx: u32, part: GlobalPart) void {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    global_parts.put(clr_allocator.allocator(), ip_idx, part) catch @panic("out of memory");
+}
+
+/// Stands for the address of a global that is only used in parts, so the InternPool may not have one.
+/// No InternPool or nav index uses the highest bit.
+pub fn unusedGlobalId(nav_idx: u32) u32 {
+    return nav_idx | (1 << 31);
+}
+
+/// Find the global that each part belongs to.
+fn linkGlobalParts() void {
+    const allocator = clr_allocator.allocator();
+    // Different pointers to the same global, e.g. with a const type, have to refer to the same value
+    var roots: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var it = ip_to_nav.iterator();
+    while (it.next()) |entry| {
+        const ip_idx = entry.key_ptr.*;
+        if (!nav_globals.contains(entry.value_ptr.*)) continue; // an allocator in the standard library
+        if (!global_registry.contains(ip_idx)) continue; // has no known value
+        const root = roots.getOrPut(allocator, entry.value_ptr.*) catch @panic("out of memory");
+        if (!root.found_existing or isBetterRoot(ip_idx, root.value_ptr.*)) root.value_ptr.* = ip_idx;
+    }
+    it = ip_to_nav.iterator();
+    while (it.next()) |entry| {
+        const root = roots.get(entry.value_ptr.*) orelse continue; // skipped above
+        if (entry.key_ptr.* == root or !global_registry.contains(entry.key_ptr.*)) continue;
+        global_parts.put(allocator, entry.key_ptr.*, .{ .nav_idx = entry.value_ptr.*, .path = &.{} }) catch @panic("out of memory");
+    }
+
+    for (global_parts.keys(), global_parts.values()) |ip_idx, part| {
+        const root = roots.getOrPut(allocator, part.nav_idx) catch @panic("out of memory");
+        if (!root.found_existing) {
+            var global = nav_globals.get(part.nav_idx) orelse {
+                // A global that is declared elsewhere, so updateNav didn't report a value
+                _ = roots.remove(part.nav_idx);
+                continue;
+            };
+            global.ip_idx = unusedGlobalId(part.nav_idx);
+            global_registry.put(allocator, global.ip_idx, global) catch @panic("out of memory");
+            root.value_ptr.* = global.ip_idx;
+        }
+        global_part_roots.put(allocator, ip_idx, root.value_ptr.*) catch @panic("out of memory");
+    }
+}
+
+/// The pointer that fields are linked to is the best one. Otherwise any will do.
+fn isBetterRoot(ip_idx: u32, other: u32) bool {
+    const has_fields = global_registry.get(ip_idx).?.children == .struct_fields;
+    const other_has_fields = global_registry.get(other).?.children == .struct_fields;
+    return if (has_fields == other_has_fields) ip_idx < other else has_fields;
+}
+
+pub const LinkedPart = struct { ip_idx: u32, root: u32, part: GlobalPart };
+
+/// The parts that applyNavGlobals linked.
+pub fn linkedGlobalParts(allocator: std.mem.Allocator) []const LinkedPart {
+    var parts: std.ArrayListUnmanaged(LinkedPart) = .empty;
+    for (global_parts.keys(), global_parts.values()) |ip_idx, part| {
+        const root = global_part_roots.get(ip_idx) orelse continue; // declared elsewhere, see linkGlobalParts
+        parts.append(allocator, .{ .ip_idx = ip_idx, .root = root, .part = part }) catch @panic("out of memory");
+    }
+    return parts.items;
 }
 
 /// Register a global variable. Returns the ip_idx for reference.
@@ -417,6 +519,8 @@ fn generate(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, func_index: u32, air_
     // Create per-function call targets list (accumulated during generation)
     var call_targets_list: std.ArrayListUnmanaged(CallTarget) = .empty;
 
+    var merged_slices: std.ArrayListUnmanaged(u32) = .empty;
+
     // Create FnInfo struct to pass to generateFunction
     var info = FnInfo{
         .arena = arena.allocator(),
@@ -429,6 +533,8 @@ fn generate(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, func_index: u32, air_
         .param_names = param_names,
         .root_name = root_name,
         .call_targets = &call_targets_list,
+        .zcu = zcu,
+        .merged_slices = &merged_slices,
     };
 
     // Generate Zig source for this function

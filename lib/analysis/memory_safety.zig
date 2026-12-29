@@ -187,9 +187,9 @@ pub const MemorySafety = union(enum) {
         const dest_ref = refinements.at(dest_gid);
         if (dest_ref.* == .pointer and src_refinement.* == .pointer) {
             try checkPointerSlotClobber(state, dest_gid, src_refinement_idx);
-            // A slot on the heap stays there, wherever the stored pointer was
+            // A slot on the heap or in a global stays there, wherever the stored pointer was
             const slot_ms = &dest_ref.pointer.analyte.memory_safety;
-            if (slot_ms.* == null or slot_ms.*.? != .allocated) {
+            if (slot_ms.* == null or (slot_ms.*.? != .allocated and slot_ms.*.? != .interned)) {
                 slot_ms.* = src_refinement.pointer.analyte.memory_safety orelse .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
             }
         }
@@ -5227,7 +5227,8 @@ pub const MemorySafety = union(enum) {
         if (args.len == 0) return;
         const buf_gid: Gid = switch (args[0]) {
             .inst => |inst| results[inst].refinement orelse return,
-            .interned, .fnptr => return,
+            .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse return, // e.g. undefined, there is no buffer
+            .fnptr => return,
         };
         const buf_ref = refinements.at(buf_gid);
         if (buf_ref.* != .pointer) return;

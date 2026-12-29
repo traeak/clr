@@ -4,6 +4,27 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Constant addresses in global arrays
+
+**Date:** 2026-12-29
+
+- **`slots[3]` on a global array caused a panic**, for loads and stores and any element type. The
+  compiler turns it into a constant address that nothing registered. Codegen now works out which
+  part of the global such an address refers to, and `main` of the analyzer links it with
+  `Refinements.addGlobalPart`. This covers fields of structs in arrays, arrays in structs, nested
+  structs and nested arrays. (`test/cases/array_elements/global_parts/`)
+- **`fill(&slots)` was reported as a leak** if `fill` takes a slice. Constant slices are linked with
+  `Refinements.addGlobalSlice`.
+- **Different pointers to one global had values of their own**, e.g. `&slots` as a const pointer.
+- **Elements of an array in a global struct were taken for the array.**
+- **A global slot counted as stack memory** after a pointer was stored through its address. That
+  caused false stack escapes. (`tag.zig`: "a slot in a global stays there ...")
+- **A loop over a part of a long global array ran as if it covered all of it.** `Inst.globalsFitLoop`
+  checks that.
+- **`std.fmt.bufPrint` to a global buffer caused a panic.**
+
+---
+
 ## Fix: Panics on constants and global arrays
 
 **Date:** 2026-12-29

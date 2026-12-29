@@ -254,13 +254,14 @@ fall out of the same generalization and still need targeted coverage.
 
 ### Global arrays and constant tables
 
-Elements of a global array are tracked through its address, as in `for (&slots) |*slot|` or
-`slots[i]` with an index that is only known at runtime. These don't work yet:
+Elements of a global array are tracked like those of a local one, also through constant addresses
+and slices such as `&slots[3]` and `slots[1..3]`. The same limits apply. For example, using a slice
+that doesn't start with the first element merges all elements, so `fill(slots[1..3])` is reported as
+a leak, and freeing an array in two parts as a double free. These don't work yet:
 
-- An element with a constant index, like `slots[3]`, stops the analyzer with a panic.
-- A slice of a whole global array, like `const all: []*u8 = &slots;` or `fill(&slots)` for a
-  function that takes a slice, isn't connected to the array. Storing allocations through it is
-  reported as a leak.
+- A global that starts as a pointer into another one, like `var cursor: *u8 = &bytes[2];`, can break
+  the build of the analyzer.
+- `@memcpy` from a constant string to a constant part of an array stops the analyzer with a panic.
 
 A constant table is made anew from its type for each access. So CLR doesn't see
 which entry it is, nor what its entries refer to: what is stored through a table of pointers to

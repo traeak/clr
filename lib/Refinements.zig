@@ -1126,6 +1126,96 @@ fn createGlobalEntity(
     return ptr_gid;
 }
 
+/// A step from a value to a part of it.
+pub const PartStep = union(enum) {
+    field: usize,
+    element: usize,
+};
+
+/// Let a constant address of a part of a global, like `&slots[3]`, refer to that part. `path` leads
+/// there from the global that `root` is the address of. It is empty for another pointer to the whole
+/// global, e.g. with a const type.
+pub fn addGlobalPart(self: *Refinements, root: u32, part: u32, path: []const PartStep) void {
+    const allocator = self.list.allocator;
+    const targets = self.globalTargets(root, path);
+    defer allocator.free(targets);
+    const analyte = self.at(self.getGlobal(root).?).pointer.analyte.copy(allocator) catch @panic("out of memory");
+    if (targets.len == 1) {
+        return self.putGlobal(part, .{ .pointer = .{ .analyte = analyte, .info = .{ .to = targets[0] } } });
+    }
+    const members = allocator.alloc(Refinement.PointerInfo, targets.len) catch @panic("out of memory");
+    for (members, targets) |*member, target| member.* = .{ .to = target };
+    self.putGlobal(part, .{ .pointer_union = .{ .analyte = analyte, .members = members } });
+}
+
+/// Let a constant slice of an array in a global, like `slots[1..3]`, refer to that array. `path` leads
+/// to the array, which has `array_len` elements. `first` is the index of the slice's first element.
+/// `len` is null for a many-pointer. Codegen calls `Inst.mergeGlobalElements` before the slice is used
+/// if its elements aren't the tracked ones.
+pub fn addGlobalSlice(self: *Refinements, root: u32, part: u32, path: []const PartStep, first: usize, len: ?usize, array_len: usize) void {
+    self.addGlobalPart(root, part, path);
+    const gid = self.getGlobal(part).?;
+    const is_whole = first == 0 and len == array_len;
+    const known_len = len orelse return;
+    if (is_whole and self.pointsToSample(gid)) return tag.setLength(self, gid, sample_len);
+    tag.setPartLength(self, gid, known_len);
+}
+
+fn pointsToSample(self: *Refinements, gid: Gid) bool {
+    const members: []const Refinement.PointerInfo = switch (self.at(gid).*) {
+        .pointer => |*p| (&p.info)[0..1],
+        .pointer_union => |p| p.members,
+        else => unreachable, // addGlobalPart makes only these
+    };
+    for (members) |member| {
+        const target = self.at(member.to).*;
+        if (target == .@"struct" and target.@"struct".is_sample) return true;
+    }
+    return false;
+}
+
+/// What the path can lead to. These are several entities if it goes through an element that has no
+/// entity of its own.
+fn globalTargets(self: *Refinements, root: u32, path: []const PartStep) []Gid {
+    const allocator = self.list.allocator;
+    var targets: std.ArrayListUnmanaged(Gid) = .empty;
+    targets.append(allocator, self.at(self.getGlobal(root).?).pointer.info.to) catch @panic("out of memory");
+    for (path) |step| {
+        var next: std.ArrayListUnmanaged(Gid) = .empty;
+        for (targets.items) |gid| {
+            const value = self.at(gid).*;
+            switch (step) {
+                .field => |i| next.append(allocator, value.@"struct".fields[i]) catch @panic("out of memory"),
+                .element => |i| {
+                    if (value != .@"struct" or !value.@"struct".is_array) {
+                        // All elements of this memory are the entity itself
+                        next.append(allocator, gid) catch @panic("out of memory");
+                        continue;
+                    }
+                    const array = value.@"struct";
+                    const index: tag.ElementIndex = .{ .constant = i };
+                    if (index.fieldOf(array)) |field| {
+                        next.append(allocator, field) catch @panic("out of memory");
+                    } else if (!array.hasSeparateElements()) {
+                        next.append(allocator, array.fields[0]) catch @panic("out of memory");
+                    } else {
+                        next.appendSlice(allocator, array.fields) catch @panic("out of memory");
+                    }
+                },
+            }
+        }
+        targets.deinit(allocator);
+        targets = next;
+    }
+    return targets.toOwnedSlice(allocator) catch @panic("out of memory");
+}
+
+fn putGlobal(self: *Refinements, ip_idx: u32, address: Refinement) void {
+    const gid = self.appendEntity(address) catch @panic("out of memory");
+    self.global_map.put(ip_idx, gid) catch @panic("out of memory");
+    self.global_cutoff = @intCast(self.list.items.len);
+}
+
 /// Find a GlobalDef by ip_idx in the globals array.
 fn findGlobalDef(comptime all_globals: []const GlobalDef, comptime ip_idx: u32) GlobalDef {
     inline for (all_globals) |def| {

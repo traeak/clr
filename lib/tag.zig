@@ -7268,6 +7268,117 @@ test "elements of a global array are found through its address" {
     refinements.testValid(0);
 }
 
+test "parts of a global refer to the same entities as the global" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const pointer_type: Type = .{ .pointer = .{ .to = &.{ .scalar = .{} } } };
+    const short_type: Type = .{ .array = .{ .len = 4, .to = &pointer_type } };
+    const long_type: Type = .{ .array = .{ .len = 3, .is_sample = true, .to = &pointer_type } };
+    const struct_type: Type = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{ .{ .scalar = .{} }, short_type } } };
+    const bytes_type: Type = .{ .scalar = .{ .multiplicity = .region } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .undefined = .{ .to = &short_type } }, .loc = .{} },
+        .{ .ip_idx = 2, .ty = long_type, .loc = .{} },
+        .{ .ip_idx = 3, .ty = struct_type, .type_id = 100, .loc = .{} },
+        .{ .ip_idx = 4, .ty = bytes_type, .loc = .{} },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+
+    refinements.addGlobalPart(1, 11, &.{.{ .element = 2 }});
+    refinements.addGlobalPart(1, 12, &.{});
+    refinements.addGlobalSlice(1, 13, &.{}, 0, 2, 4);
+    refinements.addGlobalPart(2, 21, &.{.{ .element = 1 }});
+    refinements.addGlobalPart(2, 22, &.{.{ .element = 10 }});
+    refinements.addGlobalSlice(2, 23, &.{}, 0, 20, 20);
+    refinements.addGlobalPart(3, 31, &.{ .{ .field = 1 }, .{ .element = 3 } });
+    refinements.addGlobalPart(4, 41, &.{.{ .element = 3 }});
+
+    const targetOf = struct {
+        fn get(table: *Refinements, ip_idx: u32) Gid {
+            return table.at(table.getGlobal(ip_idx).?).pointer.info.to;
+        }
+    }.get;
+    const short = refinements.at(targetOf(&refinements, 1)).@"struct".fields;
+    try std.testing.expectEqual(short[2], targetOf(&refinements, 11));
+    try std.testing.expectEqual(targetOf(&refinements, 1), targetOf(&refinements, 12));
+    try std.testing.expectEqual(targetOf(&refinements, 1), targetOf(&refinements, 13));
+    try std.testing.expectEqual(@as(?usize, 2), refinements.at(refinements.getGlobal(13).?).pointer.info.len);
+    // Reaching an element leaves its state alone
+    try std.testing.expect(refinements.at(short[2]).pointer.analyte.undefined_safety.? == .undefined);
+
+    const long = refinements.at(targetOf(&refinements, 2)).@"struct".fields;
+    try std.testing.expectEqual(long[1], targetOf(&refinements, 21));
+    // An element without a field of its own can be any of them
+    try std.testing.expectEqual(@as(usize, 3), refinements.at(refinements.getGlobal(22).?).pointer_union.members.len);
+    try std.testing.expectEqual(@as(?usize, 3), refinements.at(refinements.getGlobal(23).?).pointer.info.len);
+
+    const inner = refinements.at(refinements.at(targetOf(&refinements, 3)).@"struct".fields[1]).@"struct".fields;
+    try std.testing.expectEqual(inner[3], targetOf(&refinements, 31));
+    try std.testing.expectEqual(targetOf(&refinements, 4), targetOf(&refinements, 41));
+    refinements.testValid(0);
+}
+
+test "a slot in a global stays there when a pointer from the stack is stored" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const pointer_type: Type = .{ .pointer = .{ .to = &.{ .scalar = .{} } } };
+    const array_type: Type = .{ .array = .{ .len = 2, .to = &pointer_type } };
+    const global_defs = [_]Refinements.GlobalDef{.{ .ip_idx = 1, .ty = array_type, .loc = .{} }};
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    var results: [3]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    try ctx.push_fn("test");
+    defer ctx.pop_fn();
+
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 1, .{ .ptr_elem_ptr = .{
+        .base = .{ .interned = .{ .ip_idx = 1, .ty = .{ .pointer = .{ .to = &array_type } } } },
+        .index = .{ .constant = 1 },
+    } });
+    try Inst.apply(state, 2, .{ .store = .{ .ptr = .{ .inst = 1 }, .src = .{ .inst = 0 } } });
+
+    const slot = refinements.at(refinements.at(results[1].refinement.?).pointer.info.to).pointer;
+    try std.testing.expect(slot.analyte.memory_safety.? == .interned);
+    try std.testing.expectEqual(refinements.at(results[0].refinement.?).pointer.info.to, slot.info.to);
+}
+
+test "using a slice that starts later in a global array merges its elements" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const array_type: Type = .{ .array = .{ .len = 4, .to = &.{ .pointer = .{ .to = &.{ .scalar = .{} } } } } };
+    const global_defs = [_]Refinements.GlobalDef{.{ .ip_idx = 1, .ty = array_type, .loc = .{} }};
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    var results: [1]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    try std.testing.expect(Inst.globalsFitLoop(state, &.{}, &.{1}, false));
+    refinements.addGlobalPart(1, 2, &.{.{ .element = 3 }});
+    refinements.addGlobalSlice(1, 3, &.{}, 1, 2, 4);
+    const array_gid = refinements.at(refinements.getGlobal(1).?).pointer.info.to;
+    try std.testing.expect(refinements.at(array_gid).@"struct".hasSeparateElements());
+
+    Inst.mergeGlobalElements(state, 3); // before it is used
+
+    const array = refinements.at(array_gid).@"struct";
+    try std.testing.expect(!array.hasSeparateElements());
+    try std.testing.expectEqual(array.fields[0], refinements.at(refinements.getGlobal(2).?).pointer.info.to);
+    // A loop can't run once per element anymore
+    try std.testing.expect(!Inst.globalsFitLoop(state, &.{}, &.{1}, false));
+    refinements.testValid(0);
+}
+
 test "elements of a constant table are constants" {
     const allocator = std.testing.allocator;
     var buf: [4096]u8 = undefined;

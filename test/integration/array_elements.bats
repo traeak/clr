@@ -1646,3 +1646,310 @@ load test_helper
     run compile_and_run "$TEST_CASES/array_elements/constants/local_string_at_index.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no error when an element of a global array is stored and freed" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/element_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when the first element of a global array is stored and freed" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/first_element_freed.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free of an element of a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/element_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in element_freed_twice.main" ]]
+    [[ "$output" =~ "element_freed_twice.zig:15:21)" ]]
+    [[ "$output" =~ "previously freed in element_freed_twice.main" ]]
+    [[ "$output" =~ "element_freed_twice.zig:14:21)" ]]
+    [[ "$output" =~ "originally allocated in element_freed_twice.create" ]]
+    [[ "$output" =~ "element_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from element_freed_twice.main" ]]
+    [[ "$output" =~ "element_freed_twice.zig:13:21)" ]]
+}
+
+@test "detects a leak when an element of a global array is overwritten" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/element_overwritten.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in element_overwritten.main" ]]
+    [[ "$output" =~ "element_overwritten.zig:16:4)" ]]
+    [[ "$output" =~ "allocated in element_overwritten.create" ]]
+    [[ "$output" =~ "element_overwritten.zig:5:36)" ]]
+    [[ "$output" =~ "called from element_overwritten.main" ]]
+    [[ "$output" =~ "element_overwritten.zig:13:21)" ]]
+}
+
+@test "detects a read of an undefined element of a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/element_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in element_undefined.main" ]]
+    [[ "$output" =~ "element_undefined.zig:15:16)" ]]
+    [[ "$output" =~ "undefined value assigned in" ]]
+    [[ "$output" =~ "element_undefined.zig:10:1)" ]]
+}
+
+@test "detects a use after free of an element that a loop stored" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/use_after_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:15:16)" ]]
+    [[ "$output" =~ "freed in use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:14:21)" ]]
+    [[ "$output" =~ "'slot' allocated in use_after_free.create" ]]
+    [[ "$output" =~ "use_after_free.zig:5:36)" ]]
+    [[ "$output" =~ "called from use_after_free.main" ]]
+    [[ "$output" =~ "use_after_free.zig:13:40)" ]]
+}
+
+@test "detects a double free when a loop frees an element again" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/freed_before_loop.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_before_loop.main" ]]
+    [[ "$output" =~ "freed_before_loop.zig:15:40)" ]]
+    [[ "$output" =~ "previously freed in freed_before_loop.main" ]]
+    [[ "$output" =~ "freed_before_loop.zig:14:21)" ]]
+    [[ "$output" =~ "'slot' originally allocated in freed_before_loop.create" ]]
+    [[ "$output" =~ "freed_before_loop.zig:5:36)" ]]
+    [[ "$output" =~ "called from freed_before_loop.main" ]]
+    [[ "$output" =~ "freed_before_loop.zig:13:40)" ]]
+}
+
+@test "no error when a freed element of a global array is replaced" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/element_replaced.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free of an element across functions" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/other_functions.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in other_functions.none" ]]
+    [[ "$output" =~ "other_functions.zig:21:40)" ]]
+    [[ "$output" =~ "called from other_functions.main" ]]
+    [[ "$output" =~ "other_functions.zig:27:8)" ]]
+    [[ "$output" =~ "previously freed in other_functions.unset" ]]
+    [[ "$output" =~ "other_functions.zig:13:21)" ]]
+    [[ "$output" =~ "called from other_functions.main" ]]
+    [[ "$output" =~ "other_functions.zig:26:9)" ]]
+    [[ "$output" =~ "'slot' originally allocated in other_functions.create" ]]
+    [[ "$output" =~ "other_functions.zig:5:36)" ]]
+    [[ "$output" =~ "called from other_functions.all" ]]
+    [[ "$output" =~ "other_functions.zig:17:40)" ]]
+    [[ "$output" =~ "called from other_functions.main" ]]
+    [[ "$output" =~ "other_functions.zig:25:7)" ]]
+}
+
+@test "detects a use after free through a const pointer to an element" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/const_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in const_pointer.main" ]]
+    [[ "$output" =~ "const_pointer.zig:16:4)" ]]
+    [[ "$output" =~ "freed in const_pointer.main" ]]
+    [[ "$output" =~ "const_pointer.zig:15:21)" ]]
+    [[ "$output" =~ "allocated in const_pointer.create" ]]
+    [[ "$output" =~ "const_pointer.zig:5:36)" ]]
+    [[ "$output" =~ "called from const_pointer.main" ]]
+    [[ "$output" =~ "const_pointer.zig:13:21)" ]]
+}
+
+@test "no error when a global array is freed through a const pointer" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/const_array_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free of an element of a long global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/long_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in long_freed_twice.main" ]]
+    [[ "$output" =~ "long_freed_twice.zig:15:40)" ]]
+    [[ "$output" =~ "previously freed in long_freed_twice.main" ]]
+    [[ "$output" =~ "long_freed_twice.zig:14:21)" ]]
+    [[ "$output" =~ "'slot' originally allocated in long_freed_twice.create" ]]
+    [[ "$output" =~ "long_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from long_freed_twice.main" ]]
+    [[ "$output" =~ "long_freed_twice.zig:13:40)" ]]
+}
+
+@test "no error when a global byte array is written at a constant index" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/bytes.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free of a field of a struct in a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/struct_element_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in struct_element_freed_twice.main" ]]
+    [[ "$output" =~ "struct_element_freed_twice.zig:16:46)" ]]
+    [[ "$output" =~ "previously freed in struct_element_freed_twice.main" ]]
+    [[ "$output" =~ "struct_element_freed_twice.zig:15:21)" ]]
+    [[ "$output" =~ "'holder.item' originally allocated in struct_element_freed_twice.create" ]]
+    [[ "$output" =~ "struct_element_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from struct_element_freed_twice.main" ]]
+    [[ "$output" =~ "struct_element_freed_twice.zig:14:49)" ]]
+}
+
+@test "detects a double free of an element of an array in a global struct" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/array_in_struct_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in array_in_struct_freed_twice.main" ]]
+    [[ "$output" =~ "array_in_struct_freed_twice.zig:16:47)" ]]
+    [[ "$output" =~ "previously freed in array_in_struct_freed_twice.main" ]]
+    [[ "$output" =~ "array_in_struct_freed_twice.zig:15:21)" ]]
+    [[ "$output" =~ "'item' originally allocated in array_in_struct_freed_twice.create" ]]
+    [[ "$output" =~ "array_in_struct_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from array_in_struct_freed_twice.main" ]]
+    [[ "$output" =~ "array_in_struct_freed_twice.zig:14:47)" ]]
+}
+
+@test "detects a double free of a nested field of a global struct" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/nested_field_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in nested_field_freed_twice.main" ]]
+    [[ "$output" =~ "nested_field_freed_twice.zig:17:21)" ]]
+    [[ "$output" =~ "previously freed in nested_field_freed_twice.main" ]]
+    [[ "$output" =~ "nested_field_freed_twice.zig:16:21)" ]]
+    [[ "$output" =~ "originally allocated in nested_field_freed_twice.create" ]]
+    [[ "$output" =~ "nested_field_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from nested_field_freed_twice.main" ]]
+    [[ "$output" =~ "nested_field_freed_twice.zig:15:29)" ]]
+}
+
+@test "detects a double free of an element of a nested global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/grid_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in grid_freed_twice.main" ]]
+    [[ "$output" =~ "grid_freed_twice.zig:17:21)" ]]
+    [[ "$output" =~ "previously freed in grid_freed_twice.main" ]]
+    [[ "$output" =~ "grid_freed_twice.zig:16:21)" ]]
+    [[ "$output" =~ "'slot' originally allocated in grid_freed_twice.create" ]]
+    [[ "$output" =~ "grid_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from grid_freed_twice.main" ]]
+    [[ "$output" =~ "grid_freed_twice.zig:14:23)" ]]
+}
+
+@test "no error when elements of a nested global array are freed" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/grid.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a pointer to stack memory in an element of a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/stack_escape.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "stack pointer escape in stack_escape.set" ]]
+    [[ "$output" =~ "stack_escape.zig:14:9)" ]]
+    [[ "$output" =~ "called from stack_escape.main" ]]
+    [[ "$output" =~ "stack_escape.zig:18:7)" ]]
+    [[ "$output" =~ "pointer was for local variable 'value' in stack_escape.set" ]]
+    [[ "$output" =~ "stack_escape.zig:13:4)" ]]
+    [[ "$output" =~ "called from stack_escape.main" ]]
+    [[ "$output" =~ "stack_escape.zig:18:7)" ]]
+}
+
+@test "no error when a global array is passed as a slice" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/slice_argument.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free through a slice of a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/slice_argument_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in slice_argument_freed_twice.clear" ]]
+    [[ "$output" =~ "slice_argument_freed_twice.zig:17:40)" ]]
+    [[ "$output" =~ "called from slice_argument_freed_twice.main" ]]
+    [[ "$output" =~ "slice_argument_freed_twice.zig:23:9)" ]]
+    [[ "$output" =~ "'item' previously freed in slice_argument_freed_twice.clear" ]]
+    [[ "$output" =~ "slice_argument_freed_twice.zig:17:40)" ]]
+    [[ "$output" =~ "called from slice_argument_freed_twice.main" ]]
+    [[ "$output" =~ "slice_argument_freed_twice.zig:22:9)" ]]
+    [[ "$output" =~ "'item' originally allocated in slice_argument_freed_twice.create" ]]
+    [[ "$output" =~ "slice_argument_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_argument_freed_twice.fill" ]]
+    [[ "$output" =~ "slice_argument_freed_twice.zig:13:39)" ]]
+    [[ "$output" =~ "called from slice_argument_freed_twice.main" ]]
+    [[ "$output" =~ "slice_argument_freed_twice.zig:21:8)" ]]
+}
+
+@test "detects a leak when a slice of a global array is filled again" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/slice_argument_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_argument_leak.fill" ]]
+    [[ "$output" =~ "slice_argument_leak.zig:13:39)" ]]
+    [[ "$output" =~ "called from slice_argument_leak.main" ]]
+    [[ "$output" =~ "slice_argument_leak.zig:22:8)" ]]
+    [[ "$output" =~ "'item' allocated in slice_argument_leak.create" ]]
+    [[ "$output" =~ "slice_argument_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_argument_leak.fill" ]]
+    [[ "$output" =~ "slice_argument_leak.zig:13:39)" ]]
+    [[ "$output" =~ "called from slice_argument_leak.main" ]]
+    [[ "$output" =~ "slice_argument_leak.zig:21:8)" ]]
+}
+
+@test "detects a double free through a constant slice of a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/constant_slice_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in constant_slice_freed_twice.main" ]]
+    [[ "$output" =~ "constant_slice_freed_twice.zig:16:21)" ]]
+    [[ "$output" =~ "'slot' previously freed in constant_slice_freed_twice.main" ]]
+    [[ "$output" =~ "constant_slice_freed_twice.zig:15:40)" ]]
+    [[ "$output" =~ "'slot' originally allocated in constant_slice_freed_twice.create" ]]
+    [[ "$output" =~ "constant_slice_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from constant_slice_freed_twice.main" ]]
+    [[ "$output" =~ "constant_slice_freed_twice.zig:14:37)" ]]
+}
+
+@test "detects a use after free of an element freed through a slice of the first ones" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/slice_of_first_elements.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in slice_of_first_elements.main" ]]
+    [[ "$output" =~ "slice_of_first_elements.zig:23:23)" ]]
+    [[ "$output" =~ "'item' freed in slice_of_first_elements.clear" ]]
+    [[ "$output" =~ "slice_of_first_elements.zig:17:40)" ]]
+    [[ "$output" =~ "called from slice_of_first_elements.main" ]]
+    [[ "$output" =~ "slice_of_first_elements.zig:22:9)" ]]
+    [[ "$output" =~ "'item' allocated in slice_of_first_elements.create" ]]
+    [[ "$output" =~ "slice_of_first_elements.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_of_first_elements.fill" ]]
+    [[ "$output" =~ "slice_of_first_elements.zig:13:39)" ]]
+    [[ "$output" =~ "called from slice_of_first_elements.main" ]]
+    [[ "$output" =~ "slice_of_first_elements.zig:21:8)" ]]
+}
+
+@test "detects a leak after reading a slice from the middle of a global array" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/slice_from_the_middle.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in slice_from_the_middle.main" ]]
+    [[ "$output" =~ "slice_from_the_middle.zig:17:4)" ]]
+    [[ "$output" =~ "'slot' allocated in slice_from_the_middle.create" ]]
+    [[ "$output" =~ "slice_from_the_middle.zig:5:36)" ]]
+    [[ "$output" =~ "called from slice_from_the_middle.main" ]]
+    [[ "$output" =~ "slice_from_the_middle.zig:13:40)" ]]
+}
+
+@test "no error when a long global array is passed as a slice" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/long_slice_argument.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when an array in a global struct is passed as a slice" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/array_in_struct_as_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free of an element in a global extern struct" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/extern_struct.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in extern_struct.main" ]]
+    [[ "$output" =~ "extern_struct.zig:16:21)" ]]
+    [[ "$output" =~ "previously freed in extern_struct.main" ]]
+    [[ "$output" =~ "extern_struct.zig:15:21)" ]]
+    [[ "$output" =~ "originally allocated in extern_struct.create" ]]
+    [[ "$output" =~ "extern_struct.zig:5:36)" ]]
+    [[ "$output" =~ "called from extern_struct.main" ]]
+    [[ "$output" =~ "extern_struct.zig:14:26)" ]]
+}
+
+@test "no error when printing to a global buffer" {
+    run compile_and_run "$TEST_CASES/array_elements/global_parts/print_to_buffer.zig"
+    [ "$status" -eq 0 ]
+}
