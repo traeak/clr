@@ -3359,10 +3359,11 @@ pub fn splatInitGlobalPart(refinements: *Refinements, gid: Gid, field: ?GlobalFi
     }
 }
 
-/// Called when the global pointer at `gid` is linked to the address at `target_gid` that it starts as.
-pub fn splatInitGlobalTarget(refinements: *Refinements, gid: Gid, target_gid: Gid) void {
+/// Called when the pointer at `gid` in a global is linked to the addresses at `target_gids`, one of
+/// which it starts as. If `has_other`, it can also start as one that isn't tracked.
+pub fn splatInitGlobalTarget(refinements: *Refinements, gid: Gid, target_gids: []const Gid, has_other: bool) void {
     inline for (Analyte.analyses) |Analysis| {
-        if (@hasDecl(Analysis, "init_global_target")) Analysis.init_global_target(refinements, gid, target_gid);
+        if (@hasDecl(Analysis, "init_global_target")) Analysis.init_global_target(refinements, gid, target_gids, has_other);
     }
 }
 
@@ -7390,6 +7391,96 @@ test "the address of a field of a global keeps its origin" {
         try std.testing.expectEqual(@as(Refinements.Tid, 100), origin.container_type_id);
     }
     refinements.testValid(0);
+}
+
+test "pointers inside of a global are linked to what they start with" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const scalar_type: Type = .{ .scalar = .{} };
+    const pointer_type: Type = .{ .pointer = .{ .to = &scalar_type } };
+    const optional_type: Type = .{ .optional = .{ .to = &pointer_type } };
+    const sample_type: Type = .{ .array = .{ .len = 3, .is_sample = true, .to = &pointer_type } };
+    const undefined_scalar: Type = .{ .undefined = .{ .to = &scalar_type } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = undefined_scalar, .loc = .{} },
+        .{ .ip_idx = 2, .ty = undefined_scalar, .loc = .{} },
+        .{ .ip_idx = 3, .ty = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{ scalar_type, optional_type, sample_type, .{ .recursive = 100 } } } }, .type_id = 100, .loc = .{} },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    refinements.addGlobalPart(1, 11, &.{});
+    refinements.addGlobalPart(2, 12, &.{});
+    const first = refinements.at(refinements.getGlobal(1).?).pointer.info.to;
+    const second = refinements.at(refinements.getGlobal(2).?).pointer.info.to;
+    const fields = refinements.at(refinements.at(refinements.getGlobal(3).?).pointer.info.to).@"struct".fields;
+    const elements = refinements.at(fields[2]).@"struct".fields;
+    const own_target = refinements.at(elements[1]).pointer.info.to;
+
+    refinements.setNestedTargets(3, &.{
+        .{ .path = &.{.{ .field = 1 }}, .target = 11 },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 0 } }, .target = 11 },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 1 } }, .target = null },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 1 } }, .target = 12 },
+        // These share the entity of the elements without one of their own
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 2 } }, .target = 11 },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 30 } }, .target = 12 },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 31 } }, .target = 12 },
+        // The type isn't described that far
+        .{ .path = &.{ .{ .field = 3 }, .{ .field = 1 } }, .target = 11 },
+    });
+
+    try std.testing.expectEqual(first, refinements.at(refinements.at(fields[1]).optional.to).pointer.info.to);
+    try std.testing.expectEqual(first, refinements.at(elements[0]).pointer.info.to);
+    // Another target that isn't tracked is still possible
+    const with_own = refinements.at(elements[1]).pointer_union.members;
+    try std.testing.expectEqual(@as(usize, 2), with_own.len);
+    try std.testing.expectEqual(own_target, with_own[0].to);
+    try std.testing.expectEqual(second, with_own[1].to);
+    const rest = refinements.at(elements[2]).pointer_union;
+    try std.testing.expectEqual(@as(usize, 2), rest.members.len);
+    try std.testing.expectEqual(first, rest.members[0].to);
+    try std.testing.expectEqual(second, rest.members[1].to);
+    try std.testing.expect(rest.analyte.undefined_safety.? == .defined);
+    try std.testing.expect(refinements.at(first).scalar.analyte.undefined_safety.? == .undefined);
+    refinements.testValid(0);
+}
+
+test "copying keeps the placeholder for a recursive type" {
+    const allocator = std.testing.allocator;
+    var src = Refinements.init(allocator);
+    defer src.deinit();
+    // It is the first entity, so its missing target would be itself
+    const placeholder_gid = try src.appendEntity(.{ .recursive = .{ .to = 0 } });
+    const pointer_gid = try src.appendEntity(.{ .pointer = .{ .info = .{ .to = placeholder_gid } } });
+    var dst = Refinements.init(allocator);
+    defer dst.deinit();
+    _ = try dst.appendEntity(.{ .recursive = .{ .to = 0 } });
+
+    const copied_gid = try src.at(pointer_gid).*.copyTo(&src, &dst);
+    const copied_target = dst.at(copied_gid).pointer.info.to;
+    try std.testing.expectEqual(@as(Gid, 0), dst.at(copied_target).recursive.to);
+    // Replace an existing value
+    try dst.at(copied_gid).clobber_structured(&dst, src.at(pointer_gid).*, &src);
+    try std.testing.expectEqual(@as(Gid, 0), dst.at(dst.at(copied_gid).pointer.info.to).recursive.to);
+}
+
+test "a global can start with a value of a recursive type" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const global_defs = [_]Refinements.GlobalDef{
+        // The placeholder for the recursion is the first entity, which is also what it refers to
+        .{ .ip_idx = 1, .ty = .{ .pointer = .{ .to = &.{ .recursive = 100 } } }, .loc = .{} },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    const value = refinements.at(refinements.getGlobal(1).?).pointer.info.to;
+    try std.testing.expect(refinements.at(value).pointer.analyte.undefined_safety.? == .defined);
 }
 
 test "a global pointer is linked to what it starts with" {

@@ -952,7 +952,7 @@ pub const MemorySafety = union(enum) {
                     try checkReturnedStackEscape(refinements, entry.value, ctx);
                 }
             },
-            .recursive => |r| try checkReturnedStackEscape(refinements, r.to, ctx),
+            .recursive => |r| if (r.to != 0) try checkReturnedStackEscape(refinements, r.to, ctx),
             .scalar, .allocator, .fnptr, .void, .noreturn, .unimplemented => {},
         }
     }
@@ -1040,7 +1040,7 @@ pub const MemorySafety = union(enum) {
             },
             .optional => |o| try checkStackEscapeRecursive(refinements, o.to, ctx, func_name),
             .errorunion => |e| try checkStackEscapeRecursive(refinements, e.to, ctx, func_name),
-            .recursive => |r| try checkStackEscapeRecursive(refinements, r.to, ctx, func_name),
+            .recursive => |r| if (r.to != 0) try checkStackEscapeRecursive(refinements, r.to, ctx, func_name),
             .scalar, .allocator, .fnptr, .void, .noreturn, .unimplemented => {},
         }
     }

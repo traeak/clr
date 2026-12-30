@@ -183,6 +183,20 @@ const GlobalTarget = struct {
 
 pub const LinkedTarget = struct { root: u32, ip_idx: u32, merge: bool };
 
+/// The same for pointers inside of globals, by the nav index of the global.
+var nested_targets: std.AutoArrayHashMapUnmanaged(u32, std.ArrayListUnmanaged(NestedTarget)) = .empty;
+var linked_nested: std.ArrayListUnmanaged(LinkedNested) = .empty;
+
+pub const NestedTarget = struct {
+    path: []const PartStep,
+    /// A key of global_parts, or null for a constant or something else that isn't tracked
+    ip_idx: ?u32,
+    /// Like GlobalTarget.merge
+    merge: bool,
+};
+
+pub const LinkedNested = struct { root: u32, targets: []const NestedTarget };
+
 /// Functions are generated on several threads, in any order relative to updateNav. Protects the
 /// tables above. Flush runs after all of them, so it doesn't need the lock.
 var globals_lock: clr_allocator.SpinLock = .{};
@@ -197,6 +211,8 @@ pub fn resetGlobals() void {
     global_part_roots = .empty;
     global_targets = .empty;
     linked_targets = .empty;
+    nested_targets = .empty;
+    linked_nested = .empty;
     globals_lock = .{};
 }
 
@@ -240,6 +256,15 @@ pub fn registerGlobalTarget(nav_idx: u32, ip_idx: u32, merge: bool) void {
     globals_lock.lock();
     defer globals_lock.unlock();
     global_targets.put(clr_allocator.allocator(), nav_idx, .{ .ip_idx = ip_idx, .merge = merge }) catch @panic("out of memory");
+}
+
+/// Record what a pointer inside of a global starts as.
+pub fn registerNestedTarget(nav_idx: u32, target: NestedTarget) void {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    const allocator = clr_allocator.allocator();
+    const targets = nested_targets.getOrPutValue(allocator, nav_idx, .empty) catch @panic("out of memory");
+    targets.value_ptr.append(allocator, target) catch @panic("out of memory");
 }
 
 /// The global that a constant address leads to, if it was registered with registerGlobalPart.
@@ -300,18 +325,54 @@ fn linkGlobalParts() void {
         global_part_roots.put(allocator, ip_idx, root.value_ptr.*) catch @panic("out of memory");
     }
 
-    var next: std.AutoHashMapUnmanaged(u32, u32) = .empty; // the global that each linked one points to
+    // Analyses follow pointers, so a circle would never end. A pointer that would close one refers to a
+    // value of its own.
+    var links: GlobalLinks = .empty;
     for (global_targets.keys(), global_targets.values()) |nav_idx, target| {
         const root = roots.get(nav_idx) orelse continue; // no function can reach it
-        if (!global_part_roots.contains(target.ip_idx)) continue; // declared elsewhere, so it has no value
-        const target_nav = global_parts.get(target.ip_idx).?.nav_idx;
-        var last = target_nav;
-        while (last != nav_idx) last = next.get(last) orelse break;
-        // Analyses follow pointers, so a circle would never end. This pointer refers to a value of its own.
-        if (last == nav_idx) continue;
-        next.put(allocator, nav_idx, target_nav) catch @panic("out of memory");
+        if (!linkGlobals(&links, nav_idx, target.ip_idx)) continue;
         linked_targets.append(allocator, .{ .root = root, .ip_idx = target.ip_idx, .merge = target.merge }) catch @panic("out of memory");
     }
+    for (nested_targets.keys(), nested_targets.values()) |nav_idx, targets| {
+        const root = roots.get(nav_idx) orelse continue; // no function can reach it
+        var is_linked = false;
+        for (targets.items) |*target| {
+            const ip_idx = target.ip_idx orelse continue; // it is a constant
+            if (linkGlobals(&links, nav_idx, ip_idx)) {
+                is_linked = true;
+            } else {
+                target.* = .{ .path = target.path, .ip_idx = null, .merge = false };
+            }
+        }
+        if (is_linked) linked_nested.append(allocator, .{ .root = root, .targets = targets.items }) catch @panic("out of memory");
+    }
+}
+
+/// The globals that each global points to
+const GlobalLinks = std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(u32));
+
+/// Add a link from a global to the one that a registered part is in. False if that isn't possible.
+fn linkGlobals(links: *GlobalLinks, nav_idx: u32, ip_idx: u32) bool {
+    const allocator = clr_allocator.allocator();
+    if (!global_part_roots.contains(ip_idx)) return false; // declared elsewhere, so it has no value
+    const target_nav = global_parts.get(ip_idx).?.nav_idx;
+
+    var reached: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    defer reached.deinit(allocator);
+    reached.put(allocator, target_nav, {}) catch @panic("out of memory");
+    var i: usize = 0;
+    while (i < reached.count()) : (i += 1) { // the loop adds more
+        const reached_nav = reached.keys()[i];
+        if (reached_nav == nav_idx) return false; // a circle
+        const targets = links.get(reached_nav) orelse continue; // has no pointers
+        for (targets.items) |next| reached.put(allocator, next, {}) catch @panic("out of memory");
+    }
+
+    const targets = links.getOrPutValue(allocator, nav_idx, .empty) catch @panic("out of memory");
+    if (std.mem.indexOfScalar(u32, targets.value_ptr.items, target_nav) == null) {
+        targets.value_ptr.append(allocator, target_nav) catch @panic("out of memory");
+    }
+    return true;
 }
 
 /// The pointer that fields are linked to is the best one. Otherwise any will do.
@@ -337,6 +398,11 @@ pub fn linkedGlobalParts(allocator: std.mem.Allocator) []const LinkedPart {
 /// The initial targets of global pointers that applyNavGlobals linked.
 pub fn linkedGlobalTargets() []const LinkedTarget {
     return linked_targets.items;
+}
+
+/// The initial targets of pointers inside of globals, if applyNavGlobals linked at least one of them.
+pub fn linkedNestedTargets() []const LinkedNested {
+    return linked_nested.items;
 }
 
 /// Register a global variable. Returns the ip_idx for reference.

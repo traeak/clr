@@ -259,10 +259,19 @@ and slices such as `&slots[3]` and `slots[1..3]`. The same limits apply. For exa
 that doesn't start with the first element merges all elements, so `fill(slots[1..3])` is reported as
 a leak, and freeing an array in two parts as a double free. These don't work yet:
 
-- A global pointer or slice is linked to the global that it starts with. A pointer inside another
-  initial value, like a struct field, an optional or an array element, isn't: it refers to a value
-  of its own. So does one of two global pointers that point to each other.
-- Two global structs that point to each other crash the analyzer.
+- A pointer in a global is linked to the global that it starts with, also inside of a struct, tuple,
+  array, optional or error union. The payload of a union isn't linked: it refers to a value of its
+  own. So does one pointer of each circle, for example `prev` or `next` of doubly linked nodes, so errors
+  through it are missed, and a pointer inside of a constant, like `const cursor: Cursor = .{ .at = &slot };`.
+- If a struct has two fields of the same struct type that holds pointers, using the second one stops
+  the analyzer with a panic. This isn't limited to globals: only the first is described in the type.
+- A null inside of a global, like `.next = null` in a struct, isn't known to be null. So a loop over a
+  list of global nodes, like `while (node) |current| node = current.next;`, can go on after the last
+  node, which stops the analyzer with a panic.
+- `var node: ?*Node = &first;` in a function doesn't refer to the global `first`. Reading undefined
+  memory through it is missed, and if `Node` contains pointers to itself, using it can stop the
+  analyzer with a panic.
+- A global struct with a union in it stops the analyzer with a panic.
 - `@fieldParentPtr` on a field of a struct in a long global array, like `&holders[30].item`, panics
   as not implemented, because such an address can be any of several tracked elements.
 - A function that is called through a global function pointer isn't analyzed, so errors in it are

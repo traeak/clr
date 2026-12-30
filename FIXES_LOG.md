@@ -4,6 +4,22 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Pointers inside of globals
+
+**Date:** 2026-12-29
+
+- **A pointer in a struct, array, optional or error union of a global had a target of its own.** An
+  allocation stored through it was reported as undefined memory, and errors through it were missed.
+  Codegen now walks the initial values, and the analyzer links these pointers with
+  `Refinements.setNestedTargets`. Elements that share an entity get the targets of all of them.
+  (`test/cases/allocator_safety/global_pointers/`)
+- **Global nodes of a linked list crashed the analyzer.** A type that contains itself is cut off with
+  a `.recursive` entity without a target, which is written as target 0. Some code followed it to
+  entity 0, which could be that same entity. Now it stops there, as the other code did already.
+- **Constant addresses of tuple fields caused a panic.** They are registered like those of structs.
+
+---
+
 ## Fix: Globals that start as a pointer to another global
 
 **Date:** 2026-12-29

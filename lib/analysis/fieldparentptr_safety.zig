@@ -89,18 +89,27 @@ pub const FieldParentPtrSafety = struct {
         }
     }
 
-    /// A global pointer starts as the address at `target_gid`.
-    pub fn init_global_target(refinements: *Refinements, gid: Gid, target_gid: Gid) void {
-        const origin = switch (refinements.at(target_gid).*) {
-            .pointer => |p| p.analyte.fieldparentptr_safety,
-            .pointer_union => |p| p.analyte.fieldparentptr_safety,
-            else => unreachable, // addGlobalPart makes only these
-        };
+    /// A pointer in a global starts as one of the addresses at `target_gids`, or as one that isn't
+    /// tracked if `has_other`. It only has an origin if they agree.
+    pub fn init_global_target(refinements: *Refinements, gid: Gid, target_gids: []const Gid, has_other: bool) void {
+        var origin = originOf(refinements, target_gids[0]);
+        for (target_gids[1..]) |target_gid| {
+            if (!std.meta.eql(origin, originOf(refinements, target_gid))) origin = null;
+        }
+        if (has_other) origin = null;
         switch (refinements.at(gid).*) {
             .pointer => |*p| p.analyte.fieldparentptr_safety = origin,
             .pointer_union => |*p| p.analyte.fieldparentptr_safety = origin,
             else => unreachable, // setGlobalTarget makes only these
         }
+    }
+
+    fn originOf(refinements: *Refinements, gid: Gid) ?FieldParentPtrSafety {
+        return switch (refinements.at(gid).*) {
+            .pointer => |p| p.analyte.fieldparentptr_safety,
+            .pointer_union => |p| p.analyte.fieldparentptr_safety,
+            else => unreachable, // addGlobalPart makes only these
+        };
     }
 
     /// Merge fieldparentptr_safety from branches to original.

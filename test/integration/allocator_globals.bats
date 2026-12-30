@@ -279,3 +279,191 @@ load test_helper
     [[ "$output" =~ "called from pointer_to_field_freed_twice.main" ]]
     [[ "$output" =~ "pointer_to_field_freed_twice.zig:15:21)" ]]
 }
+
+@test "no error when a pointer in a global struct leads to another global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/field_to_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a read of an undefined global through a field of a global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/field_to_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in field_to_undefined.main" ]]
+    [[ "$output" =~ "field_to_undefined.zig:15:17)" ]]
+    [[ "$output" =~ "undefined value assigned in" ]]
+    [[ "$output" =~ "field_to_undefined.zig:11:1)" ]]
+}
+
+@test "detects a double free through a pointer in a global struct" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/field_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in field_freed_twice.main" ]]
+    [[ "$output" =~ "field_freed_twice.zig:17:21)" ]]
+    [[ "$output" =~ "previously freed in field_freed_twice.main" ]]
+    [[ "$output" =~ "field_freed_twice.zig:16:21)" ]]
+    [[ "$output" =~ "originally allocated in field_freed_twice.create" ]]
+    [[ "$output" =~ "field_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from field_freed_twice.main" ]]
+    [[ "$output" =~ "field_freed_twice.zig:15:24)" ]]
+}
+
+@test "detects a stack pointer stored through a pointer in a global struct" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/field_stack_escape.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "stack pointer escape in field_stack_escape.set" ]]
+    [[ "$output" =~ "field_stack_escape.zig:16:10)" ]]
+    [[ "$output" =~ "called from field_stack_escape.main" ]]
+    [[ "$output" =~ "field_stack_escape.zig:20:7)" ]]
+    [[ "$output" =~ "pointer was for local variable 'local' in field_stack_escape.set" ]]
+    [[ "$output" =~ "field_stack_escape.zig:15:4)" ]]
+    [[ "$output" =~ "called from field_stack_escape.main" ]]
+    [[ "$output" =~ "field_stack_escape.zig:20:7)" ]]
+}
+
+@test "no error when a slice in a global struct fills a global array" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/field_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a slice in a global struct is a part of a global array" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/field_part_of_array.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error for @fieldParentPtr on a pointer in a global struct" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/field_parent.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a global optional pointer leads to another global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/optional_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free through a global optional pointer" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/optional_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in optional_freed_twice.main" ]]
+    [[ "$output" =~ "optional_freed_twice.zig:16:38)" ]]
+    [[ "$output" =~ "previously freed in optional_freed_twice.main" ]]
+    [[ "$output" =~ "optional_freed_twice.zig:15:21)" ]]
+    [[ "$output" =~ "originally allocated in optional_freed_twice.create" ]]
+    [[ "$output" =~ "optional_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from optional_freed_twice.main" ]]
+    [[ "$output" =~ "optional_freed_twice.zig:14:17)" ]]
+}
+
+@test "no error when a global optional slice fills a global array" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/optional_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a read of an undefined global through a global error union" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/error_union_to_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in error_union_to_undefined.main" ]]
+    [[ "$output" =~ "error_union_to_undefined.zig:15:4)" ]]
+    [[ "$output" =~ "undefined value assigned to 'at' in" ]]
+    [[ "$output" =~ "error_union_to_undefined.zig:10:1)" ]]
+}
+
+@test "no error when a global array holds pointers to other globals" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/array_of_pointers.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free through a global array of pointers" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/array_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in array_freed_twice.main" ]]
+    [[ "$output" =~ "array_freed_twice.zig:17:21)" ]]
+    [[ "$output" =~ "previously freed in array_freed_twice.main" ]]
+    [[ "$output" =~ "array_freed_twice.zig:16:21)" ]]
+    [[ "$output" =~ "originally allocated in array_freed_twice.create" ]]
+    [[ "$output" =~ "array_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from array_freed_twice.main" ]]
+    [[ "$output" =~ "array_freed_twice.zig:15:19)" ]]
+}
+
+@test "no error when a long global array holds pointers to two globals" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/long_array_of_pointers.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a use after free through a long global array of pointers" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/long_array_after_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use after free in long_array_after_free.main" ]]
+    [[ "$output" =~ "long_array_after_free.zig:19:14)" ]]
+    [[ "$output" =~ "freed in long_array_after_free.main" ]]
+    [[ "$output" =~ "long_array_after_free.zig:17:21)" ]]
+    [[ "$output" =~ "allocated in long_array_after_free.create" ]]
+    [[ "$output" =~ "long_array_after_free.zig:5:36)" ]]
+    [[ "$output" =~ "called from long_array_after_free.main" ]]
+    [[ "$output" =~ "long_array_after_free.zig:15:14)" ]]
+}
+
+@test "detects a read of an undefined global through a global tuple" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/tuple_to_undefined.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in tuple_to_undefined.main" ]]
+    [[ "$output" =~ "tuple_to_undefined.zig:14:15)" ]]
+    [[ "$output" =~ "undefined value assigned in" ]]
+    [[ "$output" =~ "tuple_to_undefined.zig:10:1)" ]]
+}
+
+@test "no error when a global struct holds the same struct type twice" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/struct_type_twice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error for a pointer beside an allocator in a global struct" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/beside_allocator.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free through a pointer deep inside of a global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/deeply_nested_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in deeply_nested_freed_twice.main" ]]
+    [[ "$output" =~ "deeply_nested_freed_twice.zig:18:49)" ]]
+    [[ "$output" =~ "previously freed in deeply_nested_freed_twice.main" ]]
+    [[ "$output" =~ "deeply_nested_freed_twice.zig:17:21)" ]]
+    [[ "$output" =~ "originally allocated in deeply_nested_freed_twice.create" ]]
+    [[ "$output" =~ "deeply_nested_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from deeply_nested_freed_twice.main" ]]
+    [[ "$output" =~ "deeply_nested_freed_twice.zig:16:17)" ]]
+}
+
+@test "no error when a global node points to the next one" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/list_of_nodes.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a double free through a global list" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/list_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in list_freed_twice.main" ]]
+    [[ "$output" =~ "list_freed_twice.zig:17:44)" ]]
+    [[ "$output" =~ "previously freed in list_freed_twice.main" ]]
+    [[ "$output" =~ "list_freed_twice.zig:16:21)" ]]
+    [[ "$output" =~ "originally allocated in list_freed_twice.create" ]]
+    [[ "$output" =~ "list_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from list_freed_twice.main" ]]
+    [[ "$output" =~ "list_freed_twice.zig:15:24)" ]]
+}
+
+@test "no error when two global nodes point to each other" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/nodes_in_a_circle.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a global node points to itself" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/node_to_itself.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop visits doubly linked global nodes" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/doubly_linked_nodes.zig"
+    [ "$status" -eq 0 ]
+}

@@ -901,7 +901,8 @@ pub const UndefinedSafety = union(enum) {
                 }
             },
             .void, .unimplemented, .noreturn => {},
-            .recursive => |r| setDefinedRecursive(refinements, r.to),
+            // Without a target it only stands for a type that isn't described any further
+            .recursive => |r| if (r.to != 0) setDefinedRecursive(refinements, r.to),
             .fnptr => |*f| {
                 // Only set to defined if not already set (preserve existing undefined state)
                 if (f.analyte.undefined_safety == null) {
@@ -1448,8 +1449,8 @@ pub const UndefinedSafety = union(enum) {
                         .fnptr => |*f| f.analyte.undefined_safety = .{ .defined = {} },
                         .void, .unimplemented, .noreturn => {},
                         .recursive => |r| {
-                            // Follow the recursive reference
-                            setDefinedRecursive(refinements, r.to);
+                            // Follow the recursive reference, if it has a target
+                            if (r.to != 0) setDefinedRecursive(refinements, r.to);
                         },
                     }
                 },

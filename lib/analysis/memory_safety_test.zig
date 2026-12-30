@@ -865,6 +865,38 @@ test "destroy of interned pointer value to allocated pointee frees allocation" {
     try std.testing.expect(ms.allocated.freed != null);
 }
 
+test "looking for escaped stack pointers ends at the placeholder for a recursive type" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    try ctx.push_fn("test_func");
+    defer ctx.pop_fn();
+
+    var results: [2]Inst = @splat(.{});
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
+    defer Inst.freeEarlyReturns(&early_returns, ctx.allocator);
+
+    // It is the first entity, so its missing target would be itself
+    const placeholder_gid = try refinements.appendEntity(.{ .recursive = .{ .to = 0 } });
+    try std.testing.expectEqual(@as(Gid, 0), placeholder_gid);
+    const node_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = placeholder_gid } } });
+    const return_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = node_gid } } });
+    results[0].refinement = node_gid;
+    results[1].refinement = return_gid;
+
+    const state = State{
+        .ctx = &ctx,
+        .results = &results,
+        .refinements = &refinements,
+        .return_gid = return_gid,
+        .base_gid = return_gid,
+        .early_returns = &early_returns,
+        .restrict = .memory_safety,
+    };
+    try MemorySafety.ret_safe(state, 0, .{ .src = .{ .inst = 0 } });
+    try MemorySafety.ret_load(state, 1, .{ .ptr = 1 });
+}
+
 test "ret_load of struct with slice pointer field leaves no invalid orphaned memory safety" {
     var ctx, var refinements = initTest();
     defer ctx.deinit();

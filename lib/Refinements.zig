@@ -351,6 +351,10 @@ pub const Refinement = union(enum) {
         }
         const dst_to = if (ref_tag == .pointer) dst_data.info.to else dst_data.to;
         const src_to = if (ref_tag == .pointer) src_data.info.to else src_data.to;
+        if (ref_tag == .recursive and src_to == 0) { // it has no target
+            dst_data.to = 0;
+            return;
+        }
         const new_dst = dst_list.at(dst_to);
         const new_src = src_list.at(src_to);
         try clobber_structured(new_dst, dst_list, new_src.*, src_list);
@@ -435,7 +439,12 @@ pub const Refinement = union(enum) {
             .pointer_union => try src.copyPointerUnionTo(src_list, dst_list),
             .optional => try src.copyToIndirected(src_list, dst_list, .optional),
             .errorunion => try src.copyToIndirected(src_list, dst_list, .errorunion),
-            .recursive => try src.copyToIndirected(src_list, dst_list, .recursive),
+            // Without a target it only stands for a type that isn't described any further
+            .recursive => |r| if (r.to == 0) try dst_list.appendEntity(.{ .recursive = .{
+                .analyte = try r.analyte.copy(dst_list.list.allocator),
+                .multiplicity = r.multiplicity,
+                .to = 0,
+            } }) else try src.copyToIndirected(src_list, dst_list, .recursive),
             .@"struct" => try src.copyToFields(src_list, dst_list, .@"struct"),
             .@"union" => try src.copyToFields(src_list, dst_list, .@"union"),
             // following types don't have any metadata associated with them.
@@ -1182,17 +1191,127 @@ pub fn setGlobalTarget(self: *Refinements, pointer: u32, target: u32, merge: boo
     const target_gid = self.getGlobal(target).?;
     if (merge) tag.collapsePointedToArrays(self, target_gid);
     const value_gid = self.at(self.getGlobal(pointer).?).pointer.info.to;
-    const value = self.at(value_gid);
-    switch (self.at(target_gid).*) {
-        .pointer => |address| value.pointer.info = address.info,
-        .pointer_union => |address| {
-            const analyte = value.pointer.analyte; // read before the union replaces it
-            const members = self.list.allocator.dupe(Refinement.PointerInfo, address.members) catch @panic("out of memory");
-            value.* = .{ .pointer_union = .{ .gid = value_gid, .analyte = analyte, .members = members } };
-        },
-        else => unreachable, // addGlobalPart makes only these
+    self.linkPointer(value_gid, &.{target_gid}, false);
+}
+
+/// Where a pointer inside of a global leads to when the program starts, see `setNestedTargets`.
+pub const NestedTarget = struct {
+    /// From the global to the pointer. Optionals and error unions on the way have no step of their own.
+    path: []const PartStep,
+    /// Null if it isn't tracked, e.g. a constant
+    target: ?u32,
+    /// Like the parameter of `setGlobalTarget`
+    merge: bool = false,
+};
+
+/// Like `setGlobalTarget`, for all pointers inside of the global that `root` is the address of.
+pub fn setNestedTargets(self: *Refinements, root: u32, links: []const NestedTarget) void {
+    const allocator = self.list.allocator;
+    for (links) |link| {
+        if (link.merge) tag.collapsePointedToArrays(self, self.getGlobal(link.target.?).?);
     }
-    tag.splatInitGlobalTarget(self, value_gid, target_gid);
+
+    // Several elements of an array can share an entity, which then can have the targets of all of them
+    const Targets = struct { gids: std.AutoArrayHashMapUnmanaged(Gid, void) = .empty, has_own: bool = false };
+    var pointers: std.AutoArrayHashMapUnmanaged(Gid, Targets) = .empty;
+    defer {
+        for (pointers.values()) |*targets| targets.gids.deinit(allocator);
+        pointers.deinit(allocator);
+    }
+    const global_gid = self.at(self.getGlobal(root).?).pointer.info.to;
+    for (links) |link| {
+        // Null if the type isn't described that far
+        const pointer_gid = self.pointerAt(global_gid, link.path) orelse continue;
+        const entry = pointers.getOrPutValue(allocator, pointer_gid, .{}) catch @panic("out of memory");
+        if (link.target) |target| {
+            entry.value_ptr.gids.put(allocator, self.getGlobal(target).?, {}) catch @panic("out of memory");
+        } else {
+            entry.value_ptr.has_own = true;
+        }
+    }
+    for (pointers.keys(), pointers.values()) |pointer_gid, targets| {
+        if (targets.gids.count() == 0) continue; // nothing that is tracked
+        self.linkPointer(pointer_gid, targets.gids.keys(), targets.has_own);
+    }
+}
+
+/// The pointer that a path leads to, or null if the path goes through a type that isn't described
+/// again: it is recursive, occurs more than once, or is nested too deeply.
+fn pointerAt(self: *Refinements, root_gid: Gid, path: []const PartStep) ?Gid {
+    var gid = self.payloadOf(root_gid);
+    for (path) |step| {
+        const value = self.at(gid).*;
+        if (value == .recursive or value == .unimplemented) return null; // see above
+        gid = self.payloadOf(switch (step) {
+            .field => |i| value.@"struct".fields[i],
+            .element => |i| blk: {
+                // All elements of this memory are the entity itself
+                if (value != .@"struct" or !value.@"struct".is_array) break :blk gid;
+                const fields = value.@"struct".fields;
+                // The last one stands for the elements that aren't in the sample
+                break :blk fields[if (value.@"struct".is_sample) @min(i, fields.len - 1) else i];
+            },
+        });
+    }
+    return switch (self.at(gid).*) {
+        .pointer, .pointer_union => gid,
+        .recursive, .unimplemented => null, // see above
+        else => unreachable, // codegen only registers pointers
+    };
+}
+
+fn payloadOf(self: *Refinements, gid: Gid) Gid {
+    return switch (self.at(gid).*) {
+        .optional => |optional| self.payloadOf(optional.to),
+        .errorunion => |errorunion| self.payloadOf(errorunion.to),
+        else => gid,
+    };
+}
+
+/// Let the pointer at `value_gid` refer to what the addresses at `target_gids` refer to. If
+/// `keep_own`, it can still have the target that it was created with, too.
+fn linkPointer(self: *Refinements, value_gid: Gid, target_gids: []const Gid, keep_own: bool) void {
+    const allocator = self.list.allocator;
+    var members: std.ArrayListUnmanaged(Refinement.PointerInfo) = .empty;
+    defer members.deinit(allocator);
+    if (keep_own) self.addMembers(&members, value_gid);
+    for (target_gids) |target_gid| self.addMembers(&members, target_gid);
+
+    const value = self.at(value_gid);
+    const analyte = switch (value.*) { // read before another variant replaces it
+        .pointer => |p| p.analyte,
+        .pointer_union => |p| blk: {
+            allocator.free(p.members);
+            break :blk p.analyte;
+        },
+        else => unreachable, // the callers only link pointers
+    };
+    value.* = if (members.items.len == 1)
+        .{ .pointer = .{ .gid = value_gid, .analyte = analyte, .info = members.items[0] } }
+    else
+        .{ .pointer_union = .{
+            .gid = value_gid,
+            .analyte = analyte,
+            .members = allocator.dupe(Refinement.PointerInfo, members.items) catch @panic("out of memory"),
+        } };
+    tag.splatInitGlobalTarget(self, value_gid, target_gids, keep_own);
+}
+
+/// Add what a pointer can refer to, unless the list has it already.
+fn addMembers(self: *Refinements, members: *std.ArrayListUnmanaged(Refinement.PointerInfo), gid: Gid) void {
+    const added: []const Refinement.PointerInfo = switch (self.at(gid).*) {
+        .pointer => |*p| (&p.info)[0..1],
+        .pointer_union => |p| p.members,
+        else => unreachable, // the callers only pass pointers
+    };
+    next: for (added) |info| {
+        for (members.items) |*member| {
+            if (member.to != info.to) continue;
+            if (member.len != info.len) member.len = null; // slices of different lengths
+            continue :next;
+        }
+        members.append(self.list.allocator, info) catch @panic("out of memory");
+    }
 }
 
 fn pointsToSample(self: *Refinements, gid: Gid) bool {

@@ -1458,6 +1458,40 @@ test "global pointers are linked to their first target if that is a tracked glob
     }
 }
 
+test "pointers inside of globals are linked unless that makes a circle" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+    clr.resetGlobals();
+    defer clr.resetGlobals();
+
+    const from_nav: clr.GlobalInfo = .{ .ip_idx = undefined, .type_str = ".{ .scalar = .{} }", .children = .{ .scalar = {} } };
+    for ([_]u32{ 1, 2, 3, 4, 5 }) |nav_idx| clr.registerNavGlobal(nav_idx, from_nav);
+    for ([_]u32{ 1, 2, 3, 4 }) |nav_idx| clr.registerGlobalPart(200 + nav_idx, .{ .nav_idx = nav_idx, .path = &.{} });
+    _ = clr.registerGlobalWithNav(101, 1, "from function", null, .{ .scalar = {} });
+    _ = clr.registerGlobalWithNav(102, 2, "from function", null, .{ .scalar = {} });
+    _ = clr.registerGlobalWithNav(103, 3, "from function", null, .{ .scalar = {} });
+    _ = clr.registerGlobalWithNav(105, 5, "from function", null, .{ .scalar = {} });
+    // 1 -> 4 and 1 -> 2 -> 3, and then 3 -> 1 closes a circle
+    clr.registerNestedTarget(1, .{ .path = &.{.{ .field = 0 }}, .ip_idx = 204, .merge = false });
+    clr.registerNestedTarget(1, .{ .path = &.{ .{ .field = 1 }, .{ .element = 2 } }, .ip_idx = 202, .merge = true });
+    clr.registerNestedTarget(1, .{ .path = &.{.{ .field = 2 }}, .ip_idx = null, .merge = false });
+    clr.registerGlobalTarget(2, 203, false);
+    clr.registerNestedTarget(3, .{ .path = &.{.{ .field = 0 }}, .ip_idx = 201, .merge = false });
+    clr.registerNestedTarget(3, .{ .path = &.{.{ .field = 1 }}, .ip_idx = 204, .merge = false });
+    // Only refers to a constant
+    clr.registerNestedTarget(5, .{ .path = &.{.{ .field = 0 }}, .ip_idx = null, .merge = false });
+    clr.applyNavGlobals();
+
+    const result = codegen.epilogue(123, ".{ .void = {} }", &.{});
+    const first = "    refinements.setNestedTargets(101, &.{ .{ .path = &.{ .{ .field = 0 } }, .target = 204 }, .{ .path = &.{ .{ .field = 1 }, .{ .element = 2 } }, .target = 202, .merge = true }, .{ .path = &.{ .{ .field = 2 } }, .target = null } });\n";
+    const position = std.mem.indexOf(u8, result, first) orelse return error.NotLinked;
+    try std.testing.expect(position > std.mem.lastIndexOf(u8, result, "addGlobalPart(").?);
+    const third = "    refinements.setNestedTargets(103, &.{ .{ .path = &.{ .{ .field = 0 } }, .target = null }, .{ .path = &.{ .{ .field = 1 } }, .target = 204 } });\n";
+    try std.testing.expect(std.mem.indexOf(u8, result, third) != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "refinements.setGlobalTarget(102, 203, false);") != null);
+    try std.testing.expectEqual(2, std.mem.count(u8, result, "setNestedTargets("));
+}
+
 test "only whole names of descriptor functions are intercepted" {
     for ([_][]const u8{ "Io.File.close", "Io.Dir.openFile", "os.linux.close", "os.linux.errno__func_1234", "posix.openat" }) |fqn| {
         try std.testing.expect(codegen.shouldIntercept(fqn));

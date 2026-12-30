@@ -1691,7 +1691,11 @@ pub fn linkInitialValues(zcu: *const compiler.Zcu) void {
         if (value == .none) continue; // declared elsewhere
         switch (info.ip.indexToKey(value)) {
             .ptr, .slice => {},
-            else => continue, // pointers inside of other values aren't linked
+            else => {
+                var walk: NestedPointers = .{ .info = &info, .nav_idx = nav_idx, .navs = &navs };
+                walk.visit(value);
+                continue;
+            },
         }
         merged_slices.clearRetainingCapacity();
         tryGlobalPart(&info, value);
@@ -1699,6 +1703,103 @@ pub fn linkInitialValues(zcu: *const compiler.Zcu) void {
         clr.registerGlobalTarget(nav_idx, @intFromEnum(value), merged_slices.items.len != 0);
         navs.put(allocator, target_nav, {}) catch @panic("out of memory");
     }
+}
+
+/// Registers the pointers inside of the initial value of a global.
+const NestedPointers = struct {
+    info: *const FnInfo,
+    nav_idx: u32,
+    /// The globals that they point to are added here
+    navs: *std.AutoArrayHashMapUnmanaged(u32, void),
+    path: std.ArrayListUnmanaged(clr.PartStep) = .empty,
+    /// What is registered already. A long array would repeat it for elements that share an entity.
+    registered: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn visit(self: *@This(), value: InternPool.Index) void {
+        const ip = self.info.ip;
+        switch (ip.indexToKey(value)) {
+            .ptr => |ptr| {
+                const child = ip.indexToKey(ptr.ty).ptr_type.child;
+                if (ip.indexToKey(child) == .func_type) return; // functions aren't tracked
+                self.register(value);
+            },
+            .slice => self.register(value),
+            // These have no step of their own
+            .opt => |opt| if (opt.val != .none) self.visit(opt.val),
+            .error_union => |error_union| switch (error_union.val) {
+                .payload => |inner| self.visit(inner),
+                .err_name => {},
+            },
+            .aggregate => |aggregate| self.visitParts(aggregate),
+            else => {}, // has no pointers, or is a union, whose payload isn't linked
+        }
+    }
+
+    fn visitParts(self: *@This(), aggregate: InternPool.Key.Aggregate) void {
+        const ip = self.info.ip;
+        if (aggregate.storage == .bytes) return; // no pointers
+        switch (ip.indexToKey(aggregate.ty)) {
+            .struct_type => {
+                // The analyzer has other descriptions of these
+                if (isAllocatorType(ip, aggregate.ty) or isHashMapType(ip, aggregate.ty)) return;
+                const loaded = ip.loadStructType(aggregate.ty);
+                if (loaded.layout == .@"packed") return; // no addresses that are tracked
+                for (0..loaded.field_types.len) |i| self.visitPart(.{ .field = i }, aggregate, i);
+            },
+            .tuple_type => |tuple| for (0..tuple.types.len) |i| self.visitPart(.{ .field = i }, aggregate, i),
+            .array_type => |array| {
+                if (elementContent(ip, array.child, 0) == .plain) return; // no pointers
+                // The other elements of a long array share an entity
+                const is_long = array.len > max_array_elements;
+                const is_repeated = aggregate.storage == .repeated_elem;
+                const count: usize = @intCast(if (is_long and is_repeated) sample_len else array.len);
+                for (0..count) |i| {
+                    self.visitPart(.{ .element = if (is_long) @min(i, sample_len - 1) else i }, aggregate, i);
+                }
+            },
+            else => {}, // vectors
+        }
+    }
+
+    fn visitPart(self: *@This(), step: clr.PartStep, aggregate: InternPool.Key.Aggregate, index: usize) void {
+        self.path.append(self.info.arena, step) catch @panic("out of memory");
+        defer _ = self.path.pop();
+        self.visit(switch (aggregate.storage) {
+            .elems => |elems| elems[index],
+            .repeated_elem => |elem| elem,
+            .bytes => unreachable, // visitParts skips them
+        });
+    }
+
+    fn register(self: *@This(), value: InternPool.Index) void {
+        const merged_slices = self.info.merged_slices.?; // set by linkInitialValues
+        merged_slices.clearRetainingCapacity();
+        tryGlobalPart(self.info, value);
+        const ip_idx: u32 = @intFromEnum(value);
+        const target_nav = clr.globalOfPart(ip_idx);
+
+        const arena = self.info.arena;
+        const target: clr.NestedTarget = .{
+            .path = arena.dupe(clr.PartStep, self.path.items) catch @panic("out of memory"),
+            .ip_idx = if (target_nav != null) ip_idx else null, // e.g. a constant
+            .merge = target_nav != null and merged_slices.items.len != 0,
+        };
+        const entry = self.registered.getOrPut(arena, formatNestedTarget(target)) catch @panic("out of memory");
+        if (entry.found_existing) return;
+        clr.registerNestedTarget(self.nav_idx, target);
+        if (target_nav) |nav_idx| self.navs.put(arena, nav_idx, {}) catch @panic("out of memory");
+    }
+};
+
+/// Format: .{ .path = &.{ .{ .field = 1 } }, .target = 123 }
+fn formatNestedTarget(target: clr.NestedTarget) []const u8 {
+    const allocator = clr_allocator.allocator();
+    const path = formatPath(target.path);
+    const merge = if (target.merge) ", .merge = true" else "";
+    const ip_idx = target.ip_idx orelse {
+        return clr_allocator.allocPrint(allocator, ".{{ .path = {s}, .target = null{s} }}", .{ path, merge }, null);
+    };
+    return clr_allocator.allocPrint(allocator, ".{{ .path = {s}, .target = {d}{s} }}", .{ path, ip_idx, merge }, null);
 }
 
 fn registerPart(interned_idx: InternPool.Index, place: Place, slice: ?clr.GlobalPart.Slice) void {
@@ -1725,12 +1826,17 @@ fn globalPlace(info: *const FnInfo, pointer: InternPool.Key.Ptr) ?Place {
             if (base_key != .ptr) return null; // not an address
             var place = globalPlace(info, base_key.ptr) orelse return null;
             const container = ip.indexToKey(base_key.ptr.ty).ptr_type.child;
-            if (ip.indexToKey(container) != .struct_type) return null; // a union, slice or tuple
+            const index: usize = @intCast(field.index);
+            const field_type = switch (ip.indexToKey(container)) {
+                .struct_type => ip.loadStructType(container).field_types.get(ip)[index],
+                .tuple_type => |tuple| tuple.types.get(ip)[index],
+                else => return null, // a union or slice
+            };
             while (place.offset != 0 or place.ty != container) {
                 if (!stepInto(info, &place)) return null;
             }
-            place.path.append(info.arena, .{ .field = @intCast(field.index) }) catch @panic("out of memory");
-            place.ty = ip.loadStructType(container).field_types.get(ip)[@intCast(field.index)];
+            place.path.append(info.arena, .{ .field = index }) catch @panic("out of memory");
+            place.ty = field_type;
             place.offset = pointer.byte_offset;
             return place;
         },
@@ -5764,22 +5870,28 @@ pub fn emitGetFieldId(field_map: *clr.FieldHashMap) []const u8 {
     , .{switch_arms.items}, null);
 }
 
-/// Format ChildInfo union for code generation
-fn formatGlobalParts(parts: []const clr.LinkedPart, targets: []const clr.LinkedTarget) []const u8 {
+/// Format: &.{ .{ .field = 1 }, .{ .element = 3 } }
+fn formatPath(path: []const clr.PartStep) []const u8 {
+    const allocator = clr_allocator.allocator();
+    var steps: []const u8 = "";
+    for (path) |step| {
+        const separator = if (steps.len == 0) "" else ", ";
+        steps = switch (step) {
+            inline else => |i| clr_allocator.allocPrint(allocator, "{s}{s}.{{ .{s} = {d} }}", .{ steps, separator, @tagName(step), i }, null),
+        };
+    }
+    return clr_allocator.allocPrint(allocator, "&.{{ {s} }}", .{steps}, null);
+}
+
+fn formatGlobalParts(parts: []const clr.LinkedPart, targets: []const clr.LinkedTarget, nested: []const clr.LinkedNested) []const u8 {
     const allocator = clr_allocator.allocator();
     var result: std.ArrayListUnmanaged(u8) = .empty;
     for (parts) |linked| {
-        var path: []const u8 = "";
-        for (linked.part.path) |step| {
-            const separator = if (path.len == 0) "" else ", ";
-            path = switch (step) {
-                inline else => |i| clr_allocator.allocPrint(allocator, "{s}{s}.{{ .{s} = {d} }}", .{ path, separator, @tagName(step), i }, null),
-            };
-        }
+        const path = formatPath(linked.part.path);
         const line = if (linked.part.slice) |slice| blk: {
             const len = if (slice.len) |len| clr_allocator.allocPrint(allocator, "{d}", .{len}, null) else "null";
-            break :blk clr_allocator.allocPrint(allocator, "    refinements.addGlobalSlice({d}, {d}, &.{{ {s} }}, {d}, {s}, {d});\n", .{ linked.root, linked.ip_idx, path, slice.first, len, slice.array_len }, null);
-        } else clr_allocator.allocPrint(allocator, "    refinements.addGlobalPart({d}, {d}, &.{{ {s} }});\n", .{ linked.root, linked.ip_idx, path }, null);
+            break :blk clr_allocator.allocPrint(allocator, "    refinements.addGlobalSlice({d}, {d}, {s}, {d}, {s}, {d});\n", .{ linked.root, linked.ip_idx, path, slice.first, len, slice.array_len }, null);
+        } else clr_allocator.allocPrint(allocator, "    refinements.addGlobalPart({d}, {d}, {s});\n", .{ linked.root, linked.ip_idx, path }, null);
         result.appendSlice(allocator, line) catch @panic("out of memory");
     }
     // These refer to the parts
@@ -5787,9 +5899,19 @@ fn formatGlobalParts(parts: []const clr.LinkedPart, targets: []const clr.LinkedT
         const line = clr_allocator.allocPrint(allocator, "    refinements.setGlobalTarget({d}, {d}, {});\n", .{ target.root, target.ip_idx, target.merge }, null);
         result.appendSlice(allocator, line) catch @panic("out of memory");
     }
+    for (nested) |linked| {
+        const start = clr_allocator.allocPrint(allocator, "    refinements.setNestedTargets({d}, &.{{ ", .{linked.root}, null);
+        result.appendSlice(allocator, start) catch @panic("out of memory");
+        for (linked.targets, 0..) |target, i| {
+            if (i != 0) result.appendSlice(allocator, ", ") catch @panic("out of memory");
+            result.appendSlice(allocator, formatNestedTarget(target)) catch @panic("out of memory");
+        }
+        result.appendSlice(allocator, " });\n") catch @panic("out of memory");
+    }
     return result.items;
 }
 
+/// Format ChildInfo union for code generation
 fn formatChildInfo(children: clr.ChildInfo) []const u8 {
     const allocator = clr_allocator.allocator();
     return switch (children) {
@@ -5851,7 +5973,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
     }
     global_defs_str.appendSlice(clr_allocator.allocator(), "\n};\n") catch @panic("out of memory");
 
-    const parts_init = formatGlobalParts(clr.linkedGlobalParts(clr_allocator.allocator()), clr.linkedGlobalTargets());
+    const parts_init = formatGlobalParts(clr.linkedGlobalParts(clr_allocator.allocator()), clr.linkedGlobalTargets(), clr.linkedNestedTargets());
 
     // Generate the return slot initialization
     const return_slot_init = if (return_type) |rt|
