@@ -3367,6 +3367,14 @@ pub fn splatInitGlobalTarget(refinements: *Refinements, gid: Gid, target_gids: [
     }
 }
 
+/// Called for an optional inside of a global. `is_null` is null if it stands for several array elements,
+/// and only some of them start as null.
+pub fn splatInitGlobalOptional(refinements: *Refinements, gid: Gid, is_null: ?bool, loc: GlobalLocation) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "init_global_optional")) Analysis.init_global_optional(refinements, gid, is_null, loc);
+    }
+}
+
 /// Mark what the initial value of a global points to as constant memory. `ty` is the type that the
 /// global was created from.
 pub fn splatInitGlobalTargets(refinements: *Refinements, gid: Gid, ty: Type) void {
@@ -7445,6 +7453,60 @@ test "pointers inside of a global are linked to what they start with" {
     try std.testing.expectEqual(second, rest.members[1].to);
     try std.testing.expect(rest.analyte.undefined_safety.? == .defined);
     try std.testing.expect(refinements.at(first).scalar.analyte.undefined_safety.? == .undefined);
+    refinements.testValid(0);
+}
+
+test "optionals inside of a global are as null as they start" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    const scalar_type: Type = .{ .scalar = .{} };
+    const optional_type: Type = .{ .optional = .{ .to = &scalar_type } };
+    const sample_type: Type = .{ .array = .{ .len = 3, .is_sample = true, .to = &optional_type } };
+    const error_type: Type = .{ .errorunion = .{ .to = &optional_type } };
+    const nested_type: Type = .{ .optional = .{ .to = &error_type } };
+    const global_defs = [_]Refinements.GlobalDef{
+        .{ .ip_idx = 1, .ty = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{ optional_type, optional_type, sample_type, error_type, .{ .recursive = 100 }, optional_type, nested_type, optional_type } } }, .type_id = 100, .loc = .{} },
+        // The optional in it needs a state as well
+        .{ .ip_idx = 2, .ty = nested_type, .loc = .{} },
+    };
+    var refinements = Refinements.initWithGlobals(allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+    const fields = refinements.at(refinements.at(refinements.getGlobal(1).?).pointer.info.to).@"struct".fields;
+    const elements = refinements.at(fields[2]).@"struct".fields;
+
+    refinements.setNestedOptionals(1, .{ .file = "test.zig", .line = 7, .column = 1 }, &.{
+        .{ .path = &.{.{ .field = 0 }}, .is_null = true },
+        .{ .path = &.{.{ .field = 1 }}, .is_null = false },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 0 } }, .is_null = true },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 1 } }, .is_null = false },
+        // These share the entity of the elements without one of their own
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 2 } }, .is_null = true },
+        .{ .path = &.{ .{ .field = 2 }, .{ .element = 30 } }, .is_null = false },
+        .{ .path = &.{.{ .field = 3 }}, .is_null = true },
+        // An optional in another one
+        .{ .path = &.{.{ .field = 6 }}, .is_null = false },
+        .{ .path = &.{.{ .field = 6 }}, .depth = 1, .is_null = true },
+        // The type isn't described that far
+        .{ .path = &.{ .{ .field = 4 }, .{ .field = 0 } }, .is_null = true },
+        // All elements of this array are the entity itself
+        .{ .path = &.{ .{ .field = 7 }, .{ .element = 1 } }, .is_null = true },
+    });
+
+    const payload = refinements.at(fields[3]).errorunion.to;
+    const inner = refinements.at(refinements.at(fields[6]).optional.to).errorunion.to;
+    const NullState = std.meta.Tag(@import("analysis/null_safety.zig").NullSafety);
+    for (
+        [_]Gid{ fields[0], fields[1], elements[0], elements[1], elements[2], payload, fields[5], fields[6], inner, fields[7] },
+        // A loop over a list has to know that it runs, so having a value is proven
+        [_]NullState{ .null, .proven_non_null, .null, .proven_non_null, .unknown, .null, .unknown, .proven_non_null, .null, .unknown },
+    ) |gid, expected| {
+        try std.testing.expectEqual(expected, std.meta.activeTag(refinements.at(gid).optional.analyte.null_safety.?));
+    }
+    // Where an error says that it was set to null
+    try std.testing.expectEqual(@as(u32, 7), refinements.at(fields[0]).optional.analyte.null_safety.?.null.line);
     refinements.testValid(0);
 }
 

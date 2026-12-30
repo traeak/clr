@@ -1492,6 +1492,35 @@ test "pointers inside of globals are linked unless that makes a circle" {
     try std.testing.expectEqual(2, std.mem.count(u8, result, "setNestedTargets("));
 }
 
+test "optionals inside of globals start as null or with a value" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+    clr.resetGlobals();
+    defer clr.resetGlobals();
+
+    const from_nav: clr.GlobalInfo = .{ .ip_idx = undefined, .type_str = ".{ .scalar = .{} }", .loc = .{ .file = "app.zig", .line = 3, .column = 1 }, .children = .{ .scalar = {} } };
+    for ([_]u32{ 1, 2, 3 }) |nav_idx| clr.registerNavGlobal(nav_idx, from_nav);
+    clr.registerGlobalPart(202, .{ .nav_idx = 2, .path = &.{.{ .field = 1 }} });
+    _ = clr.registerGlobalWithNav(101, 1, "from function", null, .{ .scalar = {} });
+    clr.registerNestedOptional(1, .{ .path = &.{.{ .field = 0 }}, .is_null = true });
+    clr.registerNestedOptional(1, .{ .path = &.{ .{ .field = 1 }, .{ .element = 2 } }, .depth = 1, .is_null = false });
+    clr.registerNestedOptional(2, .{ .path = &.{.{ .field = 0 }}, .is_null = true });
+    clr.registerNestedOptional(3, .{ .path = &.{.{ .field = 0 }}, .is_null = true }); // no function can reach it
+    clr.registerNestedTarget(1, .{ .path = &.{.{ .field = 2 }}, .ip_idx = 202, .merge = true });
+    clr.applyNavGlobals();
+
+    const result = codegen.epilogue(123, ".{ .void = {} }", &.{});
+    const first = "    refinements.setNestedOptionals(101, .{ .file = \"app.zig\", .line = 3, .column = 1 }, &.{ .{ .path = &.{ .{ .field = 0 } }, .is_null = true }, .{ .path = &.{ .{ .field = 1 }, .{ .element = 2 } }, .depth = 1, .is_null = false } });\n";
+    const position = std.mem.indexOf(u8, result, first) orelse return error.NotEmitted;
+    // Merging the elements of an array needs their states
+    try std.testing.expect(position < std.mem.indexOf(u8, result, "setNestedTargets(").?);
+    // A global that is only used in parts, and has no pointers that are linked
+    var buf: [100]u8 = undefined;
+    const second = try std.fmt.bufPrint(&buf, "    refinements.setNestedOptionals({d}, .{{ .file = ", .{clr.unusedGlobalId(2)});
+    try std.testing.expect(std.mem.indexOf(u8, result, second) != null);
+    try std.testing.expectEqual(2, std.mem.count(u8, result, "setNestedOptionals("));
+}
+
 test "only whole names of descriptor functions are intercepted" {
     for ([_][]const u8{ "Io.File.close", "Io.Dir.openFile", "os.linux.close", "os.linux.errno__func_1234", "posix.openat" }) |fqn| {
         try std.testing.expect(codegen.shouldIntercept(fqn));

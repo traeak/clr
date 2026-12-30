@@ -467,3 +467,147 @@ load test_helper
     run compile_and_run "$TEST_CASES/allocator_safety/global_pointers/doubly_linked_nodes.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no error when a loop visits a list of global nodes" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/list_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop frees the items of a global list" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/list_free_each.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a leak after a loop over a global list" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/list_leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in list_leak.main" ]]
+    [[ "$output" =~ "list_leak.zig:24:4)" ]]
+    [[ "$output" =~ "allocated in list_leak.create" ]]
+    [[ "$output" =~ "list_leak.zig:5:36)" ]]
+    [[ "$output" =~ "called from list_leak.main" ]]
+    [[ "$output" =~ "list_leak.zig:16:24)" ]]
+}
+
+@test "detects a double free by two loops over a global list" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/list_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in list_freed_twice.main" ]]
+    [[ "$output" =~ "list_freed_twice.zig:20:54)" ]]
+    [[ "$output" =~ "'item' previously freed in list_freed_twice.main" ]]
+    [[ "$output" =~ "list_freed_twice.zig:20:54)" ]]
+    [[ "$output" =~ "originally allocated in list_freed_twice.create" ]]
+    [[ "$output" =~ "list_freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from list_freed_twice.main" ]]
+    [[ "$output" =~ "list_freed_twice.zig:16:24)" ]]
+}
+
+@test "no error when a loop looks for the last global node" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/last_node.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects unwrapping a null field of a global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/unwrap_field.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null in unwrap_field.main" ]]
+    [[ "$output" =~ "unwrap_field.zig:5:31)" ]]
+    [[ "$output" =~ "optional set to null in" ]]
+    [[ "$output" =~ "unwrap_field.zig:2:1)" ]]
+}
+
+@test "detects unwrapping a null element of a global array" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/unwrap_element.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null in unwrap_element.main" ]]
+    [[ "$output" =~ "unwrap_element.zig:5:19)" ]]
+    [[ "$output" =~ "optional set to null in" ]]
+    [[ "$output" =~ "unwrap_element.zig:2:1)" ]]
+}
+
+@test "detects unwrapping a null field of a global tuple" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/unwrap_tuple_field.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null in unwrap_tuple_field.main" ]]
+    [[ "$output" =~ "unwrap_tuple_field.zig:4:18)" ]]
+    [[ "$output" =~ "optional set to null in" ]]
+    [[ "$output" =~ "unwrap_tuple_field.zig:1:1)" ]]
+}
+
+@test "detects unwrapping a null inside of another optional of a global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/unwrap_inner_optional.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null in unwrap_inner_optional.main" ]]
+    [[ "$output" =~ "unwrap_inner_optional.zig:5:24)" ]]
+    [[ "$output" =~ "optional set to null in" ]]
+    [[ "$output" =~ "unwrap_inner_optional.zig:2:1)" ]]
+}
+
+@test "detects unwrapping a null inside of a global error union" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/unwrap_in_error_union.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null 'value' in unwrap_in_error_union.main" ]]
+    [[ "$output" =~ "unwrap_in_error_union.zig:5:16)" ]]
+    [[ "$output" =~ "optional set to null in" ]]
+    [[ "$output" =~ "unwrap_in_error_union.zig:1:1)" ]]
+}
+
+@test "no error when only some elements of a global array are null" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/mixed_elements.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when only the last element of a long global array has a value" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/long_mixed_elements.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when an optional in another one of a global has a value" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/nested_values.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function replaces a null inside of a global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/set_in_function.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a null inside of a global is replaced on first use" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/set_once.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop replaces the nulls of a global array" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/filled_in_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop replaces the nulls of a long global array" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/long_filled_in_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a null inside of a global is replaced through a pointer" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/set_through_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a global has optionals of many types" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/many_types.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop starts from a global that points to the first node" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/head_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop from a global pointer to the first node frees the items" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/head_free_each.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a global array has optional elements that aren't tracked one by one" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/untracked_elements.zig"
+    [ "$status" -eq 0 ]
+}

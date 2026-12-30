@@ -1692,7 +1692,7 @@ pub fn linkInitialValues(zcu: *const compiler.Zcu) void {
         switch (info.ip.indexToKey(value)) {
             .ptr, .slice => {},
             else => {
-                var walk: NestedPointers = .{ .info = &info, .nav_idx = nav_idx, .navs = &navs };
+                var walk: NestedValues = .{ .info = &info, .nav_idx = nav_idx, .navs = &navs };
                 walk.visit(value);
                 continue;
             },
@@ -1705,8 +1705,8 @@ pub fn linkInitialValues(zcu: *const compiler.Zcu) void {
     }
 }
 
-/// Registers the pointers inside of the initial value of a global.
-const NestedPointers = struct {
+/// Registers the pointers and optionals inside of the initial value of a global.
+const NestedValues = struct {
     info: *const FnInfo,
     nav_idx: u32,
     /// The globals that they point to are added here
@@ -1714,6 +1714,8 @@ const NestedPointers = struct {
     path: std.ArrayListUnmanaged(clr.PartStep) = .empty,
     /// What is registered already. A long array would repeat it for elements that share an entity.
     registered: std.StringHashMapUnmanaged(void) = .empty,
+    /// How many optionals at the same path the value is in
+    optional_depth: usize = 0,
 
     fn visit(self: *@This(), value: InternPool.Index) void {
         const ip = self.info.ip;
@@ -1725,7 +1727,13 @@ const NestedPointers = struct {
             },
             .slice => self.register(value),
             // These have no step of their own
-            .opt => |opt| if (opt.val != .none) self.visit(opt.val),
+            .opt => |opt| {
+                self.registerOptional(opt.val == .none);
+                if (opt.val == .none) return;
+                self.optional_depth += 1;
+                defer self.optional_depth -= 1;
+                self.visit(opt.val);
+            },
             .error_union => |error_union| switch (error_union.val) {
                 .payload => |inner| self.visit(inner),
                 .err_name => {},
@@ -1764,6 +1772,9 @@ const NestedPointers = struct {
     fn visitPart(self: *@This(), step: clr.PartStep, aggregate: InternPool.Key.Aggregate, index: usize) void {
         self.path.append(self.info.arena, step) catch @panic("out of memory");
         defer _ = self.path.pop();
+        const outer_depth = self.optional_depth;
+        self.optional_depth = 0;
+        defer self.optional_depth = outer_depth;
         self.visit(switch (aggregate.storage) {
             .elems => |elems| elems[index],
             .repeated_elem => |elem| elem,
@@ -1784,10 +1795,22 @@ const NestedPointers = struct {
             .ip_idx = if (target_nav != null) ip_idx else null, // e.g. a constant
             .merge = target_nav != null and merged_slices.items.len != 0,
         };
-        const entry = self.registered.getOrPut(arena, formatNestedTarget(target)) catch @panic("out of memory");
-        if (entry.found_existing) return;
+        if (!self.isNew(formatNestedTarget(target))) return;
         clr.registerNestedTarget(self.nav_idx, target);
         if (target_nav) |nav_idx| self.navs.put(arena, nav_idx, {}) catch @panic("out of memory");
+    }
+
+    fn registerOptional(self: *@This(), is_null: bool) void {
+        const optional: clr.NestedOptional = .{
+            .path = self.info.arena.dupe(clr.PartStep, self.path.items) catch @panic("out of memory"),
+            .depth = self.optional_depth,
+            .is_null = is_null,
+        };
+        if (self.isNew(formatNestedOptional(optional))) clr.registerNestedOptional(self.nav_idx, optional);
+    }
+
+    fn isNew(self: *@This(), formatted: []const u8) bool {
+        return !(self.registered.getOrPut(self.info.arena, formatted) catch @panic("out of memory")).found_existing;
     }
 };
 
@@ -1800,6 +1823,13 @@ fn formatNestedTarget(target: clr.NestedTarget) []const u8 {
         return clr_allocator.allocPrint(allocator, ".{{ .path = {s}, .target = null{s} }}", .{ path, merge }, null);
     };
     return clr_allocator.allocPrint(allocator, ".{{ .path = {s}, .target = {d}{s} }}", .{ path, ip_idx, merge }, null);
+}
+
+/// Format: .{ .path = &.{ .{ .field = 1 } }, .is_null = true }
+fn formatNestedOptional(optional: clr.NestedOptional) []const u8 {
+    const allocator = clr_allocator.allocator();
+    const depth = if (optional.depth == 0) "" else clr_allocator.allocPrint(allocator, ", .depth = {d}", .{optional.depth}, null);
+    return clr_allocator.allocPrint(allocator, ".{{ .path = {s}{s}, .is_null = {} }}", .{ formatPath(optional.path), depth, optional.is_null }, null);
 }
 
 fn registerPart(interned_idx: InternPool.Index, place: Place, slice: ?clr.GlobalPart.Slice) void {
@@ -5883,7 +5913,16 @@ fn formatPath(path: []const clr.PartStep) []const u8 {
     return clr_allocator.allocPrint(allocator, "&.{{ {s} }}", .{steps}, null);
 }
 
-fn formatGlobalParts(parts: []const clr.LinkedPart, targets: []const clr.LinkedTarget, nested: []const clr.LinkedNested) []const u8 {
+fn formatLocation(loc: clr.SourceLoc) []const u8 {
+    return clr_allocator.allocPrint(clr_allocator.allocator(), ".{{ .file = \"{s}\", .line = {d}, .column = {d} }}", .{ loc.file, loc.line, loc.column }, null);
+}
+
+fn formatGlobalParts(
+    parts: []const clr.LinkedPart,
+    optionals: []const clr.LinkedOptionals,
+    targets: []const clr.LinkedTarget,
+    nested: []const clr.LinkedNested,
+) []const u8 {
     const allocator = clr_allocator.allocator();
     var result: std.ArrayListUnmanaged(u8) = .empty;
     for (parts) |linked| {
@@ -5893,6 +5932,16 @@ fn formatGlobalParts(parts: []const clr.LinkedPart, targets: []const clr.LinkedT
             break :blk clr_allocator.allocPrint(allocator, "    refinements.addGlobalSlice({d}, {d}, {s}, {d}, {s}, {d});\n", .{ linked.root, linked.ip_idx, path, slice.first, len, slice.array_len }, null);
         } else clr_allocator.allocPrint(allocator, "    refinements.addGlobalPart({d}, {d}, {s});\n", .{ linked.root, linked.ip_idx, path }, null);
         result.appendSlice(allocator, line) catch @panic("out of memory");
+    }
+    // Linking pointers can merge the elements of an array, which needs their states
+    for (optionals) |linked| {
+        const start = clr_allocator.allocPrint(allocator, "    refinements.setNestedOptionals({d}, {s}, &.{{ ", .{ linked.root, formatLocation(linked.loc) }, null);
+        result.appendSlice(allocator, start) catch @panic("out of memory");
+        for (linked.optionals, 0..) |optional, i| {
+            if (i != 0) result.appendSlice(allocator, ", ") catch @panic("out of memory");
+            result.appendSlice(allocator, formatNestedOptional(optional)) catch @panic("out of memory");
+        }
+        result.appendSlice(allocator, " });\n") catch @panic("out of memory");
     }
     // These refer to the parts
     for (targets) |target| {
@@ -5954,10 +6003,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
     var it = clr.getGlobalsIterator();
     while (it.next()) |g| {
         // Format location info
-        const loc_str = if (g.loc) |loc|
-            clr_allocator.allocPrint(clr_allocator.allocator(), ".{{ .file = \"{s}\", .line = {d}, .column = {d} }}", .{ loc.file, loc.line, loc.column }, null)
-        else
-            ".{}";
+        const loc_str = if (g.loc) |loc| formatLocation(loc) else ".{}";
 
         // Format children info
         const children_str = formatChildInfo(g.children);
@@ -5973,7 +6019,12 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
     }
     global_defs_str.appendSlice(clr_allocator.allocator(), "\n};\n") catch @panic("out of memory");
 
-    const parts_init = formatGlobalParts(clr.linkedGlobalParts(clr_allocator.allocator()), clr.linkedGlobalTargets(), clr.linkedNestedTargets());
+    const parts_init = formatGlobalParts(
+        clr.linkedGlobalParts(clr_allocator.allocator()),
+        clr.linkedNestedOptionals(),
+        clr.linkedGlobalTargets(),
+        clr.linkedNestedTargets(),
+    );
 
     // Generate the return slot initialization
     const return_slot_init = if (return_type) |rt|

@@ -208,14 +208,18 @@ Known gaps:
 ### Known Nulls
 
 - Code after `orelse return`, `orelse break` or `orelse continue` is analyzed even if the
-  optional is always null, so errors are reported in code that never runs.
+  optional is always null, so errors are reported in code that never runs. If the optional points to
+  a type that contains pointers to itself, that code can stop the analyzer with a panic. For example,
+  `const current = node orelse break;` in a loop over a list does, unlike `while (node) |current|`.
+- Unwrapping a known null isn't reported if the code only uses a part of the value, like
+  `last.next.?.value`.
 - If another thread, or a C function that wasn't passed a pointer to it, sets a null
   optional such as a global, errors in the code for the non-null case are missed.
   The same goes for the null case of an optional that was set from a pointer that can't
   be null.
 - A null returned from a function that can also return an error is not known to be null.
 - Atomic operations make every optional pointer that was known to be null unknown, because
-  CLR doesn't see which one they write.
+  CLR doesn't see which one they write. Unwrapping one of them afterwards is reported.
 
 ### File descriptors
 
@@ -265,9 +269,6 @@ a leak, and freeing an array in two parts as a double free. These don't work yet
   through it are missed, and a pointer inside of a constant, like `const cursor: Cursor = .{ .at = &slot };`.
 - If a struct has two fields of the same struct type that holds pointers, using the second one stops
   the analyzer with a panic. This isn't limited to globals: only the first is described in the type.
-- A null inside of a global, like `.next = null` in a struct, isn't known to be null. So a loop over a
-  list of global nodes, like `while (node) |current| node = current.next;`, can go on after the last
-  node, which stops the analyzer with a panic.
 - `var node: ?*Node = &first;` in a function doesn't refer to the global `first`. Reading undefined
   memory through it is missed, and if `Node` contains pointers to itself, using it can stop the
   analyzer with a panic.
@@ -275,7 +276,7 @@ a leak, and freeing an array in two parts as a double free. These don't work yet
 - `@fieldParentPtr` on a field of a struct in a long global array, like `&holders[30].item`, panics
   as not implemented, because such an address can be any of several tracked elements.
 - A function that is called through a global function pointer isn't analyzed, so errors in it are
-  missed.
+  missed. If it replaces a null in a global, unwrapping that afterwards is reported.
 - A global slice that doesn't start with the first element, like `var part: []*u8 = slots[1..3];`,
   merges all elements from the start of the program.
 - `@memcpy` from a constant string to a constant part of an array stops the analyzer with a panic.

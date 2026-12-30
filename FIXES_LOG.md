@@ -4,6 +4,23 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Nulls inside of globals
+
+**Date:** 2026-12-30
+
+- **An optional inside of a global wasn't known to be null or to have a value.** A loop over a list of
+  global nodes went on after the last one and caused a panic, `slots[1].?` was an error even if the
+  element had a value, and unwrapping a null field could be missed. Codegen now records the optionals
+  while it walks the initial values, and `Refinements.setNestedOptionals` sets their state. If array
+  elements that share an entity differ, it stays unknown.
+  (`test/cases/allocator_safety/global_nulls/`)
+- **The value of an optional global counts as proven**, like that of a local set to `&node`. So a loop
+  from `head` or `first.next` that frees a list isn't taken to end before the first node.
+- **An optional behind an optional global, like `var head: ?*Node = &first;`, had no state.** The
+  analyzer panicked at the end of programs without errors.
+
+---
+
 ## Fix: Pointers inside of globals
 
 **Date:** 2026-12-29

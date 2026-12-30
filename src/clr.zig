@@ -197,6 +197,15 @@ pub const NestedTarget = struct {
 
 pub const LinkedNested = struct { root: u32, targets: []const NestedTarget };
 
+/// Which optionals inside of globals start as null, by the nav index of the global.
+var nested_optionals: std.AutoArrayHashMapUnmanaged(u32, std.ArrayListUnmanaged(NestedOptional)) = .empty;
+var linked_optionals: std.ArrayListUnmanaged(LinkedOptionals) = .empty;
+
+/// Mirrors Refinements.NestedOptional
+pub const NestedOptional = struct { path: []const PartStep, depth: usize = 0, is_null: bool };
+
+pub const LinkedOptionals = struct { root: u32, loc: SourceLoc, optionals: []const NestedOptional };
+
 /// Functions are generated on several threads, in any order relative to updateNav. Protects the
 /// tables above. Flush runs after all of them, so it doesn't need the lock.
 var globals_lock: clr_allocator.SpinLock = .{};
@@ -213,6 +222,8 @@ pub fn resetGlobals() void {
     linked_targets = .empty;
     nested_targets = .empty;
     linked_nested = .empty;
+    nested_optionals = .empty;
+    linked_optionals = .empty;
     globals_lock = .{};
 }
 
@@ -265,6 +276,15 @@ pub fn registerNestedTarget(nav_idx: u32, target: NestedTarget) void {
     const allocator = clr_allocator.allocator();
     const targets = nested_targets.getOrPutValue(allocator, nav_idx, .empty) catch @panic("out of memory");
     targets.value_ptr.append(allocator, target) catch @panic("out of memory");
+}
+
+/// Record whether an optional inside of a global starts as null.
+pub fn registerNestedOptional(nav_idx: u32, optional: NestedOptional) void {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    const allocator = clr_allocator.allocator();
+    const optionals = nested_optionals.getOrPutValue(allocator, nav_idx, .empty) catch @panic("out of memory");
+    optionals.value_ptr.append(allocator, optional) catch @panic("out of memory");
 }
 
 /// The global that a constant address leads to, if it was registered with registerGlobalPart.
@@ -346,6 +366,11 @@ fn linkGlobalParts() void {
         }
         if (is_linked) linked_nested.append(allocator, .{ .root = root, .targets = targets.items }) catch @panic("out of memory");
     }
+    for (nested_optionals.keys(), nested_optionals.values()) |nav_idx, optionals| {
+        const root = roots.get(nav_idx) orelse continue; // no function can reach it
+        const loc = nav_globals.get(nav_idx).?.loc.?; // updateNav always sets one
+        linked_optionals.append(allocator, .{ .root = root, .loc = loc, .optionals = optionals.items }) catch @panic("out of memory");
+    }
 }
 
 /// The globals that each global points to
@@ -403,6 +428,11 @@ pub fn linkedGlobalTargets() []const LinkedTarget {
 /// The initial targets of pointers inside of globals, if applyNavGlobals linked at least one of them.
 pub fn linkedNestedTargets() []const LinkedNested {
     return linked_nested.items;
+}
+
+/// How the optionals inside of globals start. Only for globals that a function can reach.
+pub fn linkedNestedOptionals() []const LinkedOptionals {
+    return linked_optionals.items;
 }
 
 /// Register a global variable. Returns the ip_idx for reference.

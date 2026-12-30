@@ -909,6 +909,7 @@ pub const NullSafety = union(enum) {
         // Only optionals can be marked as null
         const ref = refinements.at(gid);
         if (ref.* != .optional) return initMissingOptionals(refinements, gid);
+        initMissingOptionals(refinements, ref.optional.to);
 
         // Mark based on is_null_opt
         if (is_null_opt) {
@@ -926,6 +927,18 @@ pub const NullSafety = union(enum) {
                 .column = loc.column,
             } };
         }
+    }
+
+    /// Set the state that an optional inside of a global starts with, which is known. `is_null_opt` is
+    /// null if the optional stands for several array elements, and only some of them are null.
+    pub fn init_global_optional(refinements: *Refinements, gid: Gid, is_null_opt: ?bool, loc: tag.GlobalLocation) void {
+        const meta: Meta = .{ .function = "", .file = loc.file, .line = loc.line, .column = loc.column };
+        const analyte = &refinements.at(gid).optional.analyte;
+        const known = is_null_opt orelse {
+            analyte.null_safety = .{ .unknown = {} };
+            return;
+        };
+        analyte.null_safety = if (known) .{ .null = meta } else .{ .proven_non_null = meta };
     }
 
     // =========================================================================
@@ -1001,8 +1014,9 @@ pub const NullSafety = union(enum) {
     }
 
     /// Traverse structure and set null_safety = .unknown on all optionals.
-    /// The type of a global doesn't say which of the optionals inside it are null. Those that already
-    /// have a state can belong to a field or another global.
+    /// The type of a global doesn't say which of the optionals inside it are null, which
+    /// `init_global_optional` sets later. Those that already have a state can belong to a field or
+    /// another global.
     fn initMissingOptionals(refinements: *Refinements, gid: Gid) void {
         const ref = refinements.at(gid);
         switch (ref.*) {

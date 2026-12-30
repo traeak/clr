@@ -1235,14 +1235,73 @@ pub fn setNestedTargets(self: *Refinements, root: u32, links: []const NestedTarg
     }
 }
 
-/// The pointer that a path leads to, or null if the path goes through a type that isn't described
-/// again: it is recursive, occurs more than once, or is nested too deeply.
+/// How an optional inside of a global starts, see `setNestedOptionals`.
+pub const NestedOptional = struct {
+    /// Like the one of `NestedTarget`
+    path: []const PartStep,
+    /// How many other optionals at the end of the path this one is in
+    depth: usize = 0,
+    is_null: bool,
+};
+
+/// Record which optionals inside of the global that `root` is the address of start as null. `loc` is
+/// where the global is declared.
+pub fn setNestedOptionals(self: *Refinements, root: u32, loc: tag.GlobalLocation, optionals: []const NestedOptional) void {
+    const allocator = self.list.allocator;
+    // Several elements of an array can share an entity. Null if only some of them are null.
+    var states: std.AutoArrayHashMapUnmanaged(Gid, ?bool) = .empty;
+    defer states.deinit(allocator);
+    const global_gid = self.at(self.getGlobal(root).?).pointer.info.to;
+    for (optionals) |optional| {
+        // Null if the type isn't described that far
+        const gid = self.optionalAt(global_gid, optional.path, optional.depth) orelse continue;
+        const entry = states.getOrPutValue(allocator, gid, optional.is_null) catch @panic("out of memory");
+        if (entry.value_ptr.* != optional.is_null) entry.value_ptr.* = null;
+    }
+    for (states.keys(), states.values()) |gid, is_null| tag.splatInitGlobalOptional(self, gid, is_null, loc);
+}
+
+/// The optional at the end of a path that is in `depth` others, or null like `valueAt`.
+fn optionalAt(self: *Refinements, root_gid: Gid, path: []const PartStep, depth: usize) ?Gid {
+    var gid = self.valueAt(root_gid, path) orelse return null; // see above
+    var outer: usize = 0;
+    while (true) switch (self.at(gid).*) {
+        .errorunion => |errorunion| gid = errorunion.to,
+        .optional => |optional| {
+            if (outer == depth) return gid;
+            outer += 1;
+            gid = optional.to;
+        },
+        .recursive, .unimplemented => return null, // see above
+        else => {
+            // Codegen only registers optionals, but this can be an array whose elements are all the
+            // entity itself. Then `valueAt` went through the optional already, and its state stays unknown.
+            std.debug.assert(path[path.len - 1] == .element);
+            return null;
+        },
+    };
+}
+
+/// The pointer that a path leads to, or null like `valueAt`.
 fn pointerAt(self: *Refinements, root_gid: Gid, path: []const PartStep) ?Gid {
-    var gid = self.payloadOf(root_gid);
+    const gid = self.payloadOf(self.valueAt(root_gid, path) orelse return null); // see above
+    return switch (self.at(gid).*) {
+        .pointer, .pointer_union => gid,
+        .recursive, .unimplemented => null, // see above
+        else => unreachable, // codegen only registers pointers
+    };
+}
+
+/// The value that a path leads to, which can be an optional or error union. Null if the path goes
+/// through a type that isn't described again: it is recursive, occurs more than once, or is nested too
+/// deeply.
+fn valueAt(self: *Refinements, root_gid: Gid, path: []const PartStep) ?Gid {
+    var value_gid = root_gid;
     for (path) |step| {
+        const gid = self.payloadOf(value_gid);
         const value = self.at(gid).*;
         if (value == .recursive or value == .unimplemented) return null; // see above
-        gid = self.payloadOf(switch (step) {
+        value_gid = switch (step) {
             .field => |i| value.@"struct".fields[i],
             .element => |i| blk: {
                 // All elements of this memory are the entity itself
@@ -1251,13 +1310,9 @@ fn pointerAt(self: *Refinements, root_gid: Gid, path: []const PartStep) ?Gid {
                 // The last one stands for the elements that aren't in the sample
                 break :blk fields[if (value.@"struct".is_sample) @min(i, fields.len - 1) else i];
             },
-        });
+        };
     }
-    return switch (self.at(gid).*) {
-        .pointer, .pointer_union => gid,
-        .recursive, .unimplemented => null, // see above
-        else => unreachable, // codegen only registers pointers
-    };
+    return value_gid;
 }
 
 fn payloadOf(self: *Refinements, gid: Gid) Gid {
