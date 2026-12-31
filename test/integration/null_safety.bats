@@ -738,3 +738,163 @@ load test_helper
     [[ "$output" =~ "called from helper_returned.main" ]]
     [[ "$output" =~ "helper_returned.zig:22:26)" ]]
 }
+
+@test "no error when a called function exits the program at the end of a list" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/list.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no leak when a called function exits the program before a free" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/live_alloc.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop ends because a called function exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after a branch in which a called function exits" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in branch.main" ]]
+    [[ "$output" =~ "branch.zig:33:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in branch.main" ]]
+    [[ "$output" =~ "branch.zig:32:21)" ]]
+    [[ "$output" =~ "originally allocated in branch.create" ]]
+    [[ "$output" =~ "branch.zig:8:36)" ]]
+    [[ "$output" =~ "called from branch.main" ]]
+    [[ "$output" =~ "branch.zig:27:26)" ]]
+}
+
+@test "no error after a function that always exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/always.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function calls one that exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/nested.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function with a large result exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/large_result.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after a block that is left before a called function exits" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/block_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in block_break.main" ]]
+    [[ "$output" =~ "block_break.zig:34:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in block_break.main" ]]
+    [[ "$output" =~ "block_break.zig:33:21)" ]]
+    [[ "$output" =~ "originally allocated in block_break.create" ]]
+    [[ "$output" =~ "block_break.zig:8:36)" ]]
+    [[ "$output" =~ "called from block_break.main" ]]
+    [[ "$output" =~ "block_break.zig:27:26)" ]]
+}
+
+@test "detects double free after such a block inside of a branch" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/block_break_in_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in block_break_in_branch.main" ]]
+    [[ "$output" =~ "block_break_in_branch.zig:35:25)" ]]
+    [[ "$output" =~ "'pointer' previously freed in block_break_in_branch.main" ]]
+    [[ "$output" =~ "block_break_in_branch.zig:34:25)" ]]
+    [[ "$output" =~ "originally allocated in block_break_in_branch.create" ]]
+    [[ "$output" =~ "block_break_in_branch.zig:8:36)" ]]
+    [[ "$output" =~ "called from block_break_in_branch.main" ]]
+    [[ "$output" =~ "block_break_in_branch.zig:28:30)" ]]
+}
+
+@test "detects double free after a branch that leaves a block before a called function exits" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/outer_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:39:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:37:25)" ]]
+    [[ "$output" =~ "originally allocated in outer_break.create" ]]
+    [[ "$output" =~ "outer_break.zig:8:36)" ]]
+    [[ "$output" =~ "called from outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:27:26)" ]]
+}
+
+@test "detects double free after a function that can exit but returns" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/returns.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in returns.main" ]]
+    [[ "$output" =~ "returns.zig:25:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in returns.main" ]]
+    [[ "$output" =~ "returns.zig:24:21)" ]]
+    [[ "$output" =~ "originally allocated in returns.create" ]]
+    [[ "$output" =~ "returns.zig:8:36)" ]]
+    [[ "$output" =~ "called from returns.main" ]]
+    [[ "$output" =~ "returns.zig:23:26)" ]]
+}
+
+@test "detects double free after a function that exits or returns early" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/returns_early.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in returns_early.main" ]]
+    [[ "$output" =~ "returns_early.zig:35:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in returns_early.main" ]]
+    [[ "$output" =~ "returns_early.zig:34:21)" ]]
+    [[ "$output" =~ "originally allocated in returns_early.create" ]]
+    [[ "$output" =~ "returns_early.zig:8:36)" ]]
+    [[ "$output" =~ "called from returns_early.main" ]]
+    [[ "$output" =~ "returns_early.zig:33:26)" ]]
+}
+
+@test "detects double free after a function that exits or returns the error of a try" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/try_error.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in try_error.main" ]]
+    [[ "$output" =~ "try_error.zig:34:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in try_error.main" ]]
+    [[ "$output" =~ "try_error.zig:33:21)" ]]
+    [[ "$output" =~ "originally allocated in try_error.create" ]]
+    [[ "$output" =~ "try_error.zig:8:36)" ]]
+    [[ "$output" =~ "called from try_error.main" ]]
+    [[ "$output" =~ "try_error.zig:32:26)" ]]
+}
+
+@test "detects double free after a function without runtime safety that can exit" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/no_runtime_safety.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in no_runtime_safety.main" ]]
+    [[ "$output" =~ "no_runtime_safety.zig:30:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in no_runtime_safety.main" ]]
+    [[ "$output" =~ "no_runtime_safety.zig:29:21)" ]]
+    [[ "$output" =~ "originally allocated in no_runtime_safety.create" ]]
+    [[ "$output" =~ "no_runtime_safety.zig:8:36)" ]]
+    [[ "$output" =~ "called from no_runtime_safety.main" ]]
+    [[ "$output" =~ "no_runtime_safety.zig:28:26)" ]]
+}
+
+@test "detects double free after a recursive function that can exit" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/recursive.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in recursive.main" ]]
+    [[ "$output" =~ "recursive.zig:30:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in recursive.main" ]]
+    [[ "$output" =~ "recursive.zig:29:21)" ]]
+    [[ "$output" =~ "originally allocated in recursive.create" ]]
+    [[ "$output" =~ "recursive.zig:8:36)" ]]
+    [[ "$output" =~ "called from recursive.main" ]]
+    [[ "$output" =~ "recursive.zig:28:26)" ]]
+}
+
+@test "detects double free before a called function exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/helper_exits/freed_before.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_before.main" ]]
+    [[ "$output" =~ "freed_before.zig:23:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in freed_before.main" ]]
+    [[ "$output" =~ "freed_before.zig:22:21)" ]]
+    [[ "$output" =~ "originally allocated in freed_before.create" ]]
+    [[ "$output" =~ "freed_before.zig:8:36)" ]]
+    [[ "$output" =~ "called from freed_before.main" ]]
+    [[ "$output" =~ "freed_before.zig:21:26)" ]]
+}

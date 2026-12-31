@@ -210,8 +210,11 @@ Known gaps:
 - Code that only runs if a known null has a value isn't analyzed, so errors in it are missed.
 - `orelse return error.Failed` only skips the code after it if nothing can stand in for the value, e.g. in a
   list.
-- If a called function always exits the program, the code after the call is still analyzed. If the
-  function should have returned a pointer to a struct, that code can stop the analyzer with a panic.
+- If a called function always exits the program, the code after the call is still analyzed if the function
+  contains `try`, turns runtime safety off, or is called through a function pointer. If it should have
+  returned a pointer to a struct, that code can stop the analyzer with a panic. The same happens if
+  every branch of an `if` or `switch` exits the program or calls a function that does.
+- If branches store different functions in a function pointer, only one of them is analyzed.
 - An allocation made before a loop that only ends by exiting the program is reported as a leak, even if
   the loop frees it first.
 - `try` with a function that always fails is reported as an unwrap of an error.

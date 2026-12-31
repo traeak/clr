@@ -4371,16 +4371,16 @@ const FunctionGen = union(enum) {
     }
 
     /// Generate function footer (closing)
-    fn footer(self: FunctionGen, arena: std.mem.Allocator) []const u8 {
+    fn footer(self: FunctionGen, arena: std.mem.Allocator, can_end_program: bool) []const u8 {
         return switch (self) {
             .full => clr_allocator.allocPrint(arena,
                 \\    try Inst.mergeEarlyReturns(state);
                 \\    try Inst.onFinish(state);
                 \\    refinements.testValid(base_gid);
-                \\    return return_gid;
+                \\    return {s};
                 \\}}
                 \\
-            , .{}, null),
+            , .{if (can_end_program) "Inst.returnedGid(state)" else "return_gid"}, null),
             .sub => clr_allocator.allocPrint(arena,
                 \\}}
                 \\
@@ -4895,7 +4895,20 @@ const Skip = union(enum) {
     rest_of_function: struct { jumped_before: bool },
 };
 
-/// Finds what to skip after the null checks of a generated function.
+/// Whether a function can end without returning, itself or in a function that it calls, and the analyzer
+/// sees every way in which it returns.
+/// Errors returned by `try` and returns without a safety check aren't followed.
+pub fn _canEndProgram(tags: []const Tag) bool {
+    var ends = false;
+    for (tags) |tag| switch (tag) {
+        .unreach, .call, .call_always_tail, .call_never_tail, .call_never_inline => ends = true,
+        .ret, .@"try", .try_cold, .try_ptr, .try_ptr_cold => return false,
+        else => {},
+    };
+    return ends;
+}
+
+/// Finds what to skip after the null checks and calls of a generated function.
 const NullChecks = struct {
     info: *const FnInfo,
     /// The instructions of the generated function
@@ -4935,19 +4948,42 @@ const NullChecks = struct {
 
         var skipped: Set = .empty;
         self.addAll(&skipped, for_value);
-        var current = cond_br;
+        const skip = self.skipRest(cond_br, &skipped, for_null);
+        // Nothing in the block of the check comes after it
+        if (skip == .rest_of_block and skip.rest_of_block == self.parents.get(cond_br).?) return .nothing;
+        return skip;
+    }
+
+    /// What to skip after a call if the function turns out not to return. Null if that can't be told
+    /// from the call, or if the compiler already knows it.
+    fn skipAfterCall(self: *const NullChecks, call: u32) ?Skip {
+        const info = self.info;
+        if (info.data[call].pl_op.operand.toInterned() == null) return null; // through a function pointer
+        if (isDebugCall(info.ip, info.data[call])) return null; // isn't analyzed
+        if (isHashMapHeaderFqn(getCallFqn(info.ip, info.data[call]) orelse "")) return null; // same
+        const siblings = if (self.parents.get(call)) |block| inlinedBody(info, block).? else self.body;
+        const position = std.mem.indexOfScalar(u32, siblings, call).?;
+        if (info.tags[siblings[position + 1]] == .unreach) return null; // a body never ends in a call
+        var skipped: Set = .empty;
+        return self.skipRest(call, &skipped, &.{});
+    }
+
+    /// Finds the code that only a path past `from` reaches. `skipped` has what else isn't run then.
+    /// `other_branch` tells itself whether it jumps.
+    fn skipRest(self: *const NullChecks, from: u32, skipped: *Set, other_branch: []const u32) Skip {
+        const info = self.info;
+        var current = from;
         while (self.parents.get(current)) |block| {
             const siblings = inlinedBody(info, block).?; // it contains `current`
             const position = std.mem.indexOfScalar(u32, siblings, current).?;
-            self.addAll(&skipped, siblings[position + 1 ..]);
-            if (self.isReached(block, &skipped)) return if (current == cond_br) .nothing else .{ .rest_of_block = block };
+            self.addAll(skipped, siblings[position + 1 ..]);
+            if (self.isReached(block, skipped)) return .{ .rest_of_block = block };
             current = block;
         }
         const position = std.mem.indexOfScalar(u32, self.body, current).?;
-        self.addAll(&skipped, self.body[position + 1 ..]);
-        // The null check itself tells whether its other branch jumps
-        self.addAll(&skipped, for_null);
-        return .{ .rest_of_function = .{ .jumped_before = self.jumpsOut(&skipped) } };
+        self.addAll(skipped, self.body[position + 1 ..]);
+        self.addAll(skipped, other_branch);
+        return .{ .rest_of_function = .{ .jumped_before = self.jumpsOut(skipped) } };
     }
 
     /// Whether something that isn't skipped jumps to the end of the block.
@@ -5603,17 +5639,21 @@ fn generateOneFunction(
         .full => {},
     }
 
-    // Find what is skipped after null checks. A labeled block goes around the code whose rest can be.
+    // Find what is skipped after null checks and calls. A labeled block goes around the code whose rest can be.
     const null_checks: NullChecks = .init(info, switch (item) {
         .full => info.extra[info.extra[0] + 1 ..][0..info.extra[info.extra[0]]],
         .sub => |s| s.body_indices,
     });
-    var skips: std.AutoHashMapUnmanaged(u32, Skip) = .empty; // by cond_br
+    var skips: std.AutoHashMapUnmanaged(u32, Skip) = .empty; // by cond_br or call
     var labels: std.AutoHashMapUnmanaged(u32, void) = .empty; // blocks to skip the rest of
     var label_function = false;
     for (stack.items) |instr| {
-        if (instr.is_noop or instr.tag != .cond_br or instr.is_dotq_pattern or instr.remap_call_idx != null) continue;
-        const skip = null_checks.skipAfter(instr.idx) orelse continue; // not such a null check
+        if (instr.is_noop or instr.is_dotq_pattern or instr.remap_call_idx != null) continue;
+        const skip = switch (instr.tag) {
+            .cond_br => null_checks.skipAfter(instr.idx),
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => null_checks.skipAfterCall(instr.idx),
+            else => null,
+        } orelse continue; // nothing to skip
         skips.put(info.arena, instr.idx, skip) catch @panic("out of memory");
         switch (skip) {
             .nothing => {},
@@ -5692,6 +5732,11 @@ fn generateOneFunction(
             line = generateLoopLine(info, instr.idx, func_index);
         } else {
             line = _instLine(info, instr.tag, instr.datum, instr.idx, &arg_counter);
+            // The only other instructions with something to skip are calls
+            if (skips.get(instr.idx)) |skip| {
+                const check = generateCallEndLine(info.arena, instr.idx, skip, item.isSub());
+                line = clr_allocator.allocPrint(info.arena, "{s}{s}", .{ line, check }, line.len + check.len + 1);
+            }
         }
 
         if (info.merged_slices) |merged| for (merged.items) |ip_idx| {
@@ -5735,7 +5780,7 @@ fn generateOneFunction(
 
     // Generate complete function with header/footer
     const header_str = item.header(info.arena, params, fqn, file_path, base_line, info.tags.len, discard_caller_params);
-    const footer_str = item.footer(info.arena);
+    const footer_str = item.footer(info.arena, _canEndProgram(info.tags));
 
     const func_len = header_str.len + body_lines.len + footer_str.len;
     const func_buf = info.arena.alloc(u8, func_len) catch @panic("out of memory");
@@ -5761,6 +5806,20 @@ fn generateNullCheckBrLine(arena: std.mem.Allocator, cond_br_idx: u32, func_inde
             clr_allocator.allocPrint(arena, "    if ({s} != null) return;\n", .{call}, null)
         else
             clr_allocator.allocPrint(arena, "    if ({s}) |end| return Inst.endPath(state, end);\n", .{call}, null),
+    };
+}
+
+/// Generate the check after a call that skips the code after it if the function didn't return.
+fn generateCallEndLine(arena: std.mem.Allocator, call_idx: u32, skip: Skip, is_sub: bool) []const u8 {
+    return switch (skip) {
+        .nothing => unreachable, // something always follows a call
+        .rest_of_block => |block| clr_allocator.allocPrint(arena, "    if (Inst.skipsUnreturned(state, {d})) break :end_{d};\n", .{ call_idx, block }, null),
+        .rest_of_function => |rest| if (!is_sub)
+            clr_allocator.allocPrint(arena, "    if (Inst.neverReturned(state, {d})) break :end;\n", .{call_idx}, null)
+        else if (rest.jumped_before)
+            clr_allocator.allocPrint(arena, "    if (Inst.skipsUnreturned(state, {d})) return;\n", .{call_idx}, null)
+        else
+            clr_allocator.allocPrint(arena, "    if (Inst.neverReturned(state, {d})) return Inst.endPath(state, .left);\n", .{call_idx}, null),
     };
 }
 

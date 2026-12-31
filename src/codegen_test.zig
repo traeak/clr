@@ -1628,6 +1628,25 @@ test "a null check that returns or exits the program skips the rest of the funct
     }
 }
 
+test "a function that can end the program tells whether it returned" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+
+    const exits = nullCheckLines(arena.allocator(), false, .unreach);
+    try expectInOrder(exits, &.{ "    refinements.testValid(base_gid);\n", "    return Inst.returnedGid(state);\n}\n" });
+    // Nothing else than returning, or a return that isn't recorded
+    for ([_]Tag{ .ret_safe, .ret }) |otherwise| {
+        const returns = nullCheckLines(arena.allocator(), false, otherwise);
+        try expectInOrder(returns, &.{ "    refinements.testValid(base_gid);\n", "    return return_gid;\n}\n" });
+    }
+    try std.testing.expect(!codegen._canEndProgram(&.{ .call, .@"try", .unreach }));
+    try std.testing.expect(!codegen._canEndProgram(&.{ .ret, .unreach }));
+    try std.testing.expect(codegen._canEndProgram(&.{ .ret_safe, .unreach }));
+    try std.testing.expect(codegen._canEndProgram(&.{ .call, .ret_safe }));
+}
+
 test "a null check only skips the rest of a block that something breaks from" {
     initTestAllocator();
     defer deinitTestAllocator();

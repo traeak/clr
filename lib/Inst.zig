@@ -343,7 +343,29 @@ pub fn null_check_br(
     return end;
 }
 
-/// End a branch or a loop body early, because `null_check_br` ended the path.
+/// What a function hands to its caller at its end: the return slot, or `.noreturn` if no path returned.
+/// The slot itself stays as it is, because the targets of a function pointer share one.
+pub fn returnedGid(state: State) !Gid {
+    // Every return that is reached is recorded, also a final one
+    if (state.early_returns.?.items.len > 0) return state.return_gid;
+    return state.refinements.appendEntity(.noreturn);
+}
+
+/// Whether the function called by an instruction didn't return, e.g. because it exits the program. The
+/// caller then has to skip the code that only this path reaches.
+pub fn neverReturned(state: State, index: usize) bool {
+    return state.refinements.at(state.results[index].refinement.?).* == .noreturn;
+}
+
+/// Like `neverReturned`, for a call that another path passes by. A `.noreturn` result would say that the
+/// whole branch doesn't go on, so it is removed.
+pub fn skipsUnreturned(state: State, index: usize) bool {
+    if (!neverReturned(state, index)) return false;
+    state.results[index].refinement = null;
+    return true;
+}
+
+/// End a branch or a loop body early, because `null_check_br` or a call ended the path.
 pub fn endPath(state: State, end: PathEnd) void {
     // Like after `br`, a jump out of the branch still takes part in the merge
     if (end == .left) state.branch_returns.?.* = true;
@@ -1743,15 +1765,22 @@ pub fn onFinish(state: State) !void {
 }
 
 /// Whether the function's own table describes no path that exists at runtime: it
-/// returned only from nested blocks, e.g. out of a while (true), or a null check exited the
-/// program. Locals are then left as they were before those blocks ran. ret_safe has already checked
+/// returned only from nested blocks, e.g. out of a while (true), or a null check or a called function
+/// exited the program. Locals are then left as they were before those blocks ran. ret_safe has already checked
 /// them on each path; ret_load doesn't, so functions using ret_ptr are never exempt.
 fn localsAreStale(state: State) bool {
     const early_returns = state.early_returns orelse return false; // not tracked
     if (tag.hasFinalReturn(state.results)) return false;
     if (early_returns.items.len > 0) return true;
-    return for (state.results) |inst| {
-        const inst_tag = inst.inst_tag orelse continue; // a call, or not reached
+    return for (state.results, 0..) |inst, i| {
+        const inst_tag = inst.inst_tag orelse {
+            // A call, or not reached. The compiler knows about some calls that they don't return.
+            const gid = inst.refinement orelse continue;
+            if (state.refinements.at(gid).* != .noreturn) continue;
+            const next_tag = state.results[i + 1].inst_tag orelse break true;
+            if (next_tag != .unreach) break true;
+            continue;
+        };
         if (inst_tag == .cond_br and inst_tag.cond_br.condition_idx == null) break true; // see null_check_br
     } else false;
 }

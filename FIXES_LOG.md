@@ -4,6 +4,18 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Functions that exit the program
+
+**Date:** 2026-12-30
+
+- **Code after a call was analyzed even if the called function never returned.** Its result was then never set. If
+  that was a pointer to a struct, using it stopped the analyzer with a panic, e.g. for a helper with
+  `return node.next orelse std.process.exit(1);` at the end of a list. A function now tells its caller whether a
+  return was reached (`Inst.returnedGid`), and codegen skips the code that only this path reaches, like
+  after null checks. (`test/cases/null_safety/helper_exits/`)
+
+---
+
 ## Fix: Checks that exit the program
 
 **Date:** 2026-12-30

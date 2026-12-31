@@ -860,6 +860,33 @@ test "a null check ends the path if the null is known" {
     try std.testing.expectError(error.NullUnwrap, null_check.run(known, known_null_branches.fails));
 }
 
+test "a function without a reached return doesn't return" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
+    defer early_returns.deinit(std.testing.allocator);
+
+    var results: [2]Inst = @splat(.{});
+    var state = testState(&ctx, &results, &refinements);
+    state.early_returns = &early_returns;
+    state.return_gid = try refinements.appendEntity(.{ .scalar = .{} });
+
+    results[0].refinement = try Inst.returnedGid(state);
+    try std.testing.expect(Inst.neverReturned(state, 0));
+    // Targets of the same function pointer still use the slot
+    try std.testing.expect(refinements.at(state.return_gid).* == .scalar);
+    try std.testing.expect(Inst.skipsUnreturned(state, 0));
+    try std.testing.expectEqual(null, results[0].refinement);
+
+    try early_returns.append(std.testing.allocator, state);
+    results[0].refinement = try Inst.returnedGid(state);
+    try std.testing.expectEqual(state.return_gid, results[0].refinement.?);
+    try std.testing.expect(!Inst.neverReturned(state, 0));
+    try std.testing.expect(!Inst.skipsUnreturned(state, 0));
+    try std.testing.expectEqual(state.return_gid, results[0].refinement.?);
+}
+
 test "a check for a known error ends the path" {
     var ctx, var refinements = initTest();
     defer ctx.deinit();
