@@ -15,10 +15,10 @@ This document records bugs found and fixed during vendor wrapper testing, includ
   was what kept errors like a loop over half of an array visible. The proof therefore has to
   cover every write, and rejects loops that end early, skip code, or can be skipped themselves.
 - **A function can't see whether an argument points to a whole variable** or to a part of one, like `fill(x[0..8])`.
-  Calls now say so (`Inst.passWhole`), and the loop uses the old merge if an argument it fills isn't whole.
+  Calls now say so (`Inst.passWhole`), also for `x[0..]`, and the loop uses the old merge if an argument it fills isn't whole.
 - **A function called in the loop can set one element of a global array.** The old merge is used if a run set
   something global that was undefined (`undefined_safety.defines_globals`).
-- Tests: `test/integration/filled_arrays.bats`, with 9 correct programs and 27 that have to be reported.
+- Tests: `test/integration/filled_arrays.bats`, with 10 correct programs and 29 that have to be reported.
 
 ---
 

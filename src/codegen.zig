@@ -882,10 +882,15 @@ const FillingLoops = struct {
             .struct_field_ptr => self.isWhole(@enumFromInt(info.extra[datum.ty_pl.payload])),
             .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => self.isWhole(datum.ty_op.operand),
             .ptr_cast => blk: {
-                const source = datum.ty_op.operand.toIndex() orelse break :blk false; // a constant address
-                const source_type = operandType(info, @intFromEnum(source)) orelse break :blk false; // not known
-                break :blk pointee(info, source_type) != null and
-                    pointee(info, source_type) == pointee(info, datum.ty_op.ty.toIntern()) and self.isWhole(datum.ty_op.operand);
+                const child = pointee(info, datum.ty_op.ty.toIntern()) orelse break :blk false; // a slice, or a pointer to many
+                var source = datum.ty_op.operand;
+                while (true) {
+                    const source_inst: u32 = @intFromEnum(source.toIndex() orelse break :blk false); // a constant address
+                    const source_type = operandType(info, source_inst) orelse break :blk false; // not known
+                    if (pointee(info, source_type) == child) break :blk self.isWhole(source);
+                    // `x[0..]` is cast to a pointer to many, moved by 0, and cast back
+                    source = sameAddress(info, source_inst) orelse break :blk false;
+                }
             },
             .ptr_elem_ptr => blk: {
                 const base, const index = elementAccess(info, info.tags[inst], datum).?; // it is one
@@ -901,6 +906,20 @@ const FillingLoops = struct {
         };
     }
 
+    /// What a cast or `+ 0` makes this pointer from.
+    fn sameAddress(info: *const FnInfo, inst: u32) ?Ref {
+        const datum = info.data[inst];
+        switch (info.tags[inst]) {
+            .ptr_cast => return datum.ty_op.operand,
+            .ptr_add => {
+                const offset: Ref = @enumFromInt(info.extra[datum.ty_pl.payload + 1]);
+                if (constantIndex(info, offset) != 0) return null;
+                return @enumFromInt(info.extra[datum.ty_pl.payload]);
+            },
+            else => return null, // points somewhere else
+        }
+    }
+
     /// Whether the counter of this loop already chose an element on the way to this pointer. Looks through
     /// the same instructions as `isWhole`.
     fn isIndexedBy(self: *const FillingLoops, pointer: Ref, loop: u32) bool {
@@ -909,7 +928,8 @@ const FillingLoops = struct {
         const datum = info.data[inst];
         return switch (info.tags[inst]) {
             .struct_field_ptr => self.isIndexedBy(@enumFromInt(info.extra[datum.ty_pl.payload]), loop),
-            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .ptr_cast => self.isIndexedBy(datum.ty_op.operand, loop),
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => self.isIndexedBy(datum.ty_op.operand, loop),
+            .ptr_cast, .ptr_add => if (sameAddress(info, inst)) |source| self.isIndexedBy(source, loop) else false,
             .ptr_elem_ptr => blk: {
                 const base, const index = elementAccess(info, info.tags[inst], datum).?; // it is one
                 const counter = self.found.counterOf(info.tags, info.data, index) orelse break :blk self.isIndexedBy(base, loop); // any index

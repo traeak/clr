@@ -306,3 +306,26 @@ load test_helper
     [[ "$output" =~ "held_pointer.zig:11:" ]]
     [[ "$output" =~ "held_pointer.zig:8:4)" ]]
 }
+
+@test "no error after a function that fills an array passed as a full slice" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/fill_full_slice.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects use of undefined memory after a function that fills the last part of an array" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/last_part_argument.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in last_part_argument.main" ]]
+    [[ "$output" =~ "last_part_argument.zig:7:" ]]
+    [[ "$output" =~ "last_part_argument.zig:5:4)" ]]
+}
+
+@test "detects use of undefined memory after a function that fills one row passed as a slice" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/row_slice_argument.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in row_slice_argument.main" ]]
+    [[ "$output" =~ "row_slice_argument.zig:7:" ]]
+    [[ "$output" =~ "row_slice_argument.zig:5:4)" ]]
+}
