@@ -1166,10 +1166,14 @@ pub const MemorySafety = union(enum) {
     /// cond_br handler for error path detection.
     /// On error path (false branch of is_non_err), if the errorunion payload carries
     /// allocation metadata, mark that payload subtree as phantom with .error_stub.
+    ///
+    /// Returns error.BranchCannotRun, before changing anything, for the other branch if it is
+    /// known that there is an error. Inst.cond_br handles it.
     pub fn cond_br(state: State, index: usize, params: tag.CondBr) !void {
-        _ = index;
         const results = state.results;
         const refinements = state.refinements;
+        // Branch functions apply cond_br at index 0
+        if (index == 0 and params.branch and checksKnownError(state, params)) return error.BranchCannotRun;
         markSkippedHashMapIterator(state, params);
 
         // Only care about false branch (error path)
@@ -1208,6 +1212,26 @@ pub const MemorySafety = union(enum) {
 
         // On error path, the allocation didn't happen - mark the payload as phantom.
         markPayloadErrorStub(refinements, payload_gid);
+    }
+
+    /// Whether a branch condition is the check of an error union that is known to hold an error.
+    fn checksKnownError(state: State, params: tag.CondBr) bool {
+        const condition_idx = params.condition_idx orelse return false; // comptime condition
+        const cond_tag = state.results[condition_idx].inst_tag orelse return false; // result of a call
+        if (cond_tag != .is_non_err or cond_tag.is_non_err.src != .inst) return false; // another check, or of a constant
+        const checked = state.refinements.at(state.results[cond_tag.is_non_err.src.inst].refinement.?);
+        if (checked.* != .errorunion) return false; // not tracked as an error union
+        const payload_ms = getMemorySafety(state.refinements.at(checked.errorunion.to)) orelse return false; // e.g. void
+        return payload_ms == .error_stub;
+    }
+
+    /// Called by Inst.cond_br when the branch for a value can't run, but the code after it is still
+    /// analyzed. It has no value to use.
+    pub fn branch_cannot_run(state: State, params: tag.CondBr, other_branch_fails: bool) !void {
+        _ = other_branch_fails;
+        if (!checksKnownError(state, params)) return; // it is about something else
+        try Context.printTrace(state.ctx.captureTrace(), state.ctx.writer, "error union unwrap of error path in ", .{});
+        return error.ErrorUnionUnwrap;
     }
 
     /// On the null path of a HashMap iterator's first next(), record that this path

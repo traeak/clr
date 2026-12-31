@@ -316,7 +316,34 @@ pub fn cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
-    return runCondBr(state, index, true_fn, false_fn, null);
+    _ = try runCondBr(state, index, true_fn, false_fn, null, false);
+}
+
+/// How a path ended at a null check.
+pub const PathEnd = enum {
+    /// It returned, or left a loop or its current run
+    left,
+    /// It goes on at the end of a block around the check
+    jumped,
+};
+
+/// A `cond_br` that checks for null or an error, where the branch without a value goes elsewhere, e.g.
+/// `orelse return` or `catch break`. If it is known that there is no value, the branch that needs
+/// the value isn't run, and the caller has to skip the code that only this branch reaches. Null if
+/// there is nothing to skip.
+pub fn null_check_br(
+    state: State,
+    comptime index: usize,
+    comptime true_fn: fn (State) anyerror!void,
+    comptime false_fn: fn (State) anyerror!void,
+) !?PathEnd {
+    return runCondBr(state, index, true_fn, false_fn, null, true);
+}
+
+/// End a branch or a loop body early, because `null_check_br` ended the path.
+pub fn endPath(state: State, end: PathEnd) void {
+    // Like after `br`, a jump out of the branch still takes part in the merge
+    if (end == .left) state.branch_returns.?.* = true;
 }
 
 /// The check for another run in a `slice_loop`.
@@ -344,9 +371,12 @@ pub fn counted_cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
-    if (!state.refinements.isCounted(loop_index)) return runCondBr(state, index, true_fn, false_fn, null);
+    if (!state.refinements.isCounted(loop_index)) return cond_br(state, index, true_fn, false_fn);
     const run = state.refinements.currentRun(loop_index);
-    if (run != Refinements.rest_run and run >= runs) return runCondBr(state, index, true_fn, false_fn, false);
+    if (run != Refinements.rest_run and run >= runs) {
+        _ = try runCondBr(state, index, true_fn, false_fn, false, false);
+        return;
+    }
 
     // Several paths can end the run, e.g. with `continue`. Each skips what follows it, so their
     // states are collected and merged here, like those of the paths that leave a loop.
@@ -358,7 +388,7 @@ pub fn counted_cond_br(
         .deferred_region_gids = .empty,
         .pre_loop_refinements = null, // nothing looks at it
     });
-    try runCondBr(state, index, true_fn, false_fn, true);
+    _ = try runCondBr(state, index, true_fn, false_fn, true, false);
     var frame = ctx.loop_stack.pop().?;
     defer frame.deinit(ctx.allocator);
 
@@ -378,14 +408,16 @@ pub fn counted_cond_br(
     try tag.splatMerge(.loop, state.results, ctx, state.refinements, states.items, null, base_len, state.copied_gids);
 }
 
-/// `condition` is null unless only one of the branches runs.
+/// `condition` is null unless only one of the branches runs. With `can_end`, a path that needs the
+/// value of a known null or error ends, and the result says how. Otherwise the result is null.
 fn runCondBr(
     state: State,
     comptime index: usize,
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
     condition: ?bool,
-) !void {
+    can_end: bool,
+) !?PathEnd {
     const ctx = state.ctx;
     const results = state.results;
     const return_gid = state.return_gid;
@@ -467,10 +499,11 @@ fn runCondBr(
         true_ran = try runBranch(true_fn, true_state);
         false_ran = try runBranch(false_fn, false_state);
     }
+    var path_end: ?PathEnd = null;
     if (!true_ran or !false_ran) {
         ctx.restoreExecutionPoint(saved_meta, saved_trace);
-        if (!true_ran) try skipBranch(state, true_fn, true_state, false_state);
-        if (!false_ran) try skipBranch(state, false_fn, false_state, true_state);
+        if (!true_ran) path_end = try skipBranch(state, true_fn, true_state, false_state, can_end);
+        if (!false_ran) path_end = try skipBranch(state, false_fn, false_state, true_state, can_end);
     }
 
     // Restore ctx.meta for the merge - errors should point to the cond_br location
@@ -517,6 +550,7 @@ fn runCondBr(
         try parent_modified.appendSlice(ctx.allocator, true_modified.items);
         try parent_modified.appendSlice(ctx.allocator, false_modified.items);
     }
+    return path_end;
 }
 
 /// Run a branch function. False if the branch can't run, e.g. because it needs the value of an
@@ -533,10 +567,15 @@ fn runBranch(comptime branch_fn: fn (State) anyerror!void, branch: State) !bool 
 ///
 /// If the other branch doesn't continue either, e.g. `orelse return` or `orelse continue`, the code
 /// after the branches never runs. It is still analyzed, and may use what this branch produces. The analyses then either
-/// report the problem or change `branch` so that it can run.
-fn skipBranch(state: State, comptime branch_fn: fn (State) anyerror!void, branch: State, other: State) !void {
+/// report the problem or change `branch` so that it can run. With `can_end`, the caller skips that
+/// code instead, if the branch needs the value of a known null or error.
+fn skipBranch(state: State, comptime branch_fn: fn (State) anyerror!void, branch: State, other: State, can_end: bool) !?PathEnd {
     const params = branch.results[0].inst_tag.?.cond_br; // the first thing a branch function applies
     const other_fails = !other.branch_returns.?.* and endsInUnreachable(other.results);
+    if (can_end and !other_fails and needsValue(state, params) and !continuesAsIfChecked(state, params, other)) {
+        branch.branch_returns.?.* = true;
+        return if (other.branch_returns.?.*) .left else .jumped;
+    }
     const block_idx = enclosingBlock(state.results, params.condition_idx.?);
     const goes_on = if (isWhileBody(state, block_idx))
         // The skipped branch is the body, or the exit and then the body has to go on
@@ -545,7 +584,7 @@ fn skipBranch(state: State, comptime branch_fn: fn (State) anyerror!void, branch
         continuesAfter(state, other, block_idx);
     if (!other_fails and goes_on) {
         branch.branch_returns.?.* = true;
-        return;
+        return null;
     }
 
     // Start over from the state before the branch
@@ -555,6 +594,44 @@ fn skipBranch(state: State, comptime branch_fn: fn (State) anyerror!void, branch
     branch.refinements.* = restarted;
     try tag.splatBranchCannotRun(branch, params, other_fails);
     try branch_fn(branch);
+    return null;
+}
+
+/// Whether a branch of a check for null or an error is the one for a value.
+fn needsValue(state: State, params: tag.CondBr) bool {
+    const true_has_value = switch (state.results[params.condition_idx.?].inst_tag.?) {
+        .is_non_null, .is_non_err => true,
+        .is_null => false,
+        else => |t| std.debug.panic("null_check_br: condition is {s}, not a check for null or an error", .{@tagName(t)}),
+    };
+    return params.branch == true_has_value;
+}
+
+/// If the branch for null returns an error, ending the path can leave a function that always fails.
+/// `try` can't end a path, so it would report that. The code after the check is still analyzed then,
+/// unless a known null doesn't even have a stand-in for the value.
+fn continuesAsIfChecked(state: State, params: tag.CondBr, other: State) bool {
+    const src = switch (state.results[params.condition_idx.?].inst_tag.?) {
+        .is_non_null => |t| t.src,
+        .is_null => |t| t.src,
+        else => return false, // the error is already known
+    };
+    const returns_error = for (other.early_returns.?.items) |early_return| {
+        if (tag.returnsError(early_return)) break true;
+    } else false;
+    if (!returns_error) return false;
+    // Only optionals that are tracked for an instruction can be known to be null
+    const refinements = state.refinements;
+    const payload = refinements.at(refinements.at(state.results[src.inst].refinement.?).optional.to);
+    return switch (payload.*) {
+        .pointer => |p| switch (refinements.at(p.info.to).*) {
+            .recursive => false,
+            .@"struct", .@"union" => !tag.splatTargetAbsent(refinements, p.info.to),
+            else => true,
+        },
+        .pointer_union, .recursive, .unimplemented => false,
+        else => true,
+    };
 }
 
 /// Whether a path reached `unreachable` or a panic. A call that doesn't return, e.g.
@@ -1487,13 +1564,10 @@ fn runLoop(
         // Record hash and save iteration state
         try seen_hashes.put(hash, iteration);
 
-        // Discard early_returns from intermediate iterations - they have GIDs that
-        // are only valid for this iteration's refinements. Only propagate early_returns
-        // from the final iteration (when converged or loop exits).
-        // The final iteration of a counted loop only takes the exit, and no earlier one is
-        // repeated by a later one, so all of them count. Merging uses only what existed before the function.
-        if (runs != null and state.early_returns != null) {
-            try state.early_returns.?.appendSlice(allocator, iter_early_returns.items);
+        // The function can return in every iteration, and the last one may only take the exit.
+        // Merging uses only what existed before the function, so GIDs from this iteration don't matter.
+        if (state.early_returns) |parent_early| {
+            try parent_early.appendSlice(allocator, iter_early_returns.items);
         } else for (iter_early_returns.items) |s| {
             s.refinements.deinit();
             allocator.destroy(s.refinements);
@@ -1756,6 +1830,50 @@ test "a break in a called function doesn't leave the loop of the caller with the
     try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
     try Inst.loop(state, 1, loopBodyThatCalls);
     try std.testing.expectEqual(0, ctx.loop_stack.items.len);
+}
+
+const returning_loop = struct {
+    var iterations: usize = 0;
+
+    /// Returns in the first iteration, and only leaves the loop in the second
+    fn body(state: State) anyerror!void {
+        iterations += 1;
+        if (iterations == 2) return;
+        try state.early_returns.?.append(state.ctx.allocator, .{
+            .ctx = state.ctx,
+            .results = state.results,
+            .refinements = refs: {
+                const returned = try state.ctx.allocator.create(Refinements);
+                returned.* = try state.refinements.clone(state.ctx.allocator);
+                break :refs returned;
+            },
+            .return_gid = state.return_gid,
+        });
+        state.loop_completed.?.* = true;
+    }
+};
+
+test "a return in an iteration that isn't the last is kept" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 3);
+    defer clear_results_list(results, allocator);
+    var early_returns: std.ArrayListUnmanaged(State) = .empty;
+    defer freeEarlyReturns(&early_returns, allocator);
+
+    var state = testState(&ctx, results, &refinements);
+    state.early_returns = &early_returns;
+    returning_loop.iterations = 0;
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.loop(state, 1, returning_loop.body);
+    try std.testing.expectEqual(2, returning_loop.iterations);
+    try std.testing.expectEqual(1, early_returns.items.len);
 }
 
 test "alloc creates pointer to typed pointee" {

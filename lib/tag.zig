@@ -3553,6 +3553,15 @@ pub fn splatMergeEarlyReturns(
 ) !void {
     const allocator = ctx.allocator;
 
+    // With only one path to the end of the function, there is nothing to merge: what it left behind is
+    // the result. Merging would copy the global and the returned pointer to an allocation apart.
+    if (early_returns.len == 1 and !hasFinalReturn(results)) {
+        std.mem.swap(Refinements, refinements, early_returns[0].refinements);
+        // The path can have returned from a loop. Only the loops that the caller is in still run.
+        std.mem.swap(@TypeOf(refinements.counted_runs), &refinements.counted_runs, &early_returns[0].refinements.counted_runs);
+        return;
+    }
+
     // NOTE: Leak detection for early returns now happens at ret_safe time,
     // via checkEarlyReturnLeaks in memory_safety.zig. This catches leaks
     // at the point they occur (when the return executes) rather than here
@@ -4002,7 +4011,7 @@ pub fn hasFinalReturn(results: []const Inst) bool {
 }
 
 /// Whether a returning path is known to return an error.
-fn returnsError(branch: State) bool {
+pub fn returnsError(branch: State) bool {
     const return_ref = branch.refinements.at(branch.return_gid).*;
     if (return_ref != .errorunion) return false;
     const payload_gid = return_ref.errorunion.to;
@@ -4011,9 +4020,14 @@ fn returnsError(branch: State) bool {
         .void => return false,
         else => {},
     }
+    return splatTargetAbsent(branch.refinements, payload_gid);
+}
+
+/// Whether the entity at gid is only a stand-in for a value that a known null or error doesn't have.
+pub fn splatTargetAbsent(refinements: *Refinements, gid: Gid) bool {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "target_absent")) {
-            if (Analysis.target_absent(branch.refinements, payload_gid)) return true;
+            if (Analysis.target_absent(refinements, gid)) return true;
         }
     }
     return false;
@@ -6890,6 +6904,44 @@ test "early_return merge keeps allocations from every path when one holds a unio
     for (candidates) |candidate| {
         try std.testing.expect(refinements.at(candidate.to).scalar.analyte.memory_safety.? == .allocated);
     }
+}
+
+test "a single returning path keeps an allocation shared by a slot and the result" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const old_target = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_target } } });
+    const old_result = try refinements.appendEntity(.{ .scalar = .{} });
+    const return_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_result } } });
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+
+    // The caller is in the second run of a loop, and the path returned from a loop of its own
+    try refinements.counted_runs.append(allocator, .{ .loop = 7, .run = 1 });
+    var early = try refinements.clone(allocator);
+    defer early.deinit();
+    try early.counted_runs.append(allocator, .{ .loop = 3, .run = 0 });
+    const target = try early.appendEntity(.{ .scalar = .{} });
+    early.at(slot_gid).pointer.info.to = target;
+    early.at(return_gid).pointer.info.to = target;
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var early_state = testState(&ctx, &results, &early);
+    early_state.return_gid = return_gid;
+    try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{early_state}, base_gid);
+
+    const slot_target = refinements.at(slot_gid).pointer.info.to;
+    try std.testing.expect(slot_target != old_target);
+    try std.testing.expectEqual(slot_target, refinements.at(return_gid).pointer.info.to);
+    try std.testing.expectEqual(@as(usize, 1), refinements.counted_runs.items.len);
+    try std.testing.expectEqual(@as(usize, 7), refinements.counted_runs.items[0].loop);
 }
 
 test "early_return merge drops a target another path already freed" {

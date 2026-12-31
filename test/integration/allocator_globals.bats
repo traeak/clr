@@ -577,6 +577,11 @@ load test_helper
     [ "$status" -eq 0 ]
 }
 
+@test "no error when the caller frees what replaced a null inside of a global" {
+    run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/freed_by_caller.zig"
+    [ "$status" -eq 0 ]
+}
+
 @test "no error when a loop replaces the nulls of a global array" {
     run compile_and_run "$TEST_CASES/allocator_safety/global_nulls/filled_in_loop.zig"
     [ "$status" -eq 0 ]

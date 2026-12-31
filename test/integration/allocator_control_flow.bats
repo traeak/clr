@@ -163,3 +163,61 @@ load test_helper
     run compile_and_run "$TEST_CASES/allocator_safety/switch/switch_free_and_return.zig"
     [ "$status" -eq 0 ]
 }
+
+# =============================================================================
+# Functions that always fail
+# =============================================================================
+
+@test "no error when a function that always fails is caught" {
+    run compile_and_run "$TEST_CASES/allocator_safety/known_error/caught.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error in a branch that needs a value from a function that always fails" {
+    run compile_and_run "$TEST_CASES/allocator_safety/known_error/checked.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects leak when a function that always fails makes the caller return" {
+    run compile_and_run "$TEST_CASES/allocator_safety/known_error/leak_on_return.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak_on_return.main" ]]
+    [[ "$output" =~ "leak_on_return.zig:16:27)" ]]
+    [[ "$output" =~ "allocated in leak_on_return.create" ]]
+    [[ "$output" =~ "leak_on_return.zig:5:36)" ]]
+    [[ "$output" =~ "called from leak_on_return.main" ]]
+    [[ "$output" =~ "leak_on_return.zig:15:26)" ]]
+}
+
+@test "detects double free after a function that always fails is caught" {
+    run compile_and_run "$TEST_CASES/allocator_safety/known_error/freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:18:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:17:21)" ]]
+    [[ "$output" =~ "originally allocated in freed_twice.create" ]]
+    [[ "$output" =~ "freed_twice.zig:5:36)" ]]
+    [[ "$output" =~ "called from freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:15:26)" ]]
+}
+
+@test "detects double free after a loop that a function that always fails ends" {
+    run compile_and_run "$TEST_CASES/allocator_safety/known_error/catch_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in catch_break.main" ]]
+    [[ "$output" =~ "catch_break.zig:22:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in catch_break.main" ]]
+    [[ "$output" =~ "catch_break.zig:21:21)" ]]
+    [[ "$output" =~ "originally allocated in catch_break.create" ]]
+    [[ "$output" =~ "catch_break.zig:5:36)" ]]
+    [[ "$output" =~ "called from catch_break.main" ]]
+    [[ "$output" =~ "catch_break.zig:15:26)" ]]
+}
+
+@test "detects a function that always fails in catch unreachable" {
+    run compile_and_run "$TEST_CASES/allocator_safety/known_error/catch_unreachable.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "error union unwrap of error path in catch_unreachable.main" ]]
+    [[ "$output" =~ "catch_unreachable.zig:15:18)" ]]
+}

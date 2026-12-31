@@ -825,6 +825,61 @@ test "code after a known null that jumps past it is analyzed as if the value exi
     try std.testing.expectEqual(1, known_null_branches.needs_value_runs);
 }
 
+const null_check = struct {
+    /// How the path ends if the optional is in this state and the branch for null is `otherwise`
+    fn run(state_before: @import("null_safety.zig").NullSafety, comptime otherwise: fn (State) anyerror!void) !?Inst.PathEnd {
+        var ctx, var refinements = initTest();
+        defer ctx.deinit();
+        defer refinements.deinit();
+        known_null_branches.needs_value_runs = 0;
+        var results: [9]Inst = @splat(.{});
+        const state = testState(&ctx, &results, &refinements);
+        try Inst.apply(state, 1, .{ .block = .{ .ty = .{ .void = {} } } });
+        try Inst.apply(state, 6, .{ .block = .{ .ty = .{ .void = {} } } });
+        results[7].refinement = try testOptional(&refinements, state_before);
+        try Inst.apply(state, 8, .{ .is_non_null = .{ .src = .{ .inst = 7 } } });
+        tag.splatInit(&refinements, results[8].refinement.?, null, .defined);
+        return Inst.null_check_br(state, 5, known_null_branches.needsValue, otherwise);
+    }
+};
+
+test "a null check ends the path if the null is known" {
+    const known: @import("null_safety.zig").NullSafety = .{ .null = test_meta };
+    try std.testing.expectEqual(.left, try null_check.run(known, known_null_branches.returns));
+    try std.testing.expectEqual(0, known_null_branches.needs_value_runs);
+    try std.testing.expectEqual(.jumped, try null_check.run(known, known_null_branches.jumpsToOuterBlock));
+    try std.testing.expectEqual(0, known_null_branches.needs_value_runs);
+    try std.testing.expectError(error.NullUnwrap, null_check.run(known, known_null_branches.fails));
+}
+
+test "a check for a known error ends the path" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    known_null_branches.needs_value_runs = 0;
+    var results: [9]Inst = @splat(.{});
+    var state = testState(&ctx, &results, &refinements);
+    state.restrict = null; // memory_safety knows about the error
+    try Inst.apply(state, 6, .{ .block = .{ .ty = .{ .void = {} } } });
+    const payload = try refinements.appendEntity(.{ .scalar = .{} });
+    tag.splatInit(&refinements, payload, null, .defined);
+    results[7].refinement = try refinements.appendEntity(.{ .errorunion = .{ .to = payload } });
+    tag.splatInit(&refinements, results[7].refinement.?, null, .defined);
+    refinements.at(payload).scalar.analyte.memory_safety = .{ .error_stub = {} };
+    try Inst.apply(state, 8, .{ .is_non_err = .{ .src = .{ .inst = 7 } } });
+    tag.splatInit(&refinements, results[8].refinement.?, null, .defined);
+    try std.testing.expectEqual(.left, try Inst.null_check_br(state, 5, known_null_branches.needsValue, known_null_branches.returns));
+    try std.testing.expectEqual(0, known_null_branches.needs_value_runs);
+    try std.testing.expectError(error.ErrorUnionUnwrap, Inst.null_check_br(state, 5, known_null_branches.needsValue, known_null_branches.fails));
+}
+
+test "a null check doesn't end the path if there can be a value" {
+    try std.testing.expectEqual(null, try null_check.run(.{ .unknown = {} }, known_null_branches.returns));
+    try std.testing.expectEqual(1, known_null_branches.needs_value_runs);
+    try std.testing.expectEqual(null, try null_check.run(.{ .proven_non_null = test_meta }, known_null_branches.returns));
+    try std.testing.expectEqual(1, known_null_branches.needs_value_runs);
+}
+
 test "a known null that reaches unreachable is reported" {
     try std.testing.expectError(error.NullUnwrap, known_null_branches.run(known_null_branches.fails));
 }

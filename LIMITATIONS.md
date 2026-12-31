@@ -207,10 +207,16 @@ Known gaps:
 
 ### Known Nulls
 
-- Code after `orelse return`, `orelse break` or `orelse continue` is analyzed even if the
-  optional is always null, so errors are reported in code that never runs. If the optional points to
-  a type that contains pointers to itself, that code can stop the analyzer with a panic. For example,
-  `const current = node orelse break;` in a loop over a list does, unlike `while (node) |current|`.
+- Code that only runs if a known null has a value isn't analyzed, so errors in it are missed.
+- Code after `orelse std.process.exit(1)` is analyzed even if the optional is always null, so errors are
+  reported in code that never runs. If the optional points to a type that contains pointers to
+  itself, that code can stop the analyzer with a panic. `orelse return error.Failed` only skips the
+  code if nothing can stand in for the value, e.g. in a list.
+- `try` with a function that always fails is reported as an unwrap of an error.
+- A function that stores a new allocation in a global and also returns it gives a false leak, unless its
+  only return is in a branch.
+- If a branch can break out of a block that otherwise frees something and returns, freeing it after
+  the block is reported as a double free.
 - Unwrapping a known null isn't reported if the code only uses a part of the value, like
   `last.next.?.value`.
 - If another thread, or a C function that wasn't passed a pointer to it, sets a null

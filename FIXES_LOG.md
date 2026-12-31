@@ -4,6 +4,26 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Checks that always leave
+
+**Date:** 2026-12-30
+
+- **Code after `orelse break` or `orelse return` was analyzed even if the optional is always null.** In a
+  loop over a list or a recursive function, that stopped the analyzer with a panic at the last node.
+  Codegen now emits `Inst.null_check_br` for null checks whose other branch goes elsewhere, and
+  finds out which code only the branch for a value reaches. If the null is known, the generated
+  code skips exactly that. (`test/cases/null_safety/list_exits/`)
+- **Returns in a loop were lost unless they were in the last iteration.** A search in a list counted as
+  always returning null. Returns are now kept from every iteration.
+- **A function that always fails was reported wherever its value would be used**, even with `catch`. The
+  branch for the value is now skipped like that for a known null. `catch unreachable` is still
+  reported. (`test/cases/allocator_safety/known_error/`)
+- **An allocation both stored in a global and returned was split in two** if the function's only
+  path to the end was a return in a branch. The state of that path is now used as it is, without a merge.
+  (`test/cases/allocator_safety/global_nulls/freed_by_caller.zig`)
+
+---
+
 ## Fix: Nulls inside of globals
 
 **Date:** 2026-12-30

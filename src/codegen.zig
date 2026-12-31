@@ -4874,18 +4874,154 @@ fn emissionOrder(info: *const FnInfo, body_set: *const std.AutoHashMapUnmanaged(
         }
         order.append(info.arena, idx) catch @panic("out of memory");
 
-        const nested = switch (info.tags[idx]) {
-            .block => extractBlockBody(idx, info.data, info.extra),
-            .dbg_inline_block => extractDbgInlineBlockBody(idx, info.data, info.extra),
-            else => null,
-        };
         // Blocks can be empty
-        if (nested) |body| frames.append(info.arena, .{ .body = body }) catch @panic("out of memory");
+        if (inlinedBody(info, idx)) |body| frames.append(info.arena, .{ .body = body }) catch @panic("out of memory");
     }
     while (next_noop < info.tags.len) : (next_noop += 1) {
         if (!body_set.contains(next_noop)) order.append(info.arena, next_noop) catch @panic("out of memory");
     }
     return order.items;
+}
+
+/// What to skip if a path ends at a check for null or an error because it is known that there is no
+/// value, see `Inst.null_check_br`.
+const Skip = union(enum) {
+    /// Another path reaches the code after the check
+    nothing,
+    /// The rest of this block, whose end another path reaches
+    rest_of_block: u32,
+    /// The rest of the generated function. In a sub function, `jumped_before` says that an earlier
+    /// path left it for the end of a block around it.
+    rest_of_function: struct { jumped_before: bool },
+};
+
+/// Finds what to skip after the null checks of a generated function.
+const NullChecks = struct {
+    info: *const FnInfo,
+    /// The instructions of the generated function
+    body: []const u32,
+    /// Also those inside of others. The compiler leaves instructions behind that aren't in any body.
+    all: Set = .empty,
+    /// The block that directly contains an instruction, if it is in one
+    parents: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    const Set = std.AutoHashMapUnmanaged(u32, void);
+
+    fn init(info: *const FnInfo, body: []const u32) NullChecks {
+        var self: NullChecks = .{ .info = info, .body = body };
+        self.addAll(&self.all, body);
+        self.addParents(body, null);
+        return self;
+    }
+
+    fn addParents(self: *NullChecks, body: []const u32, block: ?u32) void {
+        for (body) |idx| {
+            if (block) |parent| self.parents.put(self.info.arena, idx, parent) catch @panic("out of memory");
+            if (inlinedBody(self.info, idx)) |inner| self.addParents(inner, idx);
+        }
+    }
+
+    /// Null if this isn't a check for null or an error, or if the branch without a value doesn't go
+    /// anywhere else in the function, e.g. it exits the program.
+    fn skipAfter(self: *const NullChecks, cond_br: u32) ?Skip {
+        const info = self.info;
+        const condition = info.data[cond_br].pl_op.operand.toIndex() orelse return null; // a constant
+        const bodies = extractCondBrBodies(cond_br, info.data, info.extra) orelse return null;
+        const for_null, const for_value = switch (info.tags[@intFromEnum(condition)]) {
+            .is_non_null, .is_non_err => .{ bodies.@"else", bodies.then },
+            .is_null => .{ bodies.then, bodies.@"else" },
+            else => return null, // checks something else
+        };
+        if (!self.leaves(for_null)) return null;
+
+        var skipped: Set = .empty;
+        self.addAll(&skipped, for_value);
+        var current = cond_br;
+        while (self.parents.get(current)) |block| {
+            const siblings = inlinedBody(info, block).?; // it contains `current`
+            const position = std.mem.indexOfScalar(u32, siblings, current).?;
+            self.addAll(&skipped, siblings[position + 1 ..]);
+            if (self.isReached(block, &skipped)) return if (current == cond_br) .nothing else .{ .rest_of_block = block };
+            current = block;
+        }
+        const position = std.mem.indexOfScalar(u32, self.body, current).?;
+        self.addAll(&skipped, self.body[position + 1 ..]);
+        // The null check itself tells whether its other branch jumps
+        self.addAll(&skipped, for_null);
+        return .{ .rest_of_function = .{ .jumped_before = self.jumpsOut(&skipped) } };
+    }
+
+    /// Whether a path leaves for another place in the function, or returns.
+    fn leaves(self: *const NullChecks, body: []const u32) bool {
+        var inside: Set = .empty;
+        self.addAll(&inside, body);
+        var it = inside.keyIterator();
+        while (it.next()) |idx| switch (self.info.tags[idx.*]) {
+            .ret, .ret_safe, .ret_load, .repeat, .switch_dispatch => return true,
+            .br => if (!inside.contains(self.target(idx.*))) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// Whether something that isn't skipped jumps to the end of the block.
+    fn isReached(self: *const NullChecks, block: u32, skipped: *const Set) bool {
+        var it = self.all.keyIterator();
+        while (it.next()) |idx| {
+            if (self.info.tags[idx.*] == .br and self.target(idx.*) == block and !skipped.contains(idx.*)) return true;
+        }
+        return false;
+    }
+
+    /// Whether something that isn't skipped jumps to the end of a block around the generated function.
+    /// Loops collect the paths that leave them or end a run themselves, so those don't count.
+    fn jumpsOut(self: *const NullChecks, skipped: *const Set) bool {
+        var it = self.all.keyIterator();
+        while (it.next()) |idx| {
+            if (self.info.tags[idx.*] != .br or skipped.contains(idx.*)) continue;
+            const block = self.target(idx.*);
+            if (self.all.contains(block) or self.info.tags[block + 1] == .loop) continue;
+            const ends_run = for (self.info.counted.loops.items) |counted| {
+                if (counted.block == block) break true;
+            } else false;
+            if (!ends_run) return true;
+        }
+        return false;
+    }
+
+    fn target(self: *const NullChecks, br: u32) u32 {
+        return @intFromEnum(self.info.data[br].br.block_inst);
+    }
+
+    /// Add instructions and everything inside of them. The bodies of `try` aren't analyzed.
+    fn addAll(self: *const NullChecks, set: *Set, body: []const u32) void {
+        const info = self.info;
+        for (body) |idx| {
+            set.put(info.arena, idx, {}) catch @panic("out of memory");
+            switch (info.tags[idx]) {
+                .block, .dbg_inline_block => if (inlinedBody(info, idx)) |inner| self.addAll(set, inner),
+                .loop => if (extractBlockBody(idx, info.data, info.extra)) |inner| self.addAll(set, inner),
+                .cond_br => if (extractCondBrBodies(idx, info.data, info.extra)) |bodies| {
+                    self.addAll(set, bodies.then);
+                    self.addAll(set, bodies.@"else");
+                },
+                .switch_br, .loop_switch_br => if (extractSwitchBrBodies(info.arena, info.ip, idx, info.tags, info.data, info.extra)) |bodies| {
+                    for (bodies.cases) |case| self.addAll(set, case.body);
+                    self.addAll(set, bodies.else_body);
+                },
+                else => {}, // has no body
+            }
+        }
+    }
+};
+
+/// The body of a block, which is generated in place. Null for other instructions and empty blocks.
+fn inlinedBody(info: *const FnInfo, idx: u32) ?[]const u32 {
+    return switch (info.tags[idx]) {
+        .block => extractBlockBody(idx, info.data, info.extra),
+        .dbg_inline_block => extractDbgInlineBlockBody(idx, info.data, info.extra),
+        else => null,
+    };
 }
 
 /// Generate a single function (full or sub) using backwards walk + stack approach
@@ -5481,8 +5617,46 @@ fn generateOneFunction(
         .full => {},
     }
 
+    // Find what is skipped after null checks. A labeled block goes around the code whose rest can be.
+    const null_checks: NullChecks = .init(info, switch (item) {
+        .full => info.extra[info.extra[0] + 1 ..][0..info.extra[info.extra[0]]],
+        .sub => |s| s.body_indices,
+    });
+    var skips: std.AutoHashMapUnmanaged(u32, Skip) = .empty; // by cond_br
+    var labels: std.AutoHashMapUnmanaged(u32, void) = .empty; // blocks to skip the rest of
+    var label_function = false;
+    for (stack.items) |instr| {
+        if (instr.is_noop or instr.tag != .cond_br or instr.is_dotq_pattern or instr.remap_call_idx != null) continue;
+        const skip = null_checks.skipAfter(instr.idx) orelse continue; // not such a null check
+        skips.put(info.arena, instr.idx, skip) catch @panic("out of memory");
+        switch (skip) {
+            .nothing => {},
+            .rest_of_block => |block| labels.put(info.arena, block, {}) catch @panic("out of memory"),
+            .rest_of_function => if (item == .full) {
+                label_function = true;
+            },
+        }
+    }
+    var open_labels: std.ArrayListUnmanaged(u32) = .empty;
+    if (label_function) {
+        const line = "    end: {\n";
+        lines.append(info.arena, line) catch @panic("out of memory");
+        total_len += line.len;
+    }
+
     while (stack.items.len > 0) {
         const instr = stack.pop().?;
+        // Instructions outside of the body can be anywhere
+        if (body_set.contains(instr.idx)) while (open_labels.items.len > 0) {
+            const label = open_labels.items[open_labels.items.len - 1];
+            var block = null_checks.parents.get(instr.idx);
+            while (block != null and block.? != label) block = null_checks.parents.get(block.?);
+            if (block != null) break; // still in it
+            _ = open_labels.pop();
+            const end = "    }\n";
+            lines.append(info.arena, end) catch @panic("out of memory");
+            total_len += end.len;
+        };
         var line: []const u8 = undefined;
         if (info.merged_slices) |merged| merged.clearRetainingCapacity();
 
@@ -5502,7 +5676,10 @@ fn generateOneFunction(
                 line = generateDotQCondBrLine(info.arena, instr.idx, condition_idx);
             } else {
                 // Generate Inst.cond_br call with function references
-                line = generateCondBrLine(info, instr.idx, func_index);
+                line = if (skips.get(instr.idx)) |skip|
+                    generateNullCheckBrLine(info.arena, instr.idx, func_index, skip, item.isSub())
+                else
+                    generateCondBrLine(info, instr.idx, func_index);
             }
         } else if (instr.tag == .switch_br) {
             // Generate Inst.switch_br call with all case function references
@@ -5537,6 +5714,18 @@ fn generateOneFunction(
 
         lines.append(info.arena, line) catch @panic("out of memory");
         total_len += line.len;
+
+        if (labels.contains(instr.idx)) {
+            open_labels.append(info.arena, instr.idx) catch @panic("out of memory");
+            const start = clr_allocator.allocPrint(info.arena, "    end_{d}: {{\n", .{instr.idx}, null);
+            lines.append(info.arena, start) catch @panic("out of memory");
+            total_len += start.len;
+        }
+    }
+    for (0..open_labels.items.len + @intFromBool(label_function)) |_| {
+        const end = "    }\n";
+        lines.append(info.arena, end) catch @panic("out of memory");
+        total_len += end.len;
     }
 
     // Concatenate all lines
@@ -5572,6 +5761,21 @@ fn generateOneFunction(
     @memcpy(func_buf[pos..][0..footer_str.len], footer_str);
 
     return func_buf;
+}
+
+/// Generate a null check that skips the code after it if the optional is known to be null.
+fn generateNullCheckBrLine(arena: std.mem.Allocator, cond_br_idx: u32, func_index: u32, skip: Skip, is_sub: bool) []const u8 {
+    const call = clr_allocator.allocPrint(arena, "try Inst.null_check_br(state, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d})", .{ cond_br_idx, func_index, cond_br_idx, func_index, cond_br_idx }, null);
+    return switch (skip) {
+        .nothing => clr_allocator.allocPrint(arena, "    _ = {s};\n", .{call}, null),
+        .rest_of_block => |block| clr_allocator.allocPrint(arena, "    if ({s} != null) break :end_{d};\n", .{ call, block }, null),
+        .rest_of_function => |rest| if (!is_sub)
+            clr_allocator.allocPrint(arena, "    if ({s} != null) break :end;\n", .{call}, null)
+        else if (rest.jumped_before)
+            clr_allocator.allocPrint(arena, "    if ({s} != null) return;\n", .{call}, null)
+        else
+            clr_allocator.allocPrint(arena, "    if ({s}) |end| return Inst.endPath(state, end);\n", .{call}, null),
+    };
 }
 
 /// Generate the Inst.cond_br call line with new naming scheme

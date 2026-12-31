@@ -137,7 +137,7 @@ pub const NullSafety = union(enum) {
     /// Otherwise it just goes elsewhere, e.g. `orelse return`. The code after it is still analyzed
     /// and needs a value, so forget the null. The branch then continues with a value.
     pub fn branch_cannot_run(state: State, params: tag.CondBr, other_branch_fails: bool) !void {
-        const checked = checkedOptional(state, params).?; // only null checks get here
+        const checked = checkedOptional(state, params) orelse return; // it is about something else
         const inst = state.results[checked.inst];
         const analyte = &state.refinements.at(inst.refinement.?).optional.analyte;
         if (analyte.null_safety.? == .proven_non_null) {

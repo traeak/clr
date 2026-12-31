@@ -1577,6 +1577,76 @@ test "the body of a block runs before what follows the block, whatever its indic
     }
 }
 
+/// Generates `outer: { [earlier_break: if (c) break :outer;] const v = optional orelse <return or break :outer>; dbg }; dbg`
+fn nullCheckLines(arena: std.mem.Allocator, earlier_break: bool, breaks: bool) []const u8 {
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    const at = struct {
+        fn ref(i: u32) Air.Inst.Ref {
+            return @as(Air.Inst.Index, @enumFromInt(i)).toRef();
+        }
+        fn br(block: u32) Data {
+            return .{ .br = .{ .block_inst = @enumFromInt(block), .operand = ref(0) } };
+        }
+    };
+    const tags: []const Tag = &.{ .dbg_stmt, .block, .block, .is_non_null, .cond_br, .br, if (breaks) .br else .ret_safe, .dbg_stmt, .dbg_stmt, .ret_safe, .block, .cond_br, .br, .br };
+    const stmt: Data = .{ .dbg_stmt = .{ .line = 1, .column = 1 } };
+    const data: []const Data = &.{
+        stmt,
+        .{ .ty_pl = .{ .ty = no_type, .payload = if (earlier_break) 6 else 7 } },
+        .{ .ty_pl = .{ .ty = no_type, .payload = 11 } },
+        .{ .un_op = at.ref(0) },
+        .{ .pl_op = .{ .operand = at.ref(3), .payload = 14 } },
+        at.br(2),
+        if (breaks) at.br(1) else .{ .un_op = at.ref(0) },
+        stmt,
+        stmt,
+        .{ .un_op = at.ref(0) },
+        .{ .ty_pl = .{ .ty = no_type, .payload = 19 } },
+        .{ .pl_op = .{ .operand = at.ref(0), .payload = 21 } },
+        at.br(1),
+        at.br(10),
+    };
+    const extra: []const u32 = if (earlier_break)
+        &.{ 1, 4, 0, 1, 8, 9, 3, 10, 2, 7, 0, 2, 3, 4, 1, 1, 0, 5, 6, 1, 11, 1, 1, 0, 12, 13 }
+    else
+        &.{ 1, 4, 0, 1, 8, 9, 0, 2, 2, 7, 0, 2, 3, 4, 1, 1, 0, 5, 6, 1, 11, 1, 1, 0, 12, 13 };
+    const info = testFnInfo(arena, &name_map, &empty_field_map, tags, data, extra, &.{});
+    return codegen.generateFunction(42, "test.main", &info, 10, "test.zig");
+}
+
+test "a null check that returns skips the rest of the function" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+
+    const result = nullCheckLines(arena.allocator(), false, false);
+    try expectInOrder(result, &.{ "    end: {\n", "if (try Inst.null_check_br(state, 4, fn_42_cond_br_true_4, fn_42_cond_br_false_4) != null) break :end;\n", "(state, 7, .{ .dbg_stmt", "(state, 8, .{ .dbg_stmt", "(state, 9, .{ .ret_safe", "    }\n    try Inst.mergeEarlyReturns(state);\n" });
+}
+
+test "a null check only skips the rest of a block that something breaks from" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+
+    // The branch for null breaks from it, or an earlier branch does
+    for ([_][2]bool{ .{ false, true }, .{ true, false } }) |case| {
+        const result = nullCheckLines(arena.allocator(), case[0], case[1]);
+        try expectInOrder(result, &.{ "(state, 1, .{ .block", "    end_1: {\n", "(state, 4, fn_42_cond_br_true_4, fn_42_cond_br_false_4) != null) break :end_1;\n", "(state, 7, .{ .dbg_stmt", "    }\n", "(state, 8, .{ .dbg_stmt", "(state, 9, .{ .ret_safe" });
+    }
+}
+
+fn expectInOrder(result: []const u8, lines: []const []const u8) !void {
+    var pos: usize = 0;
+    for (lines) |line| {
+        pos = std.mem.indexOfPos(u8, result, pos, line) orelse {
+            std.debug.print("{s} is missing or too early in:\n{s}\n", .{ line, result });
+            return error.WrongOrder;
+        };
+    }
+}
+
 test "aggregate elements are emitted for more than five fields" {
     initTestAllocator();
     defer deinitTestAllocator();

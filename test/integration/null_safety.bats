@@ -386,3 +386,240 @@ load test_helper
     [[ "$output" =~ "called from extern_call.main" ]]
     [[ "$output" =~ "extern_call.zig:13:26)" ]]
 }
+
+# =============================================================================
+# Known null: checks that leave
+# =============================================================================
+
+@test "no error in a loop over a list that ends with orelse break" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/orelse_break.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error in a loop over a global list that ends with orelse break" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/global_orelse_break.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error in a loop over a list that ends with orelse return" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/orelse_return.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error in a recursive function that ends with orelse return at the end of a list" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/recursive_sum.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error in a recursive function over a global list" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/global_recursive_sum.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop with orelse break frees what a list holds" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/free_each.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after a block that a known null breaks from" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/break_label.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in break_label.main" ]]
+    [[ "$output" =~ "break_label.zig:24:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in break_label.main" ]]
+    [[ "$output" =~ "break_label.zig:23:21)" ]]
+    [[ "$output" =~ "originally allocated in break_label.create" ]]
+    [[ "$output" =~ "break_label.zig:7:36)" ]]
+    [[ "$output" =~ "called from break_label.main" ]]
+    [[ "$output" =~ "break_label.zig:17:26)" ]]
+}
+
+@test "detects double free after a block with an earlier break than that of a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/earlier_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in earlier_break.main" ]]
+    [[ "$output" =~ "earlier_break.zig:29:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in earlier_break.main" ]]
+    [[ "$output" =~ "earlier_break.zig:28:21)" ]]
+    [[ "$output" =~ "originally allocated in earlier_break.create" ]]
+    [[ "$output" =~ "earlier_break.zig:7:36)" ]]
+    [[ "$output" =~ "called from earlier_break.main" ]]
+    [[ "$output" =~ "earlier_break.zig:17:26)" ]]
+}
+
+@test "detects double free after a loop that a known null continues" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/orelse_continue.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in orelse_continue.main" ]]
+    [[ "$output" =~ "orelse_continue.zig:25:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in orelse_continue.main" ]]
+    [[ "$output" =~ "orelse_continue.zig:24:21)" ]]
+    [[ "$output" =~ "originally allocated in orelse_continue.create" ]]
+    [[ "$output" =~ "orelse_continue.zig:7:36)" ]]
+    [[ "$output" =~ "called from orelse_continue.main" ]]
+    [[ "$output" =~ "orelse_continue.zig:17:26)" ]]
+}
+
+@test "detects double free if only one branch returns for a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/in_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in in_branch.main" ]]
+    [[ "$output" =~ "in_branch.zig:29:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in in_branch.main" ]]
+    [[ "$output" =~ "in_branch.zig:28:21)" ]]
+    [[ "$output" =~ "originally allocated in in_branch.create" ]]
+    [[ "$output" =~ "in_branch.zig:7:36)" ]]
+    [[ "$output" =~ "called from in_branch.main" ]]
+    [[ "$output" =~ "in_branch.zig:17:26)" ]]
+}
+
+@test "detects leak in a list after a loop with orelse break" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/leak.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak.main" ]]
+    [[ "$output" =~ "leak.zig:24:4)" ]]
+    [[ "$output" =~ "allocated in leak.create" ]]
+    [[ "$output" =~ "leak.zig:7:36)" ]]
+    [[ "$output" =~ "called from leak.main" ]]
+    [[ "$output" =~ "leak.zig:16:23)" ]]
+}
+
+@test "detects leak when a known null returns" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/leak_on_return.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak_on_return.main" ]]
+    [[ "$output" =~ "leak_on_return.zig:17:34)" ]]
+    [[ "$output" =~ "allocated in leak_on_return.create" ]]
+    [[ "$output" =~ "leak_on_return.zig:7:36)" ]]
+    [[ "$output" =~ "called from leak_on_return.main" ]]
+    [[ "$output" =~ "leak_on_return.zig:16:26)" ]]
+}
+
+@test "detects double free of an allocation that two nodes of a list hold" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:22:50)" ]]
+    [[ "$output" =~ "'item' previously freed in freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:22:50)" ]]
+    [[ "$output" =~ "originally allocated in freed_twice.create" ]]
+    [[ "$output" =~ "freed_twice.zig:7:36)" ]]
+    [[ "$output" =~ "called from freed_twice.main" ]]
+    [[ "$output" =~ "freed_twice.zig:16:26)" ]]
+}
+
+@test "no error when a known null returns null instead of a struct" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/returned_struct.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a known null returns another large struct" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/returned_large.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a value is searched in a list" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/found.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after a search that returns from an earlier iteration" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/found_freed_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in found_freed_twice.main" ]]
+    [[ "$output" =~ "found_freed_twice.zig:31:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in found_freed_twice.main" ]]
+    [[ "$output" =~ "found_freed_twice.zig:30:21)" ]]
+    [[ "$output" =~ "originally allocated in found_freed_twice.create" ]]
+    [[ "$output" =~ "found_freed_twice.zig:7:36)" ]]
+    [[ "$output" =~ "called from found_freed_twice.main" ]]
+    [[ "$output" =~ "found_freed_twice.zig:25:26)" ]]
+}
+
+@test "detects double free after a known null returns an error that is caught" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/returned_error.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in returned_error.main" ]]
+    [[ "$output" =~ "returned_error.zig:24:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in returned_error.main" ]]
+    [[ "$output" =~ "returned_error.zig:23:21)" ]]
+    [[ "$output" =~ "originally allocated in returned_error.create" ]]
+    [[ "$output" =~ "returned_error.zig:7:36)" ]]
+    [[ "$output" =~ "called from returned_error.main" ]]
+    [[ "$output" =~ "returned_error.zig:21:26)" ]]
+}
+
+@test "detects double free after a known null leaves the outer loop" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/outer_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:26:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:25:21)" ]]
+    [[ "$output" =~ "originally allocated in outer_break.create" ]]
+    [[ "$output" =~ "outer_break.zig:7:36)" ]]
+    [[ "$output" =~ "called from outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:16:26)" ]]
+}
+
+@test "detects double free after a branch jumps out of a block for a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/jump_from_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in jump_from_branch.main" ]]
+    [[ "$output" =~ "jump_from_branch.zig:28:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in jump_from_branch.main" ]]
+    [[ "$output" =~ "jump_from_branch.zig:27:21)" ]]
+    [[ "$output" =~ "originally allocated in jump_from_branch.create" ]]
+    [[ "$output" =~ "jump_from_branch.zig:7:36)" ]]
+    [[ "$output" =~ "called from jump_from_branch.main" ]]
+    [[ "$output" =~ "jump_from_branch.zig:16:26)" ]]
+}
+
+@test "detects double free through the last node of a list" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/last_node.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in last_node.main" ]]
+    [[ "$output" =~ "last_node.zig:21:21)" ]]
+    [[ "$output" =~ "'node.item.?' previously freed in last_node.main" ]]
+    [[ "$output" =~ "last_node.zig:20:21)" ]]
+    [[ "$output" =~ "originally allocated in last_node.create" ]]
+    [[ "$output" =~ "last_node.zig:7:36)" ]]
+    [[ "$output" =~ "called from last_node.main" ]]
+    [[ "$output" =~ "last_node.zig:16:26)" ]]
+}
+
+@test "no error when a loop with orelse break fills a list" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/fill_each.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after an inline function returns for a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/inline_function.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in inline_function.main" ]]
+    [[ "$output" =~ "inline_function.zig:24:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in inline_function.main" ]]
+    [[ "$output" =~ "inline_function.zig:23:21)" ]]
+    [[ "$output" =~ "originally allocated in inline_function.create" ]]
+    [[ "$output" =~ "inline_function.zig:7:36)" ]]
+    [[ "$output" =~ "called from inline_function.main" ]]
+    [[ "$output" =~ "inline_function.zig:21:26)" ]]
+}
+
+@test "detects double free after a break out of a branch with a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/earlier_break_in_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in earlier_break_in_branch.main" ]]
+    [[ "$output" =~ "earlier_break_in_branch.zig:33:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in earlier_break_in_branch.main" ]]
+    [[ "$output" =~ "earlier_break_in_branch.zig:32:21)" ]]
+    [[ "$output" =~ "originally allocated in earlier_break_in_branch.create" ]]
+    [[ "$output" =~ "earlier_break_in_branch.zig:7:36)" ]]
+    [[ "$output" =~ "called from earlier_break_in_branch.main" ]]
+    [[ "$output" =~ "earlier_break_in_branch.zig:17:26)" ]]
+}
+
+@test "no error when try is used on a function that fails for a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/list_exits/try_error.zig"
+    [ "$status" -eq 0 ]
+}
