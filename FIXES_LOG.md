@@ -4,6 +4,24 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Arrays filled by a loop
+
+**Date:** 2026-12-31
+
+- **Reading an array that a loop had filled was reported as a use of undefined memory**, because the state of
+  the loop that never ran was merged into it. Codegen now looks for loops that run at least once and set
+  whole arrays (`FillingLoops`), and `Inst.filling_loop` leaves out the exit before the first run.
+- **The elements of an array share one state, so one write makes all of them defined.** The exit before the first run
+  was what kept errors like a loop over half of an array visible. The proof therefore has to
+  cover every write, and rejects loops that end early, skip code, or can be skipped themselves.
+- **A function can't see whether an argument points to a whole variable** or to a part of one, like `fill(x[0..8])`.
+  Calls now say so (`Inst.passWhole`), and the loop uses the old merge if an argument it fills isn't whole.
+- **A function called in the loop can set one element of a global array.** The old merge is used if a run set
+  something global that was undefined (`undefined_safety.defines_globals`).
+- Tests: `test/integration/filled_arrays.bats`, with 9 correct programs and 27 that have to be reported.
+
+---
+
 ## Fix: Pointers from `orelse continue` with several targets
 
 **Date:** 2026-12-31

@@ -606,7 +606,8 @@ fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
         if (index.toIndex() == null or !holdsPointers(info, base)) continue;
         accesses.append(info.arena, .{ .base = base, .index = index }) catch @panic("out of memory");
     }
-    if (accesses.items.len == 0) return .{};
+    // Without types nothing is known about arrays. Only unit tests have none.
+    if (accesses.items.len == 0 and (info.zcu == null or std.mem.indexOfScalar(Tag, info.tags, .loop) == null)) return .{};
 
     const Constants = struct {
         info: *const FnInfo,
@@ -616,7 +617,8 @@ fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
         }
     };
     const found = counted_loops.find(info.arena, Constants{ .info = info }, info.tags, info.data, info.extra);
-    var result: counted_loops.Result = .{};
+    var result: counted_loops.Result = .{ .filling = if (info.zcu == null) &.{} else FillingLoops.find(info, found) };
+    if (accesses.items.len == 0) return result;
     for (found.loops.items) |counted| {
         const is_used = for (accesses.items) |access| {
             const counter = found.counterOf(info.tags, info.data, access.index) orelse continue; // not a counter
@@ -634,6 +636,313 @@ fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
     }
     return result;
 }
+
+/// Finds the loops that are known to run at least once, and in which every write to an array sets all of it.
+/// The elements of most arrays share one state, so for the others the code after the loop has to
+/// allow that it didn't run.
+const FillingLoops = struct {
+    info: *const FnInfo,
+    found: counted_loops.Result,
+    loops: std.ArrayListUnmanaged(counted_loops.CountedLoop) = .empty,
+    /// The arguments that `isWhole` relies on, as instructions
+    args: *Set,
+
+    const Set = std.AutoHashMapUnmanaged(u32, void);
+
+    fn find(info: *const FnInfo, found: counted_loops.Result) []const counted_loops.CountedLoop {
+        var args: Set = .empty;
+        var self: FillingLoops = .{ .info = info, .found = found, .args = &args };
+        for (found.loops.items) |counted| {
+            if (counted.runs == .constant and exitOf(info, counted) != null and self.goesOverArray(counted)) self.loops.append(info.arena, counted) catch @panic("out of memory");
+        }
+        // A loop can depend on the ones around it and in it
+        var i: usize = 0;
+        while (i < self.loops.items.len) {
+            if (self.fillsArrays(self.loops.items[i])) {
+                i += 1;
+                continue;
+            }
+            _ = self.loops.swapRemove(i);
+            i = 0;
+        }
+        for (self.loops.items) |*counted| {
+            args.clearRetainingCapacity();
+            if (!self.fillsArrays(counted.*)) unreachable; // checked above
+            counted.args = self.argNumbers();
+        }
+        return self.loops.items;
+    }
+
+    /// Whether the counter is the index of an array with as many elements as there are runs. After other loops,
+    /// a variable that is only set in the loop still counts as maybe undefined.
+    fn goesOverArray(self: *const FillingLoops, counted: counted_loops.CountedLoop) bool {
+        const info = self.info;
+        for (info.tags, info.data) |tag, datum| {
+            if (tag != .ptr_elem_ptr) continue;
+            const base, const index = elementAccess(info, tag, datum).?; // it is one
+            const counter = self.found.counterOf(info.tags, info.data, index) orelse continue; // any index
+            if (counter == .run_of and counter.run_of == counted.loop and arrayLength(info, base) == counted.runs.constant) return true;
+        }
+        return false;
+    }
+
+    /// The numbers of the arguments in `args`, e.g. "0, 2".
+    fn argNumbers(self: *const FillingLoops) []const u8 {
+        var list: []const u8 = "";
+        var number: u32 = 0;
+        for (self.info.tags, 0..) |tag, i| {
+            if (tag != .arg) continue;
+            defer number += 1;
+            if (!self.args.contains(@intCast(i))) continue;
+            list = clr_allocator.allocPrint(self.info.arena, "{s}{s}{d}", .{ list, if (list.len == 0) "" else ", ", number }, null);
+        }
+        return list;
+    }
+
+    /// The line that tells a call which of its arguments point to a whole variable. Empty if none do.
+    fn passWholeLine(info: *const FnInfo, datum: Data) []const u8 {
+        if (info.zcu == null) return ""; // unit tests have no types
+        var args: Set = .empty;
+        const self: FillingLoops = .{ .info = info, .found = .{}, .args = &args };
+        var list: []const u8 = "";
+        var number: u32 = 0;
+        const start = datum.pl_op.payload;
+        for (info.extra[start + 1 ..][0..info.extra[start]]) |raw| {
+            const arg: Ref = @enumFromInt(raw);
+            if (arg.toInterned()) |value| if (isZeroSizedType(info.ip, info.ip.typeOf(value))) continue; // isn't passed
+            defer number += 1;
+            if (number >= 32) break; // `Context.max_whole_args`
+            const inst: u32 = @intFromEnum(arg.toIndex() orelse continue); // a constant or a global
+            const child = pointee(info, operandType(info, inst) orelse continue) orelse continue; // no pointer to one thing
+            if (isPlain(info, child)) continue; // holds no array
+            args.clearRetainingCapacity();
+            if (!self.isWhole(arg)) continue;
+            list = clr_allocator.allocPrint(info.arena, "{s}{s}.{{ .arg = {d}, .if_whole = &.{{ {s} }} }}", .{ list, if (list.len == 0) "" else ", ", number, self.argNumbers() }, null);
+        }
+        if (list.len == 0) return "";
+        return clr_allocator.allocPrint(info.arena, "    Inst.passWhole(state, &.{{ {s} }});\n", .{list}, null);
+    }
+
+    /// The `br` that leaves the loop when its condition is false. Null if the exit does something else, e.g. returns.
+    fn exitOf(info: *const FnInfo, counted: counted_loops.CountedLoop) ?u32 {
+        const bodies = extractCondBrBodies(counted.cond_br, info.data, info.extra) orelse return null;
+        if (bodies.@"else".len == 0) return null;
+        const last = bodies.@"else"[bodies.@"else".len - 1];
+        if (info.tags[last] != .br) return null;
+        return if (@intFromEnum(info.data[last].br.block_inst) + 1 == counted.loop) last else null;
+    }
+
+    fn fillsArrays(self: *const FillingLoops, counted: counted_loops.CountedLoop) bool {
+        const info = self.info;
+        const body = extractBlockBody(counted.loop, info.data, info.extra) orelse return false;
+        if (skipsCode(info, body, &.{}) or isSkipped(info, info.extra[info.extra[0] + 1 ..][0..info.extra[info.extra[0]]], counted.loop, &.{})) return false;
+        const inside: NullChecks = .init(info, body);
+        const exit = exitOf(info, counted).?; // checked by `find`
+        var it = inside.all.keyIterator();
+        while (it.next()) |idx| {
+            const datum = info.data[idx.*];
+            switch (info.tags[idx.*]) {
+                .store, .store_safe => if (!self.isWhole(datum.bin_op.lhs)) return false,
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                    if (isDebugCall(info.ip, datum)) continue; // isn't analyzed
+                    const args_start = datum.pl_op.payload;
+                    for (info.extra[args_start + 1 ..][0..info.extra[args_start]]) |arg| {
+                        if (!self.isKept(@enumFromInt(arg))) return false;
+                    }
+                },
+                // After an early end, only some elements are set
+                .br => if (idx.* != exit and !inside.all.contains(@intFromEnum(datum.br.block_inst))) return false,
+                .ret, .ret_safe, .ret_load => return false,
+                // Can write a part of an array
+                .memset, .memset_safe, .memcpy, .memmove, .assembly, .legalize_vec_store_elem => return false,
+                .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release, .atomic_store_seq_cst => return false,
+                .atomic_rmw, .cmpxchg_weak, .cmpxchg_strong => return false,
+                .@"try", .try_cold, .try_ptr, .try_ptr_cold => return false, // their bodies aren't in `all`
+                else => {}, // writes no array
+            }
+        }
+        return true;
+    }
+
+    /// Whether a jump in this body can skip code, e.g. `continue`. CLR forgets the state of such a path,
+    /// unless it leaves a loop. `ending` are the blocks that end where this body does.
+    fn skipsCode(info: *const FnInfo, body: []const u32, ending: []const u32) bool {
+        for (body, 0..) |idx, i| {
+            const outer: []const u32 = if (i + 1 == body.len) ending else &.{};
+            switch (info.tags[idx]) {
+                .br => {
+                    const target: u32 = @intFromEnum(info.data[idx].br.block_inst);
+                    if (std.mem.indexOfScalar(u32, ending, target) != null) continue;
+                    if (target + 1 < info.tags.len and info.tags[target + 1] == .loop) continue; // leaves the loop
+                    return true;
+                },
+                .block, .dbg_inline_block => if (inlinedBody(info, idx)) |inner| {
+                    const with_block = std.mem.concat(info.arena, u32, &.{ outer, &.{idx} }) catch @panic("out of memory");
+                    if (skipsCode(info, inner, with_block)) return true;
+                },
+                // Another run can follow, so nothing ends where the body does
+                .loop => if (extractBlockBody(idx, info.data, info.extra)) |inner| if (skipsCode(info, inner, &.{})) return true,
+                .cond_br => if (extractCondBrBodies(idx, info.data, info.extra)) |bodies| {
+                    if (skipsCode(info, bodies.then, outer) or skipsCode(info, bodies.@"else", outer)) return true;
+                },
+                .switch_br => if (extractSwitchBrBodies(info.arena, info.ip, idx, info.tags, info.data, info.extra)) |bodies| {
+                    for (bodies.cases) |case| if (skipsCode(info, case.body, outer)) return true;
+                    if (skipsCode(info, bodies.else_body, outer)) return true;
+                },
+                .loop_switch_br => return true, // not looked into
+                else => {}, // has no body, or `fillsArrays` rejects it
+            }
+        }
+        return false;
+    }
+
+    /// Whether a jump before the loop can skip it, e.g. in a block that `break` leaves. `around` are the
+    /// blocks around `body`.
+    fn isSkipped(info: *const FnInfo, body: []const u32, loop: u32, around: []const u32) bool {
+        for (body, 0..) |idx, i| {
+            if (idx == loop) return jumpsTo(info, body[0..i], around);
+            const with_block = std.mem.concat(info.arena, u32, &.{ around, &.{idx} }) catch @panic("out of memory");
+            for (bodiesOf(info, idx)) |inner| {
+                if (!NullChecks.init(info, inner).all.contains(loop)) continue;
+                return jumpsTo(info, body[0..i], around) or isSkipped(info, inner, loop, with_block);
+            }
+        }
+        return true; // in a body that isn't looked into, so nothing is known
+    }
+
+    fn jumpsTo(info: *const FnInfo, body: []const u32, targets: []const u32) bool {
+        const inside: NullChecks = .init(info, body);
+        var it = inside.all.keyIterator();
+        while (it.next()) |idx| {
+            if (info.tags[idx.*] != .br) continue;
+            const target: u32 = @intFromEnum(info.data[idx.*].br.block_inst);
+            if (target + 1 < info.tags.len and info.tags[target + 1] == .loop) continue; // CLR keeps the state
+            if (std.mem.indexOfScalar(u32, targets, target) != null) return true;
+        }
+        return false;
+    }
+
+    fn bodiesOf(info: *const FnInfo, idx: u32) []const []const u32 {
+        var bodies: std.ArrayListUnmanaged([]const u32) = .empty;
+        switch (info.tags[idx]) {
+            .block, .dbg_inline_block => if (inlinedBody(info, idx)) |inner| bodies.append(info.arena, inner) catch @panic("out of memory"),
+            .loop => if (extractBlockBody(idx, info.data, info.extra)) |inner| bodies.append(info.arena, inner) catch @panic("out of memory"),
+            .cond_br => if (extractCondBrBodies(idx, info.data, info.extra)) |both| bodies.appendSlice(info.arena, &.{ both.then, both.@"else" }) catch @panic("out of memory"),
+            .switch_br, .loop_switch_br => if (extractSwitchBrBodies(info.arena, info.ip, idx, info.tags, info.data, info.extra)) |all| {
+                for (all.cases) |case| bodies.append(info.arena, case.body) catch @panic("out of memory");
+                bodies.append(info.arena, all.else_body) catch @panic("out of memory");
+            },
+            else => {}, // has none, or `isSkipped` rejects a loop in it
+        }
+        return bodies.items;
+    }
+
+    /// The argument that a constant holds. Zig copies an argument to one before using its fields.
+    fn copiedArg(info: *const FnInfo, load: u32) ?u32 {
+        var variable: u32 = @intFromEnum(info.data[load].ty_op.operand.toIndex() orelse return null);
+        if (info.tags[variable] == .ptr_cast) variable = @intFromEnum(info.data[variable].ty_op.operand.toIndex() orelse return null);
+        if (info.tags[variable] != .alloc) return null;
+        const ref = @as(Air.Inst.Index, @enumFromInt(variable)).toRef();
+        if (counted_loops.isUsedInExtra(info.tags, info.data, info.extra, ref)) return null;
+        var arg: ?u32 = null;
+        for (info.tags, info.data) |tag, datum| {
+            if (!counted_loops.isUsedInData(tag, &datum, ref)) continue;
+            switch (tag) {
+                .load, .dbg_var_ptr => {},
+                .store, .store_safe => {
+                    if (arg != null or datum.bin_op.lhs != ref) return null;
+                    arg = @intFromEnum(datum.bin_op.rhs.toIndex() orelse return null);
+                },
+                .ptr_cast => {
+                    const key = info.ip.indexToKey(datum.ty_op.ty.toIntern());
+                    if (key != .ptr_type or !key.ptr_type.flags.is_const) return null;
+                },
+                else => return null, // can change it
+            }
+        }
+        const found = arg orelse return null;
+        return if (info.tags[found] == .arg) found else null;
+    }
+
+    /// Whether what a pointer refers to is no part of an array, or the loops set every such part.
+    fn isWhole(self: *const FillingLoops, pointer: Ref) bool {
+        const info = self.info;
+        const inst: u32 = @intFromEnum(pointer.toIndex() orelse return false); // can point into a global array
+        const datum = info.data[inst];
+        return switch (info.tags[inst]) {
+            .alloc, .ret_ptr => true,
+            // A pointer to a number can point to one element
+            .arg => blk: {
+                const child = pointee(info, datum.arg.ty.toIntern()) orelse break :blk false; // a slice, or no pointer
+                if (isPlain(info, child)) break :blk false;
+                self.args.put(info.arena, inst, {}) catch @panic("out of memory");
+                break :blk true;
+            },
+            .load => if (copiedArg(info, inst)) |arg| self.isWhole(@as(Air.Inst.Index, @enumFromInt(arg)).toRef()) else false,
+            .struct_field_ptr => self.isWhole(@enumFromInt(info.extra[datum.ty_pl.payload])),
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => self.isWhole(datum.ty_op.operand),
+            .ptr_cast => blk: {
+                const source = datum.ty_op.operand.toIndex() orelse break :blk false; // a constant address
+                const source_type = operandType(info, @intFromEnum(source)) orelse break :blk false; // not known
+                break :blk pointee(info, source_type) != null and
+                    pointee(info, source_type) == pointee(info, datum.ty_op.ty.toIntern()) and self.isWhole(datum.ty_op.operand);
+            },
+            .ptr_elem_ptr => blk: {
+                const base, const index = elementAccess(info, info.tags[inst], datum).?; // it is one
+                const counter = self.found.counterOf(info.tags, info.data, index) orelse break :blk false; // any index
+                if (counter != .run_of) break :blk false;
+                const runs = for (self.loops.items) |counted| {
+                    if (counted.loop == counter.run_of) break counted.runs.constant;
+                } else break :blk false;
+                // `x[i][i]` only sets the diagonal
+                break :blk arrayLength(info, base) == runs and !self.isIndexedBy(base, counter.run_of) and self.isWhole(base);
+            },
+            else => false, // not known
+        };
+    }
+
+    /// Whether the counter of this loop already chose an element on the way to this pointer. Looks through
+    /// the same instructions as `isWhole`.
+    fn isIndexedBy(self: *const FillingLoops, pointer: Ref, loop: u32) bool {
+        const info = self.info;
+        const inst: u32 = @intFromEnum(pointer.toIndex() orelse return false); // a constant has no counter
+        const datum = info.data[inst];
+        return switch (info.tags[inst]) {
+            .struct_field_ptr => self.isIndexedBy(@enumFromInt(info.extra[datum.ty_pl.payload]), loop),
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .ptr_cast => self.isIndexedBy(datum.ty_op.operand, loop),
+            .ptr_elem_ptr => blk: {
+                const base, const index = elementAccess(info, info.tags[inst], datum).?; // it is one
+                const counter = self.found.counterOf(info.tags, info.data, index) orelse break :blk self.isIndexedBy(base, loop); // any index
+                break :blk (counter == .run_of and counter.run_of == loop) or self.isIndexedBy(base, loop);
+            },
+            else => false, // `isWhole` stops here too
+        };
+    }
+
+    /// Whether a function can't write a part of an array through this argument.
+    fn isKept(self: *const FillingLoops, arg: Ref) bool {
+        const info = self.info;
+        const ty = if (arg.toInterned()) |value| info.ip.typeOf(value) else operandType(info, @intFromEnum(arg.toIndex().?)) orelse return false; // not known
+        if (isPlain(info, ty)) return true;
+        const key = info.ip.indexToKey(ty);
+        if (key != .ptr_type) return false; // can hold a pointer
+        if (key.ptr_type.flags.is_const) return elementContent(info.ip, key.ptr_type.child, 0) != .pointers;
+        return key.ptr_type.flags.size == .one and isPlain(info, key.ptr_type.child) and self.isWhole(arg);
+    }
+
+    fn isPlain(info: *const FnInfo, ty: InternPool.Index) bool {
+        return switch (info.ip.indexToKey(ty)) {
+            .int_type, .enum_type => true,
+            .simple_type => |simple| simple != .anyopaque,
+            else => false,
+        };
+    }
+
+    fn pointee(info: *const FnInfo, ty: InternPool.Index) ?InternPool.Index {
+        const key = info.ip.indexToKey(ty);
+        return if (key == .ptr_type and key.ptr_type.flags.size == .one) key.ptr_type.child else null;
+    }
+};
 
 fn isLong(counted: counted_loops.CountedLoop) bool {
     return counted.runs == .constant and counted.runs.constant > counted_loops.max_runs;
@@ -1293,7 +1602,7 @@ pub fn _instLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize, 
                     \\
                 , .{ inst_index, call_parts.called, elements.len, elements.is_sample, element_type, call_parts.args, fqn, inst_index, elements.len }, null);
             }
-            break :blk clr_allocator.allocPrint(info.arena, "    try Inst.call(state, {d}, {s}, {s}, {s}, \"{s}\");\n", .{ inst_index, call_parts.called, call_parts.return_type, call_parts.args, fqn }, null);
+            break :blk clr_allocator.allocPrint(info.arena, "{s}    try Inst.call(state, {d}, {s}, {s}, {s}, \"{s}\");\n", .{ FillingLoops.passWholeLine(info, datum), inst_index, call_parts.called, call_parts.return_type, call_parts.args, fqn }, null);
         },
         .store, .store_safe => blk: {
             // Check if storing a function pointer constant
@@ -6300,6 +6609,10 @@ fn generateLoopCall(info: *const FnInfo, loop_idx: u32, func_index: u32) []const
             , .{ loop_idx, slice, sweptBases(info, loop_idx, .same_length), sweptBases(info, loop_idx, .others), func_index, loop_idx }, null),
         }
     }
+    for (info.counted.filling) |counted| if (counted.loop == loop_idx) return clr_allocator.allocPrint(arena,
+        \\    try Inst.filling_loop(state, {d}, {d}, &.{{ {s} }}, fn_{d}_loop_body_{d});
+        \\
+    , .{ loop_idx, FillingLoops.exitOf(info, counted).?, counted.args, func_index, loop_idx }, null); // checked by `find`
     return clr_allocator.allocPrint(arena,
         \\    try Inst.loop(state, {d}, fn_{d}_loop_body_{d});
         \\

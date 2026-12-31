@@ -1857,6 +1857,24 @@ pub const UndefinedSafety = union(enum) {
         } };
     }
 
+    /// Whether something global that could be undefined before was set.
+    pub fn defines_globals(before: *Refinements, after: *Refinements) bool {
+        const cutoff = before.global_cutoff orelse return false; // the program has no globals
+        for (0..cutoff) |i| {
+            const old = stateOf(before.at(@intCast(i))) orelse continue; // holds no value
+            const new = stateOf(after.at(@intCast(i))) orelse continue; // holds no value
+            if (old != .defined and std.meta.activeTag(old) != std.meta.activeTag(new)) return true;
+        }
+        return false;
+    }
+
+    fn stateOf(ref: *const Refinements.Refinement) ?UndefinedSafety {
+        return switch (ref.*) {
+            .void, .noreturn, .unimplemented => null, // have no state
+            inline else => |data| data.analyte.undefined_safety,
+        };
+    }
+
     /// Initialize undefined state on a refinement created from a `.undefined` type wrapper.
     /// This handles per-field undefined for struct fields like .{ .x = 42, .y = undefined }.
     pub fn init_undefined(refinements: *Refinements, ref: *Refinements.Refinement, meta: Meta) void {

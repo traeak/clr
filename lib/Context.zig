@@ -28,8 +28,18 @@ getFieldId: *const fn (u32, u32) ?u32 = undefined,
 /// Arena for error path names - strings allocated here are freed all at once at end of run
 error_name_arena: std.heap.ArenaAllocator,
 
+/// Which arguments of the running function point to a whole variable, by number. An argument that isn't
+/// in here can point to an element of an array, or to a part of one.
+whole_args: std.StaticBitSet(max_whole_args) = .empty,
+
+/// The same for the next `Inst.call`
+passed_whole: std.StaticBitSet(max_whole_args) = .empty,
+
 /// Stack of active loop frames for tracking nested loop exits
 loop_stack: std.ArrayListUnmanaged(LoopFrame),
+
+/// Arguments after these never count as whole
+pub const max_whole_args = 32;
 
 /// Frame for tracking loop state during fixed-point iteration
 pub const LoopFrame = struct {
@@ -43,6 +53,9 @@ pub const LoopFrame = struct {
     /// Snapshot of refinements before loop for null-case comparison
     /// Used to detect if a region was already freed BEFORE the loop
     pre_loop_refinements: ?*Refinements,
+
+    /// The `br` that ends the loop before another run, while it is known that there is another one
+    impossible_exit: ?usize = null,
 
     pub const BrState = struct {
         results: []Inst,

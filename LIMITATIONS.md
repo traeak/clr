@@ -235,6 +235,42 @@ Known gaps:
 - Atomic operations make every optional pointer that was known to be null unknown, because
   CLR doesn't see which one they write. Unwrapping one of them afterwards is reported.
 
+### Arrays Filled by a Loop
+
+The elements of an array of numbers share one state. After a loop that sets the elements of an undefined
+array, CLR takes the array for defined only if it can prove that the loop sets all of them. Reading the array is
+reported as a use of undefined memory otherwise, also if the code is correct. The proof needs all of this:
+
+- The number of runs is a constant that isn't 0, and the loop counts from 0 in steps of 1, like `for (&array) |*x|` or
+  `for (0..array.len) |i|`. Loops over a slice whose length isn't a constant aren't proven.
+- Every write in the loop goes to a variable that isn't an array, or to an array element with the counter as
+  its index, where the array has as many elements as there are runs. `@memset`, `@memcpy`, atomic
+  operations and assembly in the loop rule it out, and so does `try`.
+- Nothing ends the loop early or skips a part of a run: no `break`, `continue` or `return`.
+- Functions called in the loop only get numbers, pointers to constants without pointers in them, and pointers to
+  single numbers that the loop sets as a whole.
+- If the array comes from an argument, the caller passes a pointer to a whole variable. An array in memory on
+  the heap, in a global, or behind a pointer that the caller keeps in a variable isn't proven.
+
+This is only done for loops that go over an array. A plain variable that is only set in a loop is reported when it is
+used after the loop, also if the loop certainly runs, like `while (i < 10)` from 0.
+
+Setting a single element outside of a loop, like `array[0] = 1;`, makes the whole array count as defined, so later
+uses of the other elements are missed.
+
+### Jumps out of a Block
+
+If a branch leaves a block that isn't a loop, CLR forgets the state of that path. This misses the use of `x`:
+
+```zig
+var x: u8 = undefined;
+blk: {
+    if (condition()) break :blk;
+    x = 1;
+}
+return x;
+```
+
 ### Known Values
 
 CLR knows the value of an integer or boolean in a field of a struct variable, like the position of an

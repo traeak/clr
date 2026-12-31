@@ -472,6 +472,10 @@ pub const Br = struct {
         const allocator = ctx.allocator;
         for (ctx.loop_stack.items) |*frame| {
             if (frame.block_idx == self.block) {
+                if (frame.impossible_exit == index) {
+                    state.branch_returns.?.* = true; // the condition of the loop is a branch
+                    break;
+                }
                 // This br exits a loop - capture current state for merge
                 const cloned_results = allocator.alloc(Inst, state.results.len) catch @panic("OOM");
                 @memcpy(cloned_results, state.results);
@@ -3351,6 +3355,14 @@ pub fn splatForgetValues(refinements: *Refinements) void {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "forget_values")) Analysis.forget_values(refinements);
     }
+}
+
+/// Whether something global was set between these two states of the program.
+pub fn splatDefinesGlobals(before: *Refinements, after: *Refinements) bool {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "defines_globals") and Analysis.defines_globals(before, after)) return true;
+    }
+    return false;
 }
 
 /// Called for each argument of a call whose function isn't analyzed.

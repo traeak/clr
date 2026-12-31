@@ -128,6 +128,11 @@ fn initRemapReturnSlot(state: State, index: usize, args: []const tag.Src, return
 }
 
 pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, args: []const tag.Src, fqn: []const u8) !void {
+    const caller_whole = state.ctx.whole_args;
+    const passed_whole = state.ctx.passed_whole;
+    state.ctx.passed_whole = .empty;
+    defer state.ctx.whole_args = caller_whole;
+
     if (gates.isAllocatorRemap(fqn)) {
         try initRemapReturnSlot(state, index, args, return_type);
     } else {
@@ -180,6 +185,8 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
         state.refinements.counted_runs.deinit(state.refinements.list.allocator);
         state.refinements.counted_runs = caller_runs;
     }
+
+    state.ctx.whole_args = passed_whole;
 
     // Handle indirect calls through function pointers
     if (@TypeOf(called) == IndirectCall) {
@@ -1426,7 +1433,37 @@ pub fn loop(
     comptime index: usize,
     comptime body_fn: fn (State) anyerror!void,
 ) !void {
-    return runLoop(state, index, body_fn, null, false);
+    return runLoop(state, index, body_fn, null, false, null);
+}
+
+/// An argument of a call that points to a whole variable, if these arguments of the caller do.
+pub const WholeArg = struct { arg: usize, if_whole: []const usize = &.{} };
+
+/// Tells the next `call` which of its arguments point to a whole variable. The others can point to an
+/// element, which the called function can't know.
+pub fn passWhole(state: State, comptime args: []const WholeArg) void {
+    inline for (args) |whole| {
+        if (areWhole(state, whole.if_whole)) state.ctx.passed_whole.set(whole.arg);
+    }
+}
+
+fn areWhole(state: State, args: []const usize) bool {
+    for (args) |arg| if (!state.ctx.whole_args.isSet(arg)) return false;
+    return true;
+}
+
+/// Execute a loop that is known to run at least once. `exit` is the `br` that ends it when its condition is
+/// false. Codegen proves that every write to an array in it covers the whole array, because the state of
+/// the elements after one run counts for all of them. For arrays that the function gets as an argument,
+/// that is only true if each of `args` points to a whole variable.
+pub fn filling_loop(
+    state: State,
+    comptime index: usize,
+    comptime exit: usize,
+    comptime args: []const usize,
+    comptime body_fn: fn (State) anyerror!void,
+) !void {
+    return runLoop(state, index, body_fn, null, false, if (areWhole(state, args)) exit else null);
 }
 
 /// Execute a loop that is known to end after `runs` runs, unless something in it leaves the loop.
@@ -1442,7 +1479,7 @@ pub fn counted_loop(
     const is_exact = for (bases) |base| {
         if (hasMergedElements(state, base)) break false;
     } else true;
-    return runLoop(state, index, body_fn, if (is_exact) runs else null, false);
+    return runLoop(state, index, body_fn, if (is_exact) runs else null, false, null);
 }
 
 /// A loop over the elements of a slice. It is a counted loop if the slice has a known length.
@@ -1459,7 +1496,7 @@ pub fn slice_loop(
     // A single run would count as one over all elements if they share an entity
     const runs = if (hasMergedElements(state, slice)) null else runsOver(state, slice);
     if (runs == null or !refersToSample(state, slice) or runs.? < Refinements.sample_len) {
-        return runLoop(state, index, body_fn, runs, false);
+        return runLoop(state, index, body_fn, runs, false, null);
     }
 
     // The last run stands for the rest of the slice. That can only be the rest of another sampled
@@ -1472,7 +1509,7 @@ pub fn slice_loop(
         if (state.results[base].refinement == null) break false; // is only made in the loop
         if (refersToSample(state, base)) break false;
     } else true;
-    return runLoop(state, index, body_fn, if (is_exact) runs else null, is_exact);
+    return runLoop(state, index, body_fn, if (is_exact) runs else null, is_exact, null);
 }
 
 /// A loop with as many runs as the arrays in `same_length` have elements, which are more than CLR
@@ -1491,7 +1528,7 @@ pub fn sampled_loop(
         if (state.results[base].refinement == null) break false; // is only made in the loop
         if (refersToSample(state, base)) break false;
     } else true;
-    return runLoop(state, index, body_fn, if (is_exact) Refinements.sample_len else null, is_exact);
+    return runLoop(state, index, body_fn, if (is_exact) Refinements.sample_len else null, is_exact, null);
 }
 
 /// Whether a loop that indexes these globals with its counter can be run once per element. The lists
@@ -1636,6 +1673,8 @@ fn runLoop(
     comptime body_fn: fn (State) anyerror!void,
     runs: ?usize,
     has_rest_run: bool,
+    /// Isn't taken before the first run
+    exit: ?usize,
 ) !void {
     const ctx = state.ctx;
     const results = state.results;
@@ -1718,6 +1757,8 @@ fn runLoop(
         if (runs != null) try iter_refinements_ptr.counted_runs.append(allocator, .{ .loop = index, .run = if (is_rest) Refinements.rest_run else iteration });
 
         // Execute loop body
+        const frame_index = ctx.loop_stack.items.len - 1; // a nested loop can move the frames
+        ctx.loop_stack.items[frame_index].impossible_exit = if (iteration == 0) exit else null;
         try body_fn(iter_state);
 
         // If body didn't complete (early return/break), exit iteration loop
@@ -1767,6 +1808,17 @@ fn runLoop(
 
         // Record hash and save iteration state
         try seen_hashes.put(hash, iteration);
+
+        // A function that the loop calls can set a part of a global array, which codegen doesn't see
+        if (exit != null and iteration == 0 and tag.splatDefinesGlobals(state.refinements, iter_refinements_ptr)) {
+            const results_before = try allocator.dupe(Inst, results);
+            const refinements_before = try allocator.create(Refinements);
+            refinements_before.* = try state.refinements.clone(allocator);
+            const frame = &ctx.loop_stack.items[frame_index];
+            const states = try frame.br_states.getOrPut(allocator, exit_block_idx);
+            if (!states.found_existing) states.value_ptr.* = .empty;
+            try states.value_ptr.append(allocator, .{ .results = results_before, .refinements = refinements_before });
+        }
 
         // The function can return in every iteration, and the last one may only take the exit.
         // Merging uses only what existed before the function, so GIDs from this iteration don't matter.
@@ -2410,6 +2462,67 @@ fn countedLoopBody(state: State) anyerror!void {
     try Inst.apply(state, 5, .{ .block = .{ .ty = .{ .void = {} } } });
     try Inst.counted_cond_br(state, 6, 1, 5, 2, countedBodyRuns, countedBodyExits);
     try Inst.apply(state, 7, .{ .repeat = .{ .loop_inst = 1 } });
+}
+
+fn fillingLoopBody(state: State) anyerror!void {
+    try Inst.apply(state, 5, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.cond_br(state, 6, fillingBodyRuns, fillingBodyExits);
+    try Inst.apply(state, 7, .{ .repeat = .{ .loop_inst = 1 } });
+}
+
+fn fillingBodyRuns(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = true, .condition_idx = null } });
+    try Inst.apply(state, 4, .{ .store = .{ .ptr = .{ .inst = 2 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .scalar = .{} } } } } });
+    try Inst.apply(state, 3, .{ .br = .{ .block = 5, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+}
+
+fn fillingBodyExits(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = null } });
+    try Inst.apply(state, 8, .{ .br = .{ .block = 0, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+}
+
+test "what a loop sets is only defined after it if it runs at least once" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ true, false }) |runs_once| {
+        var buf: [1024]u8 = undefined;
+        var discarding = std.Io.Writer.Discarding.init(&buf);
+        var ctx = Context.init(allocator, &discarding.writer);
+        defer ctx.deinit();
+        var refinements = Refinements.init(allocator);
+        defer refinements.deinit();
+        const results = try make_results_list(allocator, 9);
+        defer clear_results_list(results, allocator);
+        const state = testState(&ctx, results, &refinements);
+
+        try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+        try Inst.apply(state, 2, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+        try Inst.apply(state, 3, .{ .store = .{ .ptr = .{ .inst = 2 }, .src = .{ .interned = .{ .ip_idx = 2, .ty = .{ .undefined = .{ .to = &.{ .scalar = .{} } } } } } } });
+        if (runs_once) try Inst.filling_loop(state, 1, 8, &.{}, fillingLoopBody) else try Inst.loop(state, 1, fillingLoopBody);
+
+        const loaded = Inst.apply(state, 4, .{ .load = .{ .ptr = .{ .inst = 2 } } });
+        if (runs_once) try loaded else try std.testing.expectError(error.InconsistentBranches, loaded);
+    }
+}
+
+test "a loop only counts as filling an argument that is a whole variable" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const state = testState(&ctx, &.{}, &refinements);
+
+    // `main` has no arguments, so only what it passes itself is whole
+    Inst.passWhole(state, &.{ .{ .arg = 1 }, .{ .arg = 2, .if_whole = &.{0} } });
+    try std.testing.expect(!ctx.passed_whole.isSet(0));
+    try std.testing.expect(ctx.passed_whole.isSet(1));
+    try std.testing.expect(!ctx.passed_whole.isSet(2));
+
+    ctx.whole_args = ctx.passed_whole;
+    try std.testing.expect(areWhole(state, &.{1}));
+    try std.testing.expect(!areWhole(state, &.{ 1, 2 }));
 }
 
 test "a counted loop uses one element per run and exits after the last" {

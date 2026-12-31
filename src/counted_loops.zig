@@ -15,6 +15,8 @@ const Data = Air.Inst.Data;
 pub const max_runs = 16;
 
 pub const CountedLoop = struct {
+    /// Set by `FillingLoops` in codegen.zig: the arguments that have to point to a whole variable
+    args: []const u8 = "",
     loop: u32,
     /// Around the condition and the body. A break from it starts the next run.
     block: u32,
@@ -44,6 +46,8 @@ pub const Result = struct {
     loops: std.ArrayListUnmanaged(CountedLoop) = .empty,
     /// By the index of the load instruction
     counters: std.AutoHashMapUnmanaged(u32, Counter) = .empty,
+    /// Loops with at least one run that set whole arrays, see `FillingLoops` in codegen.zig
+    filling: []const CountedLoop = &.{},
 
     pub fn counterOf(self: *const Result, tags: []const Tag, data: []const Data, index_ref: Ref) ?Counter {
         if (self.counters.count() == 0) return null;
