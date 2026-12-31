@@ -189,6 +189,48 @@ test "a loop isn't counted if the counter is changed somewhere else" {
     try program.expectUncounted();
 }
 
+/// Sets the words that an instruction doesn't use, which hold whatever was in memory before
+fn setUnusedWords(datum: *Data, first: usize, value: Ref) void {
+    const words: *[@sizeOf(Data) / 4]u32 = @ptrCast(@alignCast(datum));
+    @memset(words[first..2], @intFromEnum(value));
+}
+
+test "memory that was never set doesn't count as a use of the counter" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // The name "slot" fills one word. In the next one, only the zero at the end is set.
+    const program: ForLoop = .{};
+    const tags = program.tags ++ [_]Tag{ .dbg_var_val, .unreach, .is_non_null, .alloc };
+    var data = program.data ++ [_]Data{
+        .{ .pl_op = .{ .operand = inst(7), .payload = 23 } },
+        .{ .no_op = {} },
+        .{ .un_op = inst(7) },
+        .{ .ty = no_type },
+    };
+    const extra = program.extra ++ [_]u32{ std.mem.bytesToValue(u32, "slot"), std.mem.bytesToValue(u32, "\x00\x00\x00\x80") };
+    try std.testing.expectEqual(@intFromEnum(inst(0)), extra[24]);
+    const named = counted_loops.find(arena.allocator(), Constants{}, &tags, &data, &extra);
+    try std.testing.expectEqual(1, named.loops.items.len);
+
+    setUnusedWords(&data[16], 0, inst(0));
+    setUnusedWords(&data[17], 1, inst(0));
+    setUnusedWords(&data[18], 1, inst(0));
+    setUnusedWords(&data[13], 1, inst(0)); // repeat
+    const unset = counted_loops.find(arena.allocator(), Constants{}, &tags, &data, &extra);
+    try std.testing.expectEqual(1, unset.loops.items.len);
+
+    // What comes after the name is a use again
+    const used = extra ++ [_]u32{@intFromEnum(inst(0))};
+    const result = counted_loops.find(arena.allocator(), Constants{}, &tags, &data, &used);
+    try std.testing.expectEqual(0, result.loops.items.len);
+
+    // So is the operand of an instruction that uses one word
+    data[17] = .{ .un_op = inst(0) };
+    const operand = counted_loops.find(arena.allocator(), Constants{}, &tags, &data, &extra);
+    try std.testing.expectEqual(0, operand.loops.items.len);
+}
+
 test "a loop isn't counted if the counter is only reset outside of an outer loop" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -115,6 +115,9 @@ prove that a loop has one of these forms, the index stands for every element, so
   Freeing one of them without a loop counts as freeing all, so a leak of the others is
   missed. The same can happen if the slice is only loaded in a loop with a single run.
 - A `while` loop with another start or step is reported as a double free as well.
+- If a function contains inline assembly, its loops can be recognized in one compilation and not in the
+  next. The compiler leaves a few bytes unset after the text of the assembly, and they can look like a
+  use of the loop counter.
 - In a `while` loop, a leak is missed if `continue` skips freeing the element. The same
   happens when a labeled block is left early, with or without a loop.
 

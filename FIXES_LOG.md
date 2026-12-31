@@ -4,6 +4,20 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Loops that were only recognized some of the time
+
+**Date:** 2026-12-30
+
+- **The same program could get a different result from one compilation to the next**, e.g.
+  `error.InconsistentBranches` instead of a double free. To prove that a loop counter isn't changed
+  anywhere else, codegen looks for other uses of it. It also searched memory that the compiler never
+  sets: the rest of the last word of a variable's name, and the unused part of short instructions.
+  If that happened to look like the counter, the loop wasn't counted. The check whether a pointer to
+  the length of a slice is only loaded had the same problem. Both now leave that memory out
+  (`isUsedInExtra` and `isUsedInData` in `src/counted_loops.zig`).
+
+---
+
 ## Fix: Branches that all end
 
 **Date:** 2026-12-30

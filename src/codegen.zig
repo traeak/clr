@@ -1424,13 +1424,10 @@ fn sliceLengthLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize
 
 /// Whether nothing can be written through this pointer, because it is used for loads only.
 fn isOnlyLoaded(info: *const FnInfo, pointer: usize) bool {
-    const raw: u32 = @intFromEnum(@as(Air.Inst.Index, @enumFromInt(pointer)).toRef());
-    // A number that only looks like the reference makes this give up, which is safe
-    if (std.mem.indexOfScalar(u32, info.extra, raw) != null) return false;
+    const ref = @as(Air.Inst.Index, @enumFromInt(pointer)).toRef();
+    if (counted_loops.isUsedInExtra(info.tags, info.data, info.extra, ref)) return false;
     for (info.tags, info.data) |tag, *datum| {
-        if (tag == .load) continue;
-        const words: *const [@sizeOf(Data) / 4]u32 = @ptrCast(@alignCast(datum));
-        if (std.mem.indexOfScalar(u32, words, raw) != null) return false;
+        if (tag != .load and counted_loops.isUsedInData(tag, datum, ref)) return false;
     }
     return true;
 }

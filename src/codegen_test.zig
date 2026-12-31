@@ -1660,6 +1660,34 @@ test "a null check only skips the rest of a block that something breaks from" {
     }
 }
 
+test "a pointer to a length is only loaded, whatever is in memory that was never set" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+
+    const slice = @as(Air.Inst.Index, @enumFromInt(0)).toRef();
+    const pointer = @as(Air.Inst.Index, @enumFromInt(1)).toRef();
+    const tags: []const Tag = &.{ .dbg_stmt, .ptr_slice_len_ptr, .dbg_empty_stmt, .ret_safe };
+    var data = [_]Data{
+        .{ .dbg_stmt = .{ .line = 1, .column = 1 } },
+        .{ .ty_op = .{ .ty = no_type, .operand = slice } },
+        .{ .no_op = {} },
+        .{ .un_op = slice },
+    };
+    const words: *[@sizeOf(Data) / 4]u32 = @ptrCast(@alignCast(&data[2]));
+    @memset(words[0..2], @intFromEnum(pointer));
+    const extra: []const u32 = &.{ 1, 4, 0, 1, 2, 3 };
+    const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, tags, &data, extra, &.{});
+    const loaded = codegen.generateFunction(42, "test.main", &info, 10, "test.zig");
+    try std.testing.expect(std.mem.indexOf(u8, loaded, "forgetSliceLength") == null);
+
+    data[3] = .{ .un_op = pointer };
+    const returned = codegen.generateFunction(42, "test.main", &info, 10, "test.zig");
+    try expectInOrder(returned, &.{"Inst.forgetSliceLength(state, "});
+}
+
 /// Generates `block: { if (c) { <may exit>; break :block; } else <otherwise>; }; dbg; return`
 fn endingBranchLines(arena: std.mem.Allocator, condition: Tag, otherwise: Tag) []const u8 {
     var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;

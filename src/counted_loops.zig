@@ -243,13 +243,10 @@ fn Finder(comptime Constants: type) type {
         /// address is taken.
         fn usesOf(self: *Self, variable: u32) ?Uses {
             const ref = @as(Air.Inst.Index, @enumFromInt(variable)).toRef();
-            const raw: u32 = @intFromEnum(ref);
-            // A number that only looks like the reference makes this give up, which is safe
-            if (std.mem.indexOfScalar(u32, self.extra, raw) != null) return null;
+            if (isUsedInExtra(self.tags, self.data, self.extra, ref)) return null;
             var uses: Uses = .{};
             for (self.tags, self.data, 0..) |tag, *datum, i| {
-                const words: *const [@sizeOf(Data) / 4]u32 = @ptrCast(@alignCast(datum));
-                if (std.mem.indexOfScalar(u32, words, raw) == null) continue;
+                if (!isUsedInData(tag, datum, ref)) continue;
                 const inst: u32 = @intCast(i);
                 switch (tag) {
                     .load => uses.loads.append(self.arena, inst) catch @panic("out of memory"),
@@ -371,6 +368,57 @@ fn Finder(comptime Constants: type) type {
             }
             return count;
         }
+    };
+}
+
+/// Whether `extra` contains a reference to an instruction. A number that only looks like it counts
+/// too, which is safe. The names of variables are left out: what follows the zero at the end of a
+/// name is memory that was never set, so the answer would differ from one compilation to the next.
+pub fn isUsedInExtra(tags: []const Tag, data: []const Data, extra: []const u32, ref: Ref) bool {
+    for (extra, 0..) |word, position| {
+        if (word == @intFromEnum(ref) and !isInName(tags, data, extra, position)) return true;
+    }
+    return false;
+}
+
+fn isInName(tags: []const Tag, data: []const Data, extra: []const u32, position: usize) bool {
+    for (tags, data) |tag, datum| switch (tag) {
+        .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => {
+            const start = datum.pl_op.payload;
+            if (start > position) continue;
+            // A name always ends with a zero
+            const len = std.mem.indexOfScalar(u8, std.mem.sliceAsBytes(extra[start..]), 0).?;
+            if (position <= start + len / 4) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+/// Whether the data of an instruction, without its payload in `extra`, contains a reference to
+/// another one. A number that only looks like it counts too, which is safe.
+pub fn isUsedInData(tag: Tag, datum: *const Data, ref: Ref) bool {
+    const words: *const [@sizeOf(Data) / 4]u32 = @ptrCast(@alignCast(datum));
+    return std.mem.indexOfScalar(u32, words[0..operandWords(tag)], @intFromEnum(ref)) != null;
+}
+
+/// How many words of its data an instruction can use for operands. The others are never set for
+/// some instructions, so they contain whatever was in memory before.
+fn operandWords(tag: Tag) usize {
+    return switch (tag) {
+        // Nothing, a type, a position in the source or the loop to repeat
+        .trap, .breakpoint, .unreach, .dbg_empty_stmt, .dbg_stmt, .ret_addr, .frame_addr => 0,
+        .alloc, .ret_ptr, .c_va_start, .err_return_trace, .repeat => 0,
+        // One operand
+        .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10 => 1,
+        .floor, .ceil, .round, .trunc_float, .neg, .neg_optimized => 1,
+        .is_null, .is_non_null, .is_null_ptr, .is_non_null_ptr => 1,
+        .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => 1,
+        .ret, .ret_safe, .ret_load, .set_err_return_trace, .c_va_end => 1,
+        .is_named_enum_value, .tag_name, .error_name, .cmp_lte_errors_len => 1,
+        // One operand and flags that don't fill the second word
+        .atomic_load, .prefetch, .reduce, .reduce_optimized => 1,
+        else => 2,
     };
 }
 
