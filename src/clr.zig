@@ -75,6 +75,8 @@ pub const FnInfo = struct {
     call_targets: *std.ArrayListUnmanaged(CallTarget) = undefined,
     /// Loops that the runtime runs exactly, and the values of their counters
     counted: counted_loops.Result = .{},
+    /// The blocks that a jump can leave before their end, see `findOpenBlocks` in codegen.zig
+    open_blocks: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Knows the sizes of types. Null in unit tests.
     zcu: ?*const Zcu = null,
     /// Constant slices of globals that the current instruction uses, and whose elements have to be

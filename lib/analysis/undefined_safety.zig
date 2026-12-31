@@ -961,7 +961,8 @@ pub const UndefinedSafety = union(enum) {
                         undef.undefined.name_when_set = name;
                     }
                 }
-                forceNameOnUndefined(refinements, p.info.to, name);
+                // What it points to can be a variable with a name of its own
+                setNameOnUndefined(refinements, p.info.to, name);
             },
             .optional => |o| forceNameOnUndefined(refinements, o.to, name),
             .errorunion => |e| forceNameOnUndefined(refinements, e.to, name),

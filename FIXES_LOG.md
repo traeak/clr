@@ -4,6 +4,24 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Jumps out of a block
+
+**Date:** 2026-12-31
+
+- **CLR forgot the state of a path that left a block early**, e.g. with `if (c) break :blk;` or `continue`. The code that
+  the jump skips was analyzed as if every path ran it, so undefined variables and leaks after it were missed.
+- `findOpenBlocks` in codegen finds the blocks that a jump can leave while there is code left in them.
+  `Inst.open_block` saves the state before such a block, every path to its end is collected (`Inst.collectJump`), and
+  `Inst.close_block` merges them into the saved state. Loops already did the same for the paths that leave them.
+- A path that jumps to the end of such a block now counts as ended for the branches around it, in codegen
+  (`NullChecks.isReached`, `NullChecks.jumpsOut`) and in lib/. If no path reaches the end, what follows is skipped.
+- This also removes a false double free: a block that frees something and returns, unless a path breaks out of it first.
+- The message for an undefined array now names the array. In a loop like `for (&x) |*w|` it could say `w`, because
+  the name of a pointer replaced the name of what it points to.
+- Tests: `test/integration/block_jumps.bats`.
+
+---
+
 ## Fix: Arrays filled by a loop
 
 **Date:** 2026-12-31

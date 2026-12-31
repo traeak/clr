@@ -178,6 +178,14 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
         state.ctx.loop_stack = caller_loops;
     }
 
+    const caller_blocks = state.ctx.block_stack;
+    state.ctx.block_stack = .empty;
+    defer {
+        for (state.ctx.block_stack.items) |*frame| frame.deinit(state.ctx.allocator);
+        state.ctx.block_stack.deinit(state.ctx.allocator);
+        state.ctx.block_stack = caller_blocks;
+    }
+
     // The same goes for the current runs of counted loops
     const caller_runs = state.refinements.counted_runs;
     state.refinements.counted_runs = .empty;
@@ -497,6 +505,69 @@ pub fn endPath(state: State, end: PathEnd) void {
     if (end == .left) state.branch_returns.?.* = true;
 }
 
+/// Start a block that a jump can leave before its end, e.g. with `break :blk` or `continue`. The code that the
+/// jump skips only runs on the other paths, so every path keeps its own state until `close_block`.
+pub fn open_block(state: State, block: usize) !void {
+    const allocator = state.ctx.allocator;
+    const refinements = try allocator.create(Refinements);
+    refinements.* = try state.refinements.clone(allocator);
+    try state.ctx.block_stack.append(allocator, .{
+        .block = block,
+        .results = try allocator.dupe(Inst, state.results),
+        .refinements = refinements,
+    });
+}
+
+/// Keep the state of a path that jumps to the end of an open block. Does nothing for other blocks.
+pub fn collectJump(state: State, block: usize) !void {
+    const ctx = state.ctx;
+    const frame = for (ctx.block_stack.items) |*frame| {
+        if (frame.block == block) break frame;
+    } else return; // nothing is skipped, or the block belongs to a loop
+    const refinements = try ctx.allocator.create(Refinements);
+    refinements.* = try state.refinements.clone(ctx.allocator);
+    try frame.ends.append(ctx.allocator, .{ .results = try ctx.allocator.dupe(Inst, state.results), .refinements = refinements });
+    if (frame.meta == null) frame.meta = ctx.meta;
+    // The branch doesn't go on after the ones around it
+    if (state.branch_returns) |returns| returns.* = true;
+}
+
+/// Merge the paths that reached the end of the block. False if none did, so the code after it isn't reached.
+pub fn close_block(state: State, block: usize) !bool {
+    const ctx = state.ctx;
+    var frame = ctx.block_stack.pop().?;
+    defer frame.deinit(ctx.allocator);
+    std.debug.assert(frame.block == block); // blocks are nested
+    if (frame.ends.items.len == 0) return false;
+
+    // The paths are changes to the state before the block, so go back to it
+    @memcpy(state.results, frame.results);
+    state.refinements.deinit();
+    state.refinements.* = frame.refinements.?.*;
+    ctx.allocator.destroy(frame.refinements.?);
+    frame.refinements = null;
+    if (state.branch_returns) |returns| returns.* = false;
+
+    var states: std.ArrayListUnmanaged(State) = .empty;
+    defer states.deinit(ctx.allocator);
+    // Messages name the first path, so begin with the one that ran the whole block
+    var i = frame.ends.items.len;
+    while (i > 0) {
+        i -= 1;
+        try states.append(ctx.allocator, .{
+            .ctx = ctx,
+            .results = frame.ends.items[i].results,
+            .refinements = frame.ends.items[i].refinements,
+            .return_gid = state.return_gid,
+        });
+    }
+    const meta = ctx.meta;
+    defer ctx.meta = meta;
+    ctx.meta = frame.meta.?; // set with the first end
+    try tag.splatMerge(.cond_br, state.results, ctx, state.refinements, states.items, null, @intCast(state.refinements.list.items.len), state.copied_gids);
+    return true;
+}
+
 /// The check for another run in a `slice_loop`.
 pub fn slice_cond_br(
     state: State,
@@ -522,7 +593,12 @@ pub fn counted_cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
-    if (!state.refinements.isCounted(loop_index)) return cond_br(state, index, true_fn, false_fn);
+    if (!state.refinements.isCounted(loop_index)) {
+        try open_block(state, block_index);
+        try cond_br(state, index, true_fn, false_fn);
+        if (!try close_block(state, block_index)) endPath(state, .left);
+        return;
+    }
     const run = state.refinements.currentRun(loop_index);
     if (run != Refinements.rest_run and run >= runs) {
         _ = try runCondBr(state, index, true_fn, false_fn, false, false, null);
@@ -2523,6 +2599,60 @@ test "a loop only counts as filling an argument that is a whole variable" {
     ctx.whole_args = ctx.passed_whole;
     try std.testing.expect(areWhole(state, &.{1}));
     try std.testing.expect(!areWhole(state, &.{ 1, 2 }));
+}
+
+fn jumpsEarly(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = true, .condition_idx = null } });
+    // An entity of its own, which gets the same number as one that the other path makes
+    try Inst.apply(state, 4, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 5, .{ .br = .{ .block = 1, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+}
+
+fn goesOn(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = null } });
+}
+
+test "a path that jumps to the end of a block keeps its own state" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 9);
+    defer clear_results_list(results, allocator);
+    const state = testState(&ctx, results, &refinements);
+
+    try Inst.apply(state, 2, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 3, .{ .store = .{ .ptr = .{ .inst = 2 }, .src = .{ .interned = .{ .ip_idx = 2, .ty = .{ .undefined = .{ .to = &.{ .scalar = .{} } } } } } } });
+    try Inst.apply(state, 1, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.open_block(state, 1);
+    try Inst.cond_br(state, 6, jumpsEarly, goesOn);
+    // Only runs on the path that didn't jump
+    try Inst.apply(state, 4, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 7, .{ .store = .{ .ptr = .{ .inst = 2 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .scalar = .{} } } } } });
+    try Inst.apply(state, 8, .{ .br = .{ .block = 1, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+    try std.testing.expect(try Inst.close_block(state, 1));
+
+    try std.testing.expectEqual(0, ctx.block_stack.items.len);
+    try std.testing.expectError(error.InconsistentBranches, Inst.apply(state, 4, .{ .load = .{ .ptr = .{ .inst = 2 } } }));
+}
+
+test "the code after a block isn't reached if no path ends the block" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const results = try make_results_list(allocator, 2);
+    defer clear_results_list(results, allocator);
+    const state = testState(&ctx, results, &refinements);
+    try Inst.apply(state, 1, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.open_block(state, 1);
+    try std.testing.expect(!try Inst.close_block(state, 1));
 }
 
 test "a counted loop uses one element per run and exits after the last" {

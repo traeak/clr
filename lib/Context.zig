@@ -38,6 +38,35 @@ passed_whole: std.StaticBitSet(max_whole_args) = .empty,
 /// Stack of active loop frames for tracking nested loop exits
 loop_stack: std.ArrayListUnmanaged(LoopFrame),
 
+/// The blocks that are running and that a jump can leave early, innermost last. Like `loop_stack`, it is only
+/// about the running function.
+block_stack: std.ArrayListUnmanaged(BlockFrame) = .empty,
+
+/// Collects the state of every path that ends a block, see `Inst.open_block`.
+pub const BlockFrame = struct {
+    block: usize,
+    /// The state before the block
+    results: []Inst,
+    refinements: ?*Refinements,
+    ends: std.ArrayListUnmanaged(LoopFrame.BrState) = .empty,
+    /// Where the first path ended
+    meta: ?core.Meta = null,
+
+    pub fn deinit(self: *BlockFrame, allocator: std.mem.Allocator) void {
+        allocator.free(self.results);
+        if (self.refinements) |refinements| {
+            refinements.deinit();
+            allocator.destroy(refinements);
+        }
+        for (self.ends.items) |end| {
+            allocator.free(end.results);
+            end.refinements.deinit();
+            allocator.destroy(end.refinements);
+        }
+        self.ends.deinit(allocator);
+    }
+};
+
 /// Arguments after these never count as whole
 pub const max_whole_args = 32;
 
@@ -133,6 +162,8 @@ pub fn deinit(self: *Context) void {
         frame.deinit(self.allocator);
     }
     self.loop_stack.deinit(self.allocator);
+    for (self.block_stack.items) |*frame| frame.deinit(self.allocator);
+    self.block_stack.deinit(self.allocator);
 }
 
 /// Build a full access path name for an instruction by walking the tag chain.

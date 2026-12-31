@@ -506,6 +506,7 @@ pub const Br = struct {
         }
 
         try splat(.br, state, index, self);
+        try Inst.collectJump(state, self.block);
     }
 
     /// Copy analysis state (memory_safety, undefined) from source entity to destination.

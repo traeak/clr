@@ -637,6 +637,40 @@ fn findCountedLoops(info: *const FnInfo) counted_loops.Result {
     return result;
 }
 
+/// Finds the blocks that a jump can leave while there is still code in them to run. `ending` are the blocks that
+/// end where `body` does. Loops collect the paths that leave them or end a counted run themselves.
+fn findOpenBlocks(info: *FnInfo, body: []const u32, ending: []const u32) void {
+    for (body, 0..) |idx, i| {
+        const outer: []const u32 = if (i + 1 == body.len) ending else &.{};
+        switch (info.tags[idx]) {
+            .br => {
+                const target: u32 = @intFromEnum(info.data[idx].br.block_inst);
+                if (std.mem.indexOfScalar(u32, ending, target) != null) continue; // skips nothing
+                if (target + 1 < info.tags.len and info.tags[target + 1] == .loop) continue;
+                const ends_run = for (info.counted.loops.items) |counted| {
+                    if (counted.block == target) break true;
+                } else false;
+                if (!ends_run) info.open_blocks.put(info.arena, target, {}) catch @panic("out of memory");
+            },
+            .block, .dbg_inline_block => if (inlinedBody(info, idx)) |inner| {
+                const with_block = std.mem.concat(info.arena, u32, &.{ outer, &.{idx} }) catch @panic("out of memory");
+                findOpenBlocks(info, inner, with_block);
+            },
+            .loop => if (extractBlockBody(idx, info.data, info.extra)) |inner| findOpenBlocks(info, inner, &.{}),
+            .cond_br => if (extractCondBrBodies(idx, info.data, info.extra)) |bodies| {
+                findOpenBlocks(info, bodies.then, outer);
+                findOpenBlocks(info, bodies.@"else", outer);
+            },
+            .switch_br, .loop_switch_br => if (extractSwitchBrBodies(info.arena, info.ip, idx, info.tags, info.data, info.extra)) |bodies| {
+                const after = if (info.tags[idx] == .switch_br) outer else &.{}; // another case can follow
+                for (bodies.cases) |case| findOpenBlocks(info, case.body, after);
+                findOpenBlocks(info, bodies.else_body, after);
+            },
+            else => {}, // has no body, or one that always returns
+        }
+    }
+}
+
 /// Finds the loops that are known to run at least once, and in which every write to an array sets all of it.
 /// The elements of most arrays share one state, so for the others the code after the loop has to
 /// allow that it didn't run.
@@ -5172,6 +5206,10 @@ pub fn generateFunction(func_index: u32, fqn: []const u8, fn_info: *const FnInfo
     if (fn_info.tags.len == 0) @panic("function with no instructions encountered");
     var with_loops = fn_info.*;
     with_loops.counted = findCountedLoops(fn_info);
+    if (fn_info.zcu != null) { // unit tests have no complete bodies
+        const main_index = fn_info.extra[0];
+        findOpenBlocks(&with_loops, fn_info.extra[main_index + 1 ..][0..fn_info.extra[main_index]], &.{});
+    }
     const info: *const FnInfo = &with_loops;
 
     // Count args and build parameter list (only for full functions)
@@ -5585,6 +5623,7 @@ const NullChecks = struct {
 
     /// Whether something that isn't skipped jumps to the end of the block.
     fn isReached(self: *const NullChecks, block: u32, skipped: *const Set) bool {
+        if (self.info.open_blocks.contains(block)) return true; // `Inst.close_block` finds out
         var it = self.all.keyIterator();
         while (it.next()) |idx| {
             if (self.info.tags[idx.*] == .br and self.target(idx.*) == block and !skipped.contains(idx.*)) return true;
@@ -5600,6 +5639,7 @@ const NullChecks = struct {
             if (self.info.tags[idx.*] != .br or skipped.contains(idx.*)) continue;
             const block = self.target(idx.*);
             if (self.all.contains(block) or self.info.tags[block + 1] == .loop) continue;
+            if (self.info.open_blocks.contains(block)) continue; // same
             const ends_run = for (self.info.counted.loops.items) |counted| {
                 if (counted.block == block) break true;
             } else false;
@@ -6278,6 +6318,24 @@ fn generateOneFunction(
             },
         };
     }
+    var closes: std.AutoHashMapUnmanaged(u32, []const u8) = .empty; // what follows an open block
+    var it = info.open_blocks.keyIterator();
+    while (it.next()) |block| {
+        if (!null_checks.all.contains(block.*)) continue; // in another generated function
+        const is_inlined = null_checks.parents.contains(block.*) or std.mem.indexOfScalar(u32, null_checks.body, block.*) != null;
+        if (!is_inlined) continue; // same
+        var skipped: NullChecks.Set = .empty;
+        const skip = null_checks.skipRest(block.*, &skipped, &.{});
+        switch (skip) {
+            .nothing => {},
+            .rest_of_block => |outer| labels.put(info.arena, outer, {}) catch @panic("out of memory"),
+            .rest_of_function => if (item == .full) {
+                label_function = true;
+            },
+        }
+        const close = clr_allocator.allocPrint(info.arena, "    if (!try Inst.close_block(state, {d})) {s};\n", .{ block.*, skipStatement(info.arena, skip, ".left", item.isSub()) }, null);
+        closes.put(info.arena, block.*, close) catch @panic("out of memory");
+    }
     var open_labels: std.ArrayListUnmanaged(u32) = .empty;
     if (label_function) {
         const line = "    end: {\n";
@@ -6297,6 +6355,9 @@ fn generateOneFunction(
             const end = "    }\n";
             lines.append(info.arena, end) catch @panic("out of memory");
             total_len += end.len;
+            const close = closes.get(label) orelse continue; // no jump leaves it early
+            lines.append(info.arena, close) catch @panic("out of memory");
+            total_len += close.len;
         };
         var line: []const u8 = undefined;
         if (info.merged_slices) |merged| merged.clearRetainingCapacity();
@@ -6368,14 +6429,22 @@ fn generateOneFunction(
         lines.append(info.arena, line) catch @panic("out of memory");
         total_len += line.len;
 
-        if (labels.contains(instr.idx)) {
+        const is_open = closes.contains(instr.idx);
+        if (labels.contains(instr.idx) or is_open) {
             open_labels.append(info.arena, instr.idx) catch @panic("out of memory");
-            const start = clr_allocator.allocPrint(info.arena, "    end_{d}: {{\n", .{instr.idx}, null);
+            const open = if (is_open) clr_allocator.allocPrint(info.arena, "    try Inst.open_block(state, {d});\n", .{instr.idx}, null) else "";
+            const label = if (labels.contains(instr.idx)) clr_allocator.allocPrint(info.arena, "end_{d}: ", .{instr.idx}, null) else "";
+            const start = clr_allocator.allocPrint(info.arena, "{s}    {s}{{\n", .{ open, label }, null);
             lines.append(info.arena, start) catch @panic("out of memory");
             total_len += start.len;
         }
     }
-    for (0..open_labels.items.len + @intFromBool(label_function)) |_| {
+    while (open_labels.pop()) |label| {
+        const end = clr_allocator.allocPrint(info.arena, "    }}\n{s}", .{closes.get(label) orelse ""}, null);
+        lines.append(info.arena, end) catch @panic("out of memory");
+        total_len += end.len;
+    }
+    if (label_function) {
         const end = "    }\n";
         lines.append(info.arena, end) catch @panic("out of memory");
         total_len += end.len;

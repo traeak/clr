@@ -223,8 +223,6 @@ Known gaps:
 - `try` with a function that always fails is reported as an unwrap of an error.
 - A function that stores a new allocation in a global and also returns it gives a false leak, unless its
   only return is in a branch.
-- If a branch can break out of a block that otherwise frees something and returns, freeing it after
-  the block is reported as a double free.
 - Unwrapping a known null isn't reported if the code only uses a part of the value, like
   `last.next.?.value`.
 - If another thread, or a C function that wasn't passed a pointer to it, sets a null
@@ -257,19 +255,6 @@ used after the loop, also if the loop certainly runs, like `while (i < 10)` from
 
 Setting a single element outside of a loop, like `array[0] = 1;`, makes the whole array count as defined, so later
 uses of the other elements are missed.
-
-### Jumps out of a Block
-
-If a branch leaves a block that isn't a loop, CLR forgets the state of that path. This misses the use of `x`:
-
-```zig
-var x: u8 = undefined;
-blk: {
-    if (condition()) break :blk;
-    x = 1;
-}
-return x;
-```
 
 ### Known Values
 

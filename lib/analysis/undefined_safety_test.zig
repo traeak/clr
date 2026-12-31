@@ -1656,3 +1656,28 @@ test "init_global gives the target of an undefined pointer a state" {
 
     try std.testing.expectEqual(.undefined, std.meta.activeTag(refinements.at(target_gid).scalar.analyte.undefined_safety.?));
 }
+
+fn otherName(_: u32) []const u8 {
+    return "element";
+}
+
+test "the name of a pointer doesn't replace that of the variable it points to" {
+    const allocator = std.testing.allocator;
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    ctx.getName = &otherName;
+    const results = try Inst.make_results_list(allocator, 3);
+    defer Inst.clear_results_list(results, allocator);
+    const state = testState(&ctx, results, &refinements);
+
+    for ([_]?[]const u8{ "array", null }) |name| {
+        const target = try refinements.appendEntity(.{ .scalar = .{} });
+        refinements.at(target).scalar.analyte.undefined_safety = .{ .undefined = .{ .meta = ctx.meta, .name_when_set = name } };
+        results[1].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+        refinements.at(results[1].refinement.?).pointer.analyte.undefined_safety = .{ .defined = {} };
+        try Inst.apply(state, 2, .{ .dbg_var_val = .{ .ptr = 1, .name_id = 1 } });
+        // Memory without a name of its own, e.g. on the heap, is called like the pointer
+        try std.testing.expectEqualStrings(name orelse "element", refinements.at(target).scalar.analyte.undefined_safety.?.undefined.name_when_set.?);
+    }
+}
