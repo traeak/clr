@@ -1953,3 +1953,14 @@ load test_helper
     run compile_and_run "$TEST_CASES/array_elements/global_parts/print_to_buffer.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "detects double free after skipping null elements of a slice with a runtime length" {
+    run compile_and_run "$TEST_CASES/array_elements/continue_double_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in continue_double_free.main" ]]
+    [[ "$output" =~ "continue_double_free.zig:16:25)" ]]
+    [[ "$output" =~ "'pointer' previously freed in continue_double_free.main" ]]
+    [[ "$output" =~ "continue_double_free.zig:15:25)" ]]
+    [[ "$output" =~ "originally allocated in continue_double_free.main" ]]
+    [[ "$output" =~ "continue_double_free.zig:5:34)" ]]
+}

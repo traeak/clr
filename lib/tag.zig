@@ -4385,6 +4385,15 @@ fn mergeCandidates(
         }
     }
 
+    // On a path that leaves the block, its result still is the pointer that nothing was assigned to
+    var assigned: usize = 0;
+    for (members.items) |member| {
+        if (isUnassignedTarget(refinements, member.to)) continue;
+        members.items[assigned] = member;
+        assigned += 1;
+    }
+    if (assigned > 0) members.shrinkRetainingCapacity(assigned);
+
     // Reacquire: the copies above may have reallocated the table.
     const slot = refinements.at(orig_gid);
     const analyte = switch (slot.*) {
@@ -6688,6 +6697,41 @@ test "cond_br merge keeps the pointer from one branch beside the union from the 
     };
     try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
     try expectUnionTargets(&refinements, slot_gid, targets[0..3]);
+}
+
+test "cond_br merge drops the target of a pointer that nothing was assigned to" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var targets: [2]Gid = undefined;
+    for (&targets) |*target| target.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .interned = ctx.meta } } } });
+    const unassigned = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .placeholder = {} } } } });
+    // The result of a block, which one branch leaves without a value
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = unassigned } } });
+
+    var a_refinements = try refinements.clone(allocator);
+    defer a_refinements.deinit();
+    var b_refinements = try refinements.clone(allocator);
+    defer b_refinements.deinit();
+    retargetPointerSlot(&a_refinements, slot_gid, try a_refinements.appendEntity(.{ .pointer_union = .{
+        .members = try allocator.dupe(Refinement.PointerInfo, &.{ .{ .to = targets[0] }, .{ .to = targets[1] } }),
+    } }));
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var a_results = results;
+    var b_results = results;
+    const branches = [_]State{
+        testState(&ctx, &a_results, &a_refinements),
+        testState(&ctx, &b_results, &b_refinements),
+    };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+    try expectUnionTargets(&refinements, slot_gid, &targets);
 }
 
 test "cond_br merge applies a branch assignment to a slot that already held a union" {

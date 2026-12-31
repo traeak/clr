@@ -4,6 +4,20 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Pointers from `orelse continue` with several targets
+
+**Date:** 2026-12-31
+
+- **`error.InvalidReallocInput` stopped the analyzer** when a pointer from `maybe_pointer orelse continue` was freed and
+  could point to several allocations, e.g. in a loop over a slice whose length isn't known. The path that continues
+  leaves the block without a value, and the merge took the block's unset target for one more candidate.
+  `mergeCandidates` now leaves out targets that nothing was assigned to, like `addPointerCandidates` does.
+  (`test/cases/array_elements/continue_double_free.zig`)
+- "splitScalar traversal cleans nullable pointer groups" still fails: it now gets the false double free that
+  `LIMITATIONS.md` describes for slices with a runtime length.
+
+---
+
 ## Fix: Iterators that keep their position in a field
 
 **Date:** 2026-12-31
