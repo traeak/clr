@@ -104,6 +104,8 @@ pub const Refinement = union(enum) {
         /// For a slice or a pointer to an array: the number of elements, or null if it's unknown.
         /// `to` can have more elements than this, but the first one is always the same.
         len: ?usize = null,
+        /// On some path, `to` was freed while this pointer referred to it. Set by memory_safety.
+        dangling: bool = false,
     };
 
     pub const Pointer = struct {
@@ -1893,7 +1895,7 @@ fn hashRefinement(ref: Refinement) u64 {
         .pointer => |p| {
             hashAnalyte(p.analyte, &hasher);
             if (p.info.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
-            hasher.update(&.{@intFromBool(p.info.empty)});
+            hasher.update(&.{ @intFromBool(p.info.empty), @intFromBool(p.info.dangling) });
             hashLength(p.info.len, &hasher);
         },
         .pointer_union => |p| {

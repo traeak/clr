@@ -94,8 +94,11 @@ load test_helper
 @test "detects a pointer that only the path that jumps frees" {
     run compile_and_run "$TEST_CASES/block_jumps/freed_by_jump.zig"
     [ "$status" -ne 0 ]
-    [[ "$output" =~ "memory leak" ]]
-    [[ "$output" =~ "in freed_by_jump.main" ]]
+    [[ "$output" =~ "use after free in freed_by_jump.main" ]]
+    [[ "$output" =~ "freed_by_jump.zig:18:" ]]
+    [[ "$output" =~ "freed in freed_by_jump.main" ]]
+    [[ "$output" =~ "freed_by_jump.zig:13:" ]]
+    [[ "$output" =~ "allocated in freed_by_jump.main" ]]
     [[ "$output" =~ "freed_by_jump.zig:9:" ]]
 }
 

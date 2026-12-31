@@ -256,6 +256,13 @@ used after the loop, also if the loop certainly runs, like `while (i < 10)` from
 Setting a single element outside of a loop, like `array[0] = 1;`, makes the whole array count as defined, so later
 uses of the other elements are missed.
 
+### Memory that Only Some Paths Free
+
+If one branch frees something, using or freeing it later is reported. CLR doesn't connect conditions, so correct code
+like `if (c) destroy(p); if (!c) destroy(p);` is reported too. If a function frees an argument only on a path that returns early,
+its caller isn't told, and a later use or free is missed. Writing through a pointer to freed memory is never reported.
+Entries of a HashMap are left out, because CLR doesn't track which entry a loop is at.
+
 ### Known Values
 
 CLR knows the value of an integer or boolean in a field of a struct variable, like the position of an

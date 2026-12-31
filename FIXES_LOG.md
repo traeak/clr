@@ -4,6 +4,21 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Memory that only some paths free
+
+**Date:** 2026-12-31
+
+- **A double free after `if (c) destroy(p);` was missed, and a use of `p` was reported as a leak**, because the merge takes
+  memory for allocated if one path didn't free it.
+- A pointer now remembers if a path freed what it refers to while it still did (`PointerInfo.dangling`), and the
+  allocation remembers where (`Allocated.partly_freed`). It has to be the pointer: a path that frees often gives it a new
+  value, like a list that grows, and using it then is correct.
+- Not for entries of a HashMap: a loop over the map frees one entry per run, and the next run has another one.
+- Early returns don't set it. A function that frees its argument and returns usually tells its caller, e.g. with an error.
+- Tests: `test/integration/partly_freed.bats`.
+
+---
+
 ## Fix: Jumps out of a block
 
 **Date:** 2026-12-31

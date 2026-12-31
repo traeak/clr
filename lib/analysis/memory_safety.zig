@@ -35,6 +35,9 @@ pub const Allocated = struct {
     trace: Context.Trace,
     root_gid: ?Gid, // null = root, else parent container gid
     freed: ?Free = null, // null = still allocated, has value = freed
+    /// Where some path freed it, if others didn't. Only matters for pointers with `info.dangling`: the others
+    /// got another value on that path, e.g. a larger allocation or null.
+    partly_freed: ?Free = null,
 
     allocator_gid: Gid, // GID of the allocator used for this allocation (for mismatch detection)
     type_id: u32, // Type ID for error messages (from allocator refinement's type_id)
@@ -394,9 +397,19 @@ pub const MemorySafety = union(enum) {
         switch (container_ms) {
             .stack => paintSpatialMemory(refinements, ptr.info.to, .{ .stack = .{ .trace = state.ctx.captureTrace(), .root_gid = null } }),
             .interned => |g| paintSpatialMemory(refinements, ptr.info.to, .{ .interned = g }),
-            .allocated => {
+            .allocated => |a| {
                 // For allocated containers, fields are part of the allocation
                 // Leave unset - the allocation tracking handles this
+                if (!base_ref.pointer.info.dangling) return;
+                ptr.info.dangling = true;
+                const field_ref = refinements.at(ptr.info.to);
+                switch (field_ref.*) {
+                    .void, .noreturn, .unimplemented => return, // has no state
+                    else => {},
+                }
+                if (getAnalytePtr(field_ref).memory_safety) |*field_ms| {
+                    if (field_ms.* == .allocated) field_ms.allocated.partly_freed = a.partly_freed;
+                }
             },
             .error_stub => {},
             .placeholder => {}, // Already panicked above
@@ -1274,6 +1287,18 @@ pub const MemorySafety = union(enum) {
         return false;
     }
 
+    /// True if an entry of a HashMap holds `gid`. A loop over the map frees one entry per run, but which one isn't
+    /// tracked, so a path that frees an entry says nothing about the entry of the next run.
+    fn heldByHashMap(branch: State, gid: Gid) bool {
+        var visited = std.AutoHashMap(Gid, void).init(branch.ctx.allocator);
+        defer visited.deinit();
+        for (branch.refinements.list.items, 0..) |ref, map_gid| {
+            if (ref != .hashmap) continue;
+            if (reachesGid(branch.refinements, @intCast(map_gid), gid, &visited)) return true;
+        }
+        return false;
+    }
+
     fn reachesGid(refinements: *Refinements, from: Gid, target: Gid, visited: *std.AutoHashMap(Gid, void)) bool {
         if (from == target) return true;
         const entry = visited.getOrPut(from) catch @panic("out of memory");
@@ -2119,7 +2144,7 @@ pub const MemorySafety = union(enum) {
         // Only check use-after-free for heap allocations
         if (ms != .allocated) return;
 
-        if (ms.allocated.freed) |free_site| {
+        if (freeSite(ptr_refinement.pointer.info, ms.allocated)) |free_site| {
             return reportUseAfterFree(ctx, ms.allocated, free_site);
         }
 
@@ -2135,7 +2160,7 @@ pub const MemorySafety = union(enum) {
         const pointee = refinements.at(info.to);
         const ms = getAnalytePtr(pointee).memory_safety orelse return;
         if (ms != .allocated) return;
-        if (ms.allocated.freed) |free_site| return reportUseAfterFree(ctx, ms.allocated, free_site);
+        if (freeSite(info, ms.allocated)) |free_site| return reportUseAfterFree(ctx, ms.allocated, free_site);
         const alloc_ref = refinements.at(ms.allocated.allocator_gid).allocator;
         if (alloc_ref.deinit) |deinit_meta| return reportUseAfterArenaDeinit(ctx, ms.allocated, deinit_meta);
     }
@@ -2177,7 +2202,7 @@ pub const MemorySafety = union(enum) {
 
             if (ms == null or ms.? != .allocated) continue;
             const allocated = ms.?.allocated;
-            if (allocated.freed) |free_site| {
+            if (freeSite(info, allocated)) |free_site| {
                 return reportUseAfterFree(ctx, allocated, free_site);
             }
 
@@ -2314,7 +2339,7 @@ pub const MemorySafety = union(enum) {
                         .root_gid = region_idx, // derived pointer - can't be freed directly
                     },
                 };
-                if (a.freed) |free_site| {
+                if (freeSite(base_refinement.pointer.info, a)) |free_site| {
                     return reportUseAfterFree(ctx, a, free_site);
                 }
             },
@@ -2366,7 +2391,7 @@ pub const MemorySafety = union(enum) {
                 std.debug.panic("memory_safety.array_elem_val: region gid {d} has no memory_safety", .{info.to});
             if (ms != .allocated) continue;
 
-            if (ms.allocated.freed) |free_site| {
+            if (freeSite(info, ms.allocated)) |free_site| {
                 return reportUseAfterFree(ctx, ms.allocated, free_site);
             }
         }
@@ -2569,6 +2594,48 @@ pub const MemorySafety = union(enum) {
     // Branch merging
     // =========================================================================
 
+    /// Where the memory that a pointer refers to was freed, on every path or on one that kept the pointer.
+    fn freeSite(info: Refinements.Refinement.PointerInfo, allocation: Allocated) ?Free {
+        if (allocation.freed) |site| return site;
+        return if (info.dangling) allocation.partly_freed else null;
+    }
+
+    fn pointerInfos(refinements: *Refinements, gid: Gid) []Refinements.Refinement.PointerInfo {
+        return switch (refinements.at(gid).*) {
+            .pointer => |*p| (&p.info)[0..1],
+            .pointer_union => |p| p.members,
+            else => &.{}, // points to nothing
+        };
+    }
+
+    /// If a branch freed what this pointer refers to there, remember it in the pointer. The state of the
+    /// memory itself can't tell, because the merge takes it for allocated if one path didn't free it.
+    fn markDangling(ctx: *Context, refinements: *Refinements, orig_gid: Gid, branches: []const ?State, branch_gids: []const ?Gid) void {
+        // Unit tests merge without splatMerge, and all their entities are shared
+        const base_len = ctx.merge_base_len orelse refinements.list.items.len;
+        for (branches, branch_gids) |branch_opt, gid_opt| {
+            const branch = branch_opt orelse continue; // unreachable branch
+            const gid = gid_opt orelse continue; // not present in this branch
+            for (pointerInfos(branch.refinements, gid)) |*info| {
+                if (info.to >= base_len) continue; // made in the branch
+                const ms = getMemorySafety(branch.refinements.at(info.to)) orelse continue; // isn't tracked
+                if (ms != .allocated) continue;
+                const site = ms.allocated.freed orelse (if (info.dangling) ms.allocated.partly_freed else null) orelse continue; // still allocated
+                if (heldByHashMap(branch, info.to)) continue;
+                const target = switch (refinements.at(info.to).*) {
+                    .void, .noreturn, .unimplemented => continue, // has no state
+                    else => getAnalytePtr(refinements.at(info.to)),
+                };
+                if (target.memory_safety == null or target.memory_safety.? != .allocated) continue; // another entity with this number
+                target.memory_safety.?.allocated.partly_freed = site;
+                info.dangling = true; // for a merge that takes it over from the branch
+                for (pointerInfos(refinements, orig_gid)) |*merged| {
+                    if (merged.to == info.to) merged.dangling = true;
+                }
+            }
+        }
+    }
+
     /// Merge memory_safety state from N branches for a single node.
     /// Called by tag.splatMerge which handles the tree traversal.
     ///
@@ -2585,7 +2652,8 @@ pub const MemorySafety = union(enum) {
         branches: []const ?State,
         branch_gids: []const ?Gid,
     ) !void {
-        _ = ctx;
+        // A function that frees an argument and returns usually tells its caller, e.g. with an error
+        if (merge_tag != .early_return) markDangling(ctx, refinements, orig_gid, branches, branch_gids);
         const orig_ref = refinements.at(orig_gid);
         // A pointer union owns one analyte per possible source. It must retain those
         // source states independently rather than merge them into a single state.
@@ -5526,7 +5594,7 @@ pub const MemorySafety = union(enum) {
             return reportFreeFieldPointer(ctx, a);
         }
 
-        if (a.freed) |previous_free| {
+        if (freeSite(ptr_refinement.pointer.info, a)) |previous_free| {
             return reportDoubleFree(ctx, a, previous_free);
         }
 
@@ -5612,7 +5680,7 @@ pub const MemorySafety = union(enum) {
             .placeholder => return error.InvalidReallocInput,
             .allocated => |a| {
                 if (a.root_gid != null) return reportFreeFieldPointer(ctx, a);
-                if (a.freed) |previous_free| return reportDoubleFree(ctx, a, previous_free);
+                if (freeSite(member, a)) |previous_free| return reportDoubleFree(ctx, a, previous_free);
                 if (a.allocator_gid != destroy_allocator.gid and a.type_id != destroy_allocator.type_id) {
                     return reportMismatchedAllocator(ctx, a, destroy_allocator.type_id);
                 }
@@ -5880,7 +5948,7 @@ pub const MemorySafety = union(enum) {
         }
 
         const a = ms_ptr.allocated;
-        if (a.freed) |previous_free| return reportDoubleFree(ctx, a, previous_free);
+        if (freeSite(ptr_refinement.pointer.info, a)) |previous_free| return reportDoubleFree(ctx, a, previous_free);
 
         const alloc_id = resolveAllocatorIdentity(results, refinements, allocator_src, "allocator_free") orelse return error.InvalidReallocInput;
         if (a.allocator_gid != alloc_id.gid) {
@@ -5932,7 +6000,7 @@ pub const MemorySafety = union(enum) {
             .placeholder => return error.InvalidReallocInput,
             .allocated => |a| {
                 if (a.root_gid != null) return reportFreeFieldPointer(ctx, a);
-                if (a.freed) |previous_free| return reportDoubleFree(ctx, a, previous_free);
+                if (freeSite(member, a)) |previous_free| return reportDoubleFree(ctx, a, previous_free);
                 // Like the single-pointer check: an allocator passed through a call or a
                 // field is a separate entity, so only a different type is a mismatch.
                 if (a.allocator_gid != allocator.gid and a.type_id != allocator.type_id) {

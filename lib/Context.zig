@@ -41,6 +41,9 @@ loop_stack: std.ArrayListUnmanaged(LoopFrame),
 /// The blocks that are running and that a jump can leave early, innermost last. Like `loop_stack`, it is only
 /// about the running function.
 block_stack: std.ArrayListUnmanaged(BlockFrame) = .empty,
+/// While branches merge: entities from this one on were made in a branch, so another table can use the same
+/// number for something else. Null outside of merges.
+merge_base_len: ?u32 = null,
 
 /// Collects the state of every path that ends a block, see `Inst.open_block`.
 pub const BlockFrame = struct {

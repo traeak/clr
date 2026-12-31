@@ -3826,6 +3826,9 @@ pub fn splatMerge(
     // Use provided base_len if available, otherwise calculate from current refinements.
     // branch_base_len should be passed when entities were added to parent after cloning branches.
     const base_len = branch_base_len orelse @as(Gid, @intCast(refinements.list.items.len));
+    const outer_base_len = ctx.merge_base_len;
+    ctx.merge_base_len = base_len;
+    defer ctx.merge_base_len = outer_base_len;
 
     // Build filtered branch array - null for unreachable
     const filtered = try allocator.alloc(?State, branches.len);
@@ -4290,8 +4293,10 @@ fn addCandidate(
     for (members.items) |*existing| {
         var other = candidate;
         other.len = existing.len;
+        other.dangling = existing.dangling;
         if (!std.meta.eql(existing.*, other)) continue;
         if (existing.len != candidate.len) existing.len = null;
+        existing.dangling = existing.dangling or candidate.dangling;
         return;
     }
     try members.append(allocator, candidate);

@@ -3375,3 +3375,47 @@ test "returning paths keep different targets of a global apart" {
 test "a path that returns an error doesn't decide what a global holds after success" {
     try std.testing.expectEqual(.pointer, try mergedGlobal(storeLiteralInGlobal, true, storeAllocationInGlobal));
 }
+
+test "only a pointer that kept its value on the path that frees is dangling" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const allocation: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .root_gid = null, .allocator_gid = 0, .type_id = 0 } };
+    const old = try refinements.appendEntity(.{ .scalar = .{} });
+    const new = try refinements.appendEntity(.{ .scalar = .{} });
+    for ([_]Gid{ old, new }) |gid| refinements.at(gid).scalar.analyte.memory_safety = allocation;
+    const kept = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old } } });
+    const replaced = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old } } });
+
+    var frees = try refinements.clone(allocator);
+    defer frees.deinit();
+    frees.at(old).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
+    frees.at(replaced).pointer.info.to = new;
+    var keeps = try refinements.clone(allocator);
+    defer keeps.deinit();
+
+    var no_results = [_]Inst{};
+    const branches = [_]?State{
+        .{ .ctx = &ctx, .results = &no_results, .refinements = &frees, .return_gid = 0 },
+        .{ .ctx = &ctx, .results = &no_results, .refinements = &keeps, .return_gid = 0 },
+    };
+
+    // If the branches made the entities, the same number can be another allocation
+    ctx.merge_base_len = 0;
+    try MemorySafety.merge(&ctx, .cond_br, &refinements, kept, &branches, &.{ kept, kept });
+    try std.testing.expect(!refinements.at(kept).pointer.info.dangling);
+
+    ctx.merge_base_len = null;
+    for ([_]Gid{ kept, replaced }) |gid| {
+        try MemorySafety.merge(&ctx, .cond_br, &refinements, gid, &branches, &.{ gid, gid });
+    }
+    try std.testing.expect(refinements.at(kept).pointer.info.dangling);
+    try std.testing.expect(!refinements.at(replaced).pointer.info.dangling);
+    try std.testing.expect(refinements.at(old).scalar.analyte.memory_safety.?.allocated.freed == null);
+    try std.testing.expect(refinements.at(old).scalar.analyte.memory_safety.?.allocated.partly_freed != null);
+}
