@@ -823,8 +823,9 @@ fn getAggregateElement(info: *const FnInfo, payload_index: usize, offset: usize)
     }
     if (ref.toInterned()) |interned_idx| {
         const ip_idx: u32 = @intFromEnum(interned_idx);
-        // Use simple scalar type to avoid crashes - the analysis will use the struct's field type
-        return clr_allocator.allocPrint(info.arena, ".{{ .interned = .{{ .ip_idx = {d}, .ty = .{{ .scalar = .{{}} }} }} }}", .{ip_idx}, null);
+        // The analysis takes the type from the aggregate, but it has to be told about a null
+        const type_str = nullTypeString(info, interned_idx) orelse ".{ .scalar = .{} }";
+        return clr_allocator.allocPrint(info.arena, ".{{ .interned = .{{ .ip_idx = {d}, .ty = {s} }} }}", .{ ip_idx, type_str }, null);
     }
     // Fallback
     return ".{ .inst = 0 }";
@@ -1465,6 +1466,19 @@ fn payloadDbgStmt(info: *const FnInfo, datum: Data) []const u8 {
     }, null);
 }
 
+/// The type of an optional constant that is null, or null for every other constant.
+fn nullTypeString(info: *const FnInfo, value: InternPool.Index) ?[]const u8 {
+    const ty = info.ip.typeOf(value);
+    if (isWellKnownType(ty)) return null;
+    const type_key = info.ip.indexToKey(ty);
+    if (type_key != .opt_type) return null;
+    const value_key = info.ip.indexToKey(value);
+    // It can also be undefined
+    if (value_key != .opt or value_key.opt.val != .none) return null;
+    const child_str = typeToString(null, null, info.arena, info.ip, type_key.opt_type);
+    return clr_allocator.allocPrint(info.arena, ".{{ .null = .{{ .to = &{s} }} }}", .{child_str}, null);
+}
+
 /// Convert an AIR Ref to a Src union string.
 /// Handles .inst (runtime instruction), .interned (globals and comptime), and .fnptr (function pointers).
 fn srcString(info: *const FnInfo, ref: Ref) []const u8 {
@@ -1497,14 +1511,7 @@ fn srcString(info: *const FnInfo, ref: Ref) []const u8 {
             if (!isWellKnownType(ty)) {
                 const type_key = ip.indexToKey(ty);
 
-                // Check for typed null (optional with null value)
-                if (type_key == .opt_type) {
-                    const val_key = ip.indexToKey(interned_idx);
-                    if (val_key == .opt and val_key.opt.val == .none) {
-                        const child_str = typeToString(null, null, arena, ip, type_key.opt_type);
-                        break :blk clr_allocator.allocPrint(arena, ".{{ .null = .{{ .to = &{s} }} }}", .{child_str}, null);
-                    }
-                }
+                if (nullTypeString(info, interned_idx)) |null_str| break :blk null_str;
 
                 // Check for Allocator struct value - emit .allocator type with type_id
                 if (isAllocatorType(ip, ty)) {

@@ -576,7 +576,11 @@ pub const NullSafety = union(enum) {
     fn copyNullSafetyState(state: State, dst_gid: Gid, src: tag.Src) void {
         const src_gid: ?Gid = switch (src) {
             .inst => |inst| state.results[inst].refinement,
-            .interned => null, // Interned values have no runtime null tracking
+            .interned => |interned| {
+                // Codegen only tells the type of an element if it is null
+                if (interned.ty == .null) applyInternedNullSafety(state.refinements, dst_gid, interned.ty, state.ctx.meta);
+                return;
+            },
             .fnptr => null, // Function pointers are never null optionals
         };
 

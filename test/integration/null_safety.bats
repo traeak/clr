@@ -133,6 +133,38 @@ load test_helper
     [[ "$output" =~ "array_double_free.zig:11:" ]]
 }
 
+@test "no error for a null in an array literal" {
+    run compile_and_run "$TEST_CASES/null_safety/known_null/array_literal_null.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error for a null in a struct literal" {
+    run compile_and_run "$TEST_CASES/null_safety/known_null/struct_literal_null.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free of an element next to a null in an array literal" {
+    run compile_and_run "$TEST_CASES/null_safety/known_null/array_literal_double_free.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in array_literal_double_free.main" ]]
+    [[ "$output" =~ "array_literal_double_free.zig:12:" ]]
+    [[ "$output" =~ "previously freed in array_literal_double_free.main" ]]
+    [[ "$output" =~ "array_literal_double_free.zig:10:" ]]
+    [[ "$output" =~ "originally allocated in array_literal_double_free.main" ]]
+    [[ "$output" =~ "array_literal_double_free.zig:6:" ]]
+}
+
+@test "detects double free through a field that was null in the literal" {
+    run compile_and_run "$TEST_CASES/null_safety/known_null/struct_literal_set_later.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in struct_literal_set_later.main" ]]
+    [[ "$output" =~ "struct_literal_set_later.zig:19:" ]]
+    [[ "$output" =~ "previously freed in struct_literal_set_later.main" ]]
+    [[ "$output" =~ "struct_literal_set_later.zig:18:" ]]
+    [[ "$output" =~ "originally allocated in struct_literal_set_later.main" ]]
+    [[ "$output" =~ "struct_literal_set_later.zig:15:" ]]
+}
+
 @test "detects double free through a field of an array with a null element" {
     run compile_and_run "$TEST_CASES/null_safety/known_null/array_field_double_free.zig"
     [ "$status" -ne 0 ]

@@ -4,6 +4,18 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Nulls in array and struct literals
+
+**Date:** 2026-12-31
+
+- **Freeing the elements of a literal like `[_]?*u8{ first, null, second }` was reported as a free of global
+  memory.** Codegen left out that an element is null if the others are only known at runtime, so the analyzer
+  took it for a pointer to a constant. The same went for a field like `.second = null`. Codegen now tells the type of
+  such an element (`nullTypeString`), and `null_safety.aggregate_init` records the null.
+  (`test/cases/null_safety/known_null/{array,struct}_literal_*.zig`)
+
+---
+
 ## Fix: Loops that were only recognized some of the time
 
 **Date:** 2026-12-30

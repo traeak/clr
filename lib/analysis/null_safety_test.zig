@@ -585,6 +585,30 @@ test "aggregate_init incorporates null_safety from source elements" {
     try std.testing.expect(field1_ns == .non_null);
 }
 
+test "aggregate_init marks only the elements that are null in the literal" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    var results: [1]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    const child: tag.Type = .{ .pointer = .{ .to = &.{ .scalar = .{} } } };
+    const opt_type: tag.Type = .{ .optional = .{ .to = &child } };
+    try Inst.apply(state, 0, .{ .aggregate_init = .{
+        .ty = .{ .array = .{ .len = 2, .to = &opt_type } },
+        .elements = &.{
+            .{ .interned = .{ .ip_idx = 7, .ty = .{ .null = .{ .to = &child } } } },
+            .{ .interned = .{ .ip_idx = 8, .ty = .{ .scalar = .{} } } },
+        },
+    } });
+
+    const fields = refinements.at(results[0].refinement.?).@"struct".fields;
+    try std.testing.expect(refinements.at(fields[0]).optional.analyte.null_safety.? == .null);
+    const other = refinements.at(fields[1]).optional.analyte.null_safety;
+    try std.testing.expect(other == null or other.? != .null);
+}
+
 test "br of an interned null marks the block result null" {
     var ctx, var refinements = initTest();
     defer ctx.deinit();
