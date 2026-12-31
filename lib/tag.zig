@@ -311,6 +311,8 @@ pub const Bitcast = struct {
     /// bit width as their non-optional form (null = address 0). This is why
     /// bitcast can convert *T to ?*T without changing the value.
     ty: Type,
+    /// The destination type if it is an integer
+    int: ?core.IntType = null,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
         switch (self.src) {
@@ -2061,6 +2063,8 @@ pub const ErrunionPayloadPtrSet = struct {
 pub fn UnOp(comptime instr: anytype) type {
     return struct {
         src: Src,
+        /// Only set for `not`, which also negates the bits of integers
+        is_bool: bool = false,
 
         pub fn apply(self: @This(), state: State, index: usize) !void {
             _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .scalar = .{} });
@@ -2177,6 +2181,8 @@ pub fn OverflowOp(comptime instr: anytype) type {
     return struct {
         lhs: Src,
         rhs: Src,
+        /// Null for vectors
+        int: ?core.IntType = null,
 
         pub fn apply(self: @This(), state: State, index: usize) !void {
             const allocator = state.refinements.list.allocator;
@@ -3213,6 +3219,8 @@ pub fn BinOp(comptime tag: anytype) type {
     return struct {
         lhs: Src,
         rhs: Src,
+        /// Whether an addition or subtraction can't wrap or saturate
+        is_exact: bool = false,
 
         pub fn apply(self: @This(), state: State, index: usize) !void {
             // Binary operations produce scalar results
@@ -3317,6 +3325,38 @@ pub fn splat(comptime tag: anytype, state: State, index: usize, payload: anytype
                 try @field(Analysis, tagName)(state, index, payload);
             }
         }
+    }
+}
+
+/// Called after each instruction, when everything that it changes is up to date.
+pub fn splatAfterApply(state: State, index: usize, any_tag: AnyTag) !void {
+    inline for (Analyte.analyses, 0..) |Analysis, i| {
+        if (@hasDecl(Analysis, "after_apply")) {
+            const should = if (state.restrict) |restricted| @intFromEnum(restricted) == i else true;
+            if (should) try Analysis.after_apply(state, index, any_tag);
+        }
+    }
+}
+
+/// The value of an integer or boolean, if an analysis knows it.
+pub fn splatKnownValue(refinements: *Refinements, gid: Gid) ?i64 {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "known_value")) return Analysis.known_value(refinements, gid);
+    }
+    return null;
+}
+
+/// Called when something that isn't analyzed can have changed any memory.
+pub fn splatForgetValues(refinements: *Refinements) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "forget_values")) Analysis.forget_values(refinements);
+    }
+}
+
+/// Called for each argument of a call whose function isn't analyzed.
+pub fn splatCallNotFollowed(refinements: *Refinements, arg_gid: Gid) !void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "call_not_followed")) try Analysis.call_not_followed(refinements, arg_gid);
     }
 }
 

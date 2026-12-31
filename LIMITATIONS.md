@@ -235,6 +235,31 @@ Known gaps:
 - Atomic operations make every optional pointer that was known to be null unknown, because
   CLR doesn't see which one they write. Unwrapping one of them afterwards is reported.
 
+### Known Values
+
+CLR knows the value of an integer or boolean in a field of a struct variable, like the position of an
+iterator, if it was set to a constant or computed from known values. Only the branch or `switch` case that
+runs is analyzed then. Everything else can have any value, so both branches are analyzed:
+
+- Variables that aren't fields, globals, array elements, memory on the heap, fields of packed structs, and what
+  optionals and unions hold. A loop like `while (!done)` with a variable `done` is followed as if it
+  could end at any time.
+- Enums, floats, and integers that don't fit an `i64`.
+- What a function returns if it returns a constant, like `fn isEnabled() bool { return true; }`.
+- Fields of a variable that is set to a struct whose fields are all constants, like
+  `var it = Range{ .start = 0, .end = 4 };`.
+- The result of `*`, `/`, `%`, `+%`, `+|`, `&`, `|`, shifts, `@truncate`, `@min` and `@max`.
+- A field after its address was cast to another type, passed to a C function, or stored in a global or on the heap.
+- Every field after an atomic operation, inline assembly, a call to a C function, or a call through a function
+  pointer that can be several functions.
+- Every field from the ninth run of a loop on. An iterator that yields more than seven allocations from its
+  own fields is reported as a double free, because the run that finds its end counts too. For a labeled
+  `switch` with `continue` it is eight runs per case.
+- `switch` with more than 16 cases.
+
+If another thread changes a field that no pointer cast, atomic operation or C function gives away, errors in the
+code that CLR takes for unreachable are missed.
+
 ### File descriptors
 
 - The two descriptors that `pipe` returns are not tracked: they are elements of one

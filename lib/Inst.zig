@@ -33,6 +33,7 @@ pub fn apply(state: State, index: usize, any_tag: tag.AnyTag) !void {
     switch (any_tag) {
         inline else => |t| try t.apply(state, index),
     }
+    try tag.splatAfterApply(state, index, any_tag);
 }
 
 /// Indirect call reference - contains the instruction index of the fnptr
@@ -151,6 +152,10 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
     // Dispatch to analysis modules' runtime call filters
     // If any module intercepts (returns true), skip normal function execution
     if (try splatCall(state, index, return_type, args, fqn)) {
+        for (args) |arg| {
+            if (arg != .inst) continue; // a constant
+            try tag.splatCallNotFollowed(state.refinements, state.results[arg.inst].refinement orelse continue); // has no value
+        }
         return;
     }
 
@@ -180,20 +185,25 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
     if (@TypeOf(called) == IndirectCall) {
         // Get the fnptr refinement to access possible function targets
         const fnptr_gid = state.results[called.inst].refinement orelse return;
-        const fnptr_ref = state.refinements.at(fnptr_gid);
+        // The refinement can move during the calls
+        const choices = state.refinements.at(fnptr_gid).fnptr.choices;
 
         // Call ALL possible target functions to get conservative analysis
         const saved_base_line = state.ctx.base_line;
-        for (fnptr_ref.fnptr.choices) |func| {
+        for (choices) |func| {
             _ = try func(@ptrCast(state.ctx), @ptrCast(state.refinements), return_slot, arg_gids);
+            // Only one of them really runs
+            if (choices.len > 1) tag.splatForgetValues(state.refinements);
         }
+        // It can be any function
+        if (choices.len == 0) tag.splatForgetValues(state.refinements);
         state.ctx.base_line = saved_base_line;
 
         return;
     }
 
     // Skip if called is null (shouldn't happen anymore, but keep for safety)
-    if (@TypeOf(called) == @TypeOf(null)) return;
+    if (@TypeOf(called) == @TypeOf(null)) return tag.splatForgetValues(state.refinements);
 
     // Direct call to known function
     // Save caller's base_line - callee will set its own
@@ -365,6 +375,56 @@ pub fn ending_null_check_br(
     return end;
 }
 
+/// How often a loop can run with known values. Then they are forgotten, so that it converges.
+const max_known_runs = 8;
+
+/// The value of a boolean, if it is known. Codegen only asks if it can be.
+pub fn known_condition(state: State, condition: usize) ?bool {
+    return (known_value(state, condition) orelse return null) != 0; // both branches can run
+}
+
+fn known_value(state: State, inst: usize) ?i64 {
+    return tag.splatKnownValue(state.refinements, state.results[inst].refinement.?);
+}
+
+/// The case that a switch takes, if its operand is known. Each case has ranges of integers, including
+/// their ends. The last case is for all other values if it has none.
+pub fn known_case(state: State, operand: usize, cases: []const []const [2]i64) ?usize {
+    const value = known_value(state, operand) orelse return null; // every case can run
+    for (cases, 0..) |ranges, i| {
+        for (ranges) |range| if (value >= range[0] and value <= range[1]) return i;
+    }
+    if (cases[cases.len - 1].len > 0) return null; // the compiler left out what it takes for impossible
+    return cases.len - 1;
+}
+
+/// A `cond_br` whose condition is known. The caller has to skip the code that only the other branch reaches.
+pub fn known_cond_br(
+    state: State,
+    comptime index: usize,
+    comptime true_fn: fn (State) anyerror!void,
+    comptime false_fn: fn (State) anyerror!void,
+    condition: bool,
+    comptime ends: [2]BranchEnd,
+) !PathEnd {
+    const end = (try runCondBr(state, index, true_fn, false_fn, condition, false, &ends)).?;
+    if (end == .left) markPathEnd(state, index);
+    return end;
+}
+
+/// Like `known_cond_br`, for a switch.
+pub fn known_switch_br(
+    state: State,
+    comptime index: usize,
+    comptime case_fns: anytype,
+    case: usize,
+    comptime ends: [case_fns.len]BranchEnd,
+) !PathEnd {
+    const end = (try runSwitchBr(state, index, case_fns, &ends, case)).?;
+    if (end == .left) markPathEnd(state, index);
+    return end;
+}
+
 /// For localsAreStale. A check always has a condition otherwise.
 fn markPathEnd(state: State, index: usize) void {
     state.results[index].inst_tag = .{ .cond_br = .{ .branch = false, .condition_idx = null } };
@@ -380,6 +440,11 @@ fn endOfBranches(ends: []const BranchEnd, branches: []const State) ?PathEnd {
         .ends => {},
     };
     return end;
+}
+
+/// How the path ended if only this branch runs. If it can end but didn't, it went on.
+fn endOfKnownBranch(end: BranchEnd, branch: State) PathEnd {
+    return endOfBranches(&.{end}, &.{branch}) orelse .jumped;
 }
 
 /// A `cond_br` that checks for null or an error, where the branch without a value goes elsewhere, e.g.
@@ -581,7 +646,10 @@ fn runCondBr(
         false_ran = try runBranch(false_fn, false_state);
     }
     var path_end: ?PathEnd = null;
-    if (!true_ran or !false_ran) {
+    if (condition) |is_true| {
+        // Counted loops skip nothing
+        if (ends) |branch_ends| path_end = endOfKnownBranch(branch_ends[if (is_true) 0 else 1], if (is_true) true_state else false_state);
+    } else if (!true_ran or !false_ran) {
         ctx.restoreExecutionPoint(saved_meta, saved_trace);
         if (!true_ran) path_end = try skipBranch(state, true_fn, true_state, false_state, can_end);
         if (!false_ran) path_end = try skipBranch(state, false_fn, false_state, true_state, can_end);
@@ -968,7 +1036,7 @@ pub fn switch_br(
     comptime index: usize,
     comptime case_fns: anytype,
 ) !void {
-    _ = try runSwitchBr(state, index, case_fns, null);
+    _ = try runSwitchBr(state, index, case_fns, null, null);
 }
 
 /// Like `ending_cond_br`, for a switch.
@@ -978,17 +1046,19 @@ pub fn ending_switch_br(
     comptime case_fns: anytype,
     comptime ends: [case_fns.len]BranchEnd,
 ) !?PathEnd {
-    const end = try runSwitchBr(state, index, case_fns, &ends);
+    const end = try runSwitchBr(state, index, case_fns, &ends, null);
     if (end != null) markPathEnd(state, index);
     return end;
 }
 
-/// The result is null without `ends`. With it, the caller ends the path.
+/// The result is null without `ends`. With it, the caller ends the path. Only the known case runs, which
+/// needs `ends`.
 fn runSwitchBr(
     state: State,
     comptime index: usize,
     comptime case_fns: anytype,
     ends: ?[]const BranchEnd,
+    known_case_index: ?usize,
 ) !?PathEnd {
     // Large switch statements (e.g., byte-based tokenizers) need higher branch limit
     @setEvalBranchQuota(100000);
@@ -1050,7 +1120,9 @@ fn runSwitchBr(
 
     // Execute all branches
     inline for (0..num_cases) |i| {
-        try case_fns[i](branch_states[i]);
+        if (known_case_index == null or known_case_index.? == i) {
+            try case_fns[i](branch_states[i]);
+        } else branch_returns[i] = true; // leave it out of the merge
     }
 
     // Restore ctx.meta for the merge - errors should point to the switch_br location
@@ -1059,10 +1131,12 @@ fn runSwitchBr(
     // Record base_len BEFORE creating void - branches may have created entities at same indices
     const branch_base_len: Gid = @intCast(state.refinements.list.items.len);
 
-    const path_end = if (ends) |branch_ends| endOfBranches(branch_ends, &branch_states) else null;
+    const path_end: ?PathEnd = if (known_case_index) |case|
+        endOfKnownBranch(ends.?[case], branch_states[case])
+    else if (ends) |branch_ends| endOfBranches(branch_ends, &branch_states) else null;
 
     // Check if ALL switch branches are unreachable (returned or noreturn)
-    var all_branches_unreachable = ends == null;
+    var all_branches_unreachable = ends == null and known_case_index == null;
     inline for (0..num_cases) |i| {
         if (!tag.branchIsUnreachable(branch_states[i])) {
             all_branches_unreachable = false;
@@ -1197,6 +1271,8 @@ pub fn loop_switch_br(
     while (worklist.items.len > 0 and iteration < MAX_ITERATIONS) : (iteration += 1) {
         const item = worklist.pop().?;
         const case_idx = item.case_idx;
+
+        if (iteration >= max_known_runs * num_cases) tag.splatForgetValues(item.refinements);
 
         // Hash state for convergence detection
         const state_hash = item.refinements.hash();
@@ -1635,6 +1711,8 @@ fn runLoop(
             .early_returns = &iter_early_returns,
             .loop_completed = &loop_completed,
         };
+
+        if (runs == null and iteration >= max_known_runs) tag.splatForgetValues(iter_refinements_ptr);
 
         const is_rest = has_rest_run and iteration == Refinements.sample_len - 1;
         if (runs != null) try iter_refinements_ptr.counted_runs.append(allocator, .{ .loop = index, .run = if (is_rest) Refinements.rest_run else iteration });

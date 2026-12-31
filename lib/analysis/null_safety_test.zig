@@ -1022,3 +1022,28 @@ test "the branch for null can't run if the optional is proven to hold a value" {
     results[1].refinement = try testOptional(&refinements, .{ .non_null = test_meta });
     try Inst.apply(state, 0, .{ .cond_br = for_null });
 }
+
+test "aggregate_init of a slice of a tracked array leaves no optional without a state" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+
+    // The slice points to an array with one element
+    const payload_gid = try refinements.appendEntity(.{ .scalar = .{} });
+    const element_gid = try refinements.appendEntity(.{ .optional = .{ .analyte = .{ .null_safety = .{ .unknown = {} } }, .to = payload_gid } });
+    const elements = try std.testing.allocator.alloc(Gid, 1);
+    elements[0] = element_gid;
+    const array_gid = try refinements.appendEntity(.{ .@"struct" = .{ .type_id = 0, .fields = elements, .is_array = true } });
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid } } });
+    const state = testState(&ctx, &results, &refinements);
+    const element_type: tag.Type = .{ .optional = .{ .to = &.{ .scalar = .{} }, .multiplicity = .region } };
+    try Inst.apply(state, 1, .{ .aggregate_init = .{
+        .ty = .{ .@"struct" = &.{ .type_id = 1, .fields = &.{.{ .pointer = .{ .to = &element_type } }} } },
+        .elements = &.{.{ .inst = 0 }},
+    } });
+    for (refinements.list.items) |ref| {
+        if (ref == .optional) try std.testing.expect(ref.optional.analyte.null_safety != null);
+    }
+}

@@ -822,7 +822,7 @@ test "instLine for sub (BinOp)" {
     const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &.{}, &.{});
     const result = codegen._instLine(&info, .sub, datum, 5, null);
 
-    try std.testing.expectEqualStrings("    try Inst.apply(state, 5, .{ .sub = .{ .lhs = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } }, .rhs = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });\n", result);
+    try std.testing.expectEqualStrings("    try Inst.apply(state, 5, .{ .sub = .{ .lhs = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } }, .rhs = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } }, .is_exact = true } });\n", result);
 }
 
 test "instLine for is_non_err" {
@@ -1774,4 +1774,40 @@ test "a region of short arrays is one element without separate inner elements" {
     try std.testing.expectEqualStrings(expected, codegen.typeStringWithRegionMultiplicity(arena.allocator(), array));
     const nested = ".{ .array = .{ .len = 3, .to = &" ++ array ++ " } }";
     try std.testing.expectEqualStrings(expected, codegen.typeStringWithRegionMultiplicity(arena.allocator(), nested));
+}
+
+test "only integers and booleans have a value" {
+    try std.testing.expectEqual(1, codegen.intValue(dummy_ip, .one_u8));
+    try std.testing.expectEqual(-1, codegen.intValue(dummy_ip, .negative_one));
+    try std.testing.expectEqual(1, codegen.intValue(dummy_ip, .bool_true));
+    try std.testing.expectEqual(0, codegen.intValue(dummy_ip, .bool_false));
+    try std.testing.expectEqual(null, codegen.intValue(dummy_ip, .void_value));
+    try std.testing.expectEqual(null, codegen.intValue(dummy_ip, .undef));
+}
+
+test "only operations with the mathematical result are exact" {
+    const datum: Data = .{ .bin_op = .{ .lhs = instRef(1), .rhs = instRef(2) } };
+    const operands = ".lhs = .{ .inst = 1 }, .rhs = .{ .inst = 2 }";
+    try expectInstLine(.add_safe, datum, &.{}, "    try Inst.apply(state, 0, .{ .add = .{ " ++ operands ++ ", .is_exact = true } });\n");
+    try expectInstLine(.add_wrap, datum, &.{}, "    try Inst.apply(state, 0, .{ .add = .{ " ++ operands ++ " } });\n");
+    try expectInstLine(.sub_sat, datum, &.{}, "    try Inst.apply(state, 0, .{ .sub = .{ " ++ operands ++ " } });\n");
+}
+
+test "not tells whether it negates a boolean" {
+    try expectInstLine(.not, .{ .ty_op = .{ .ty = .fromInterned(.bool_type), .operand = instRef(1) } }, &.{}, "    try Inst.apply(state, 0, .{ .not = .{ .src = .{ .inst = 1 }, .is_bool = true } });\n");
+    try expectInstLine(.not, .{ .ty_op = .{ .ty = .fromInterned(.u8_type), .operand = instRef(1) } }, &.{}, "    try Inst.apply(state, 0, .{ .not = .{ .src = .{ .inst = 1 } } });\n");
+}
+
+test "elements of an aggregate have the value of a constant" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+    var name_map = std.AutoHashMapUnmanaged(u32, []const u8).empty;
+
+    const extra = [_]u32{@intFromEnum(Air.Inst.Ref.bool_true)};
+    const info = testFnInfo(arena.allocator(), &name_map, &empty_field_map, &.{}, &.{}, &extra, &.{});
+    const elements = codegen._aggregateElements(&info, 0, 1);
+    try std.testing.expect(std.mem.endsWith(u8, elements, ".ty = .{ .scalar = .{} }, .value = 1 } }"));
 }

@@ -5,6 +5,7 @@ const null_safety_analysis = @import("analysis/null_safety.zig");
 const variant_safety_analysis = @import("analysis/variant_safety.zig");
 const fieldparentptr_safety_analysis = @import("analysis/fieldparentptr_safety.zig");
 const fd_safety_analysis = @import("analysis/fd_safety.zig");
+const known_value_analysis = @import("analysis/known_value.zig");
 const Context = @import("Context.zig");
 
 const Analyte = @This();
@@ -17,9 +18,10 @@ null_safety: ?null_safety_analysis.NullSafety = null,
 variant_safety: ?variant_safety_analysis.VariantSafety = null,
 fieldparentptr_safety: ?fieldparentptr_safety_analysis.FieldParentPtrSafety = null,
 fd_safety: ?fd_safety_analysis.FdSafety = null,
+known_value: ?known_value_analysis.KnownValue = null,
 
 /// enumerated list of modes.  These two MUST be kept in sync.
-pub const Mode = enum { undefined_safety, memory_safety, null_safety, variant_safety, fieldparentptr_safety, fd_safety };
+pub const Mode = enum { undefined_safety, memory_safety, null_safety, variant_safety, fieldparentptr_safety, fd_safety, known_value };
 pub const analyses = .{
     undefined_safety_analysis.UndefinedSafety,
     memory_safety_analysis.MemorySafety,
@@ -27,6 +29,7 @@ pub const analyses = .{
     variant_safety_analysis.VariantSafety,
     fieldparentptr_safety_analysis.FieldParentPtrSafety,
     fd_safety_analysis.FdSafety,
+    known_value_analysis.KnownValue,
 };
 
 /// Initialize module-level state for all analyses.

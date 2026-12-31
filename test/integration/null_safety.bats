@@ -1153,3 +1153,19 @@ load test_helper
     run compile_and_run "$TEST_CASES/null_safety/branches_end/union_switch.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "a struct literal can have a slice of optionals" {
+    run compile_and_run "$TEST_CASES/null_safety/known_null/struct_literal_slice_of_optionals.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after a branch that breaks out of a block or returns" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/breaks_or_returns_in_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in breaks_or_returns_in_branch.main" ]]
+    [[ "$output" =~ "breaks_or_returns_in_branch.zig:23:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in breaks_or_returns_in_branch.main" ]]
+    [[ "$output" =~ "breaks_or_returns_in_branch.zig:22:21)" ]]
+    [[ "$output" =~ "originally allocated in breaks_or_returns_in_branch.main" ]]
+    [[ "$output" =~ "breaks_or_returns_in_branch.zig:11:36)" ]]
+}

@@ -4,6 +4,27 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Iterators that keep their position in a field
+
+**Date:** 2026-12-31
+
+- **Freeing what an iterator yields was reported as a double free**, because CLR didn't know that
+  `if (self.yielded) return null;` is taken the second time. Integers and booleans in fields of struct
+  variables now have a value if it is known (`lib/analysis/known_value.zig`). Codegen writes the value of constants, and
+  for a branch or `switch` that can depend on a known value also what to skip after each case
+  (`skipAfterKnown`). `Inst.known_cond_br` and `Inst.known_switch_br` then only run the one that is taken.
+- **A value that is out of date would hide errors**, so every tag has to be listed in `known_value.after_apply`.
+  Whatever can write memory that CLR doesn't follow makes values unknown, see "Known Values" in
+  `LIMITATIONS.md`. (`test/cases/known_values/stale_*.zig`)
+- **A double free after a branch that breaks out of a block or returns was missed**, if the other branch ended. A
+  `return` counted as the end of the whole branch, also for the paths that had left it before. `branchEnd` in codegen
+  now says that such a branch goes on. (`test/cases/null_safety/branches_end/breaks_or_returns_in_branch.zig`)
+- **A struct literal with a slice of optionals stopped the analyzer** with "null_safety must be set on optionals", if
+  the slice referred to a short array. The stand-in for the elements was left without a state.
+  (`test/cases/null_safety/known_null/struct_literal_slice_of_optionals.zig`)
+
+---
+
 ## Fix: Nulls in array and struct literals
 
 **Date:** 2026-12-31

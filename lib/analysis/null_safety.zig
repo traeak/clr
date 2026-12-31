@@ -600,7 +600,9 @@ pub const NullSafety = union(enum) {
             .optional => |*o| {
                 o.analyte.null_safety = switch (src_ref.*) {
                     .optional => |so| so.analyte.null_safety,
-                    else => null,
+                    // The source is e.g. an array whose elements are tracked, and `dst_gid` only a stand-in that
+                    // the pointer to it won't refer to
+                    else => .{ .unknown = {} },
                 };
                 if (src_ref.* == .optional) {
                     copyNullSafetyStateRecursive(refinements, o.to, src_ref.optional.to);

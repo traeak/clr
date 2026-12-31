@@ -197,6 +197,21 @@ pub const Interned = struct {
     ty: Type,
     /// Active union field for comptime union values, if known.
     active_union_field: ?usize = null,
+    /// An integer, or 0 or 1 for a boolean. Null for other constants and very large integers.
+    value: ?i64 = null,
+};
+
+pub const IntType = struct {
+    is_signed: bool,
+    bits: u16,
+
+    pub fn fits(self: IntType, value: i64) bool {
+        if (!self.is_signed and value < 0) return false;
+        const value_bits = self.bits - @intFromBool(self.is_signed);
+        if (value_bits >= 63) return true;
+        const limit = @as(i64, 1) << @intCast(value_bits);
+        return value < limit and value >= -limit;
+    }
 };
 
 /// Context for orphan detection - describes how/where an entity became unreachable.

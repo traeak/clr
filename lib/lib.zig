@@ -82,4 +82,5 @@ test {
     _ = @import("analysis/variant_safety_test.zig");
     _ = @import("analysis/fieldparentptr_safety_test.zig");
     _ = @import("analysis/fd_safety_test.zig");
+    _ = @import("analysis/known_value_test.zig");
 }

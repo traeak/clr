@@ -195,7 +195,8 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         // Bit operations (ty_op) - these use ty_op but UnOp expects src
         .popcount, .byte_swap, .bit_reverse, .clz => payloadTransferOp(info, datum),
         // Other ty_op operations that produce scalar (not, trunc, ctz, slice_len, etc.)
-        .not, .trunc, .ctz, .slice_len, .unwrap_errunion_err => payloadTransferOp(info, datum),
+        .trunc, .ctz, .slice_len, .unwrap_errunion_err => payloadTransferOp(info, datum),
+        .not => payloadNot(info, datum),
         // is_named_enum_value uses un_op
         .is_named_enum_value => payloadUnOp(info, datum),
         // Vector ops
@@ -203,13 +204,15 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         // C varargs (ty_op)
         .c_va_arg, .c_va_copy => payloadTransferOp(info, datum),
         // Binary arithmetic (bin_op)
-        .add, .sub, .mul, .div_trunc, .div_floor, .div_ceil, .div_exact, .rem, .mod => payloadBinOp(info, datum),
+        // Unlike the variants that wrap or saturate, these have the mathematical result
+        .add, .sub, .add_safe, .sub_safe => payloadExactBinOp(info, datum),
+        .mul, .div_trunc, .div_floor, .div_ceil, .div_exact, .rem, .mod => payloadBinOp(info, datum),
         .min, .max => payloadBinOp(info, datum),
         .bit_and, .bit_or, .xor => payloadBinOp(info, datum),
         .shl, .shr => payloadBinOp(info, datum),
         .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => payloadBinOp(info, datum),
         // Safe/wrap/sat variants (bin_op)
-        .add_safe, .add_wrap, .add_sat, .sub_safe, .sub_wrap, .sub_sat => payloadBinOp(info, datum),
+        .add_wrap, .add_sat, .sub_wrap, .sub_sat => payloadBinOp(info, datum),
         .mul_safe, .mul_wrap, .mul_sat => payloadBinOp(info, datum),
         .div_float, .shr_exact, .shl_exact, .shl_sat => payloadBinOp(info, datum),
         // Optimized variants (bin_op)
@@ -274,6 +277,19 @@ fn payloadBinOp(info: *const FnInfo, datum: Data) []const u8 {
     return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = {s} }}", .{ lhs_str, rhs_str }, null);
 }
 
+fn payloadExactBinOp(info: *const FnInfo, datum: Data) []const u8 {
+    const lhs_str = srcString(info, datum.bin_op.lhs);
+    const rhs_str = srcString(info, datum.bin_op.rhs);
+    return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = {s}, .is_exact = true }}", .{ lhs_str, rhs_str }, null);
+}
+
+/// Payload for not (ty_op), which negates a boolean or the bits of an integer
+fn payloadNot(info: *const FnInfo, datum: Data) []const u8 {
+    const src_str = srcString(info, datum.ty_op.operand);
+    const is_bool = datum.ty_op.ty.toIntern() == .bool_type;
+    return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}{s} }}", .{ src_str, if (is_bool) ", .is_bool = true" else "" }, null);
+}
+
 /// Payload for cmp_lte_errors_len (un_op: integer), which compares its operand with the number of
 /// errors in the program. That number is always defined, so any defined scalar can stand in for it.
 fn payloadCmpErrorsLen(info: *const FnInfo, datum: Data) []const u8 {
@@ -332,7 +348,22 @@ fn payloadOverflowOp(info: *const FnInfo, datum: Data) []const u8 {
     const rhs: Ref = @enumFromInt(rhs_raw);
     const lhs_str = srcString(info, lhs);
     const rhs_str = srcString(info, rhs);
-    return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = {s} }}", .{ lhs_str, rhs_str }, null);
+    return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = {s}{s} }}", .{ lhs_str, rhs_str, overflowTypeString(info, datum) }, null);
+}
+
+/// The type of the operands. The result is a tuple of that and the overflow bit.
+fn overflowTypeString(info: *const FnInfo, datum: Data) []const u8 {
+    const zcu = info.zcu orelse return ""; // unit tests have no types
+    const result = info.ip.indexToKey(datum.ty_pl.ty.toIntern());
+    const ty = result.tuple_type.types.get(info.ip)[0];
+    return intTypeString(info, zcu, ty);
+}
+
+/// The `int` of a tag if `ty` is an integer type.
+fn intTypeString(info: *const FnInfo, zcu: *const compiler.Zcu, ty: InternPool.Index) []const u8 {
+    if (!info.ip.isIntegerType(ty)) return ""; // e.g. a vector
+    const int = AirType.fromInterned(ty).intInfo(zcu);
+    return clr_allocator.allocPrint(info.arena, ", .int = .{{ .is_signed = {}, .bits = {d} }}", .{ int.signedness == .signed, int.bits }, null);
 }
 
 /// Payload for plain struct_field_ptr (field_index > 3, uses ty_pl with StructField)
@@ -512,7 +543,8 @@ fn payloadBitcast(info: *const FnInfo, datum: Data) []const u8 {
     const src_str = srcString(info, operand);
 
     const ty_str = instTypeString(info, datum.ty_op.ty);
-    return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = {s} }}", .{ src_str, ty_str }, null);
+    const int_str = if (info.zcu) |zcu| intTypeString(info, zcu, datum.ty_op.ty.toIntern()) else ""; // unit tests have no types
+    return clr_allocator.allocPrint(info.arena, ".{{ .src = {s}, .ty = {s}{s} }}", .{ src_str, ty_str, int_str }, null);
 }
 
 /// Payload for un_op instructions (is_non_null, is_null, etc.) that use datum.un_op
@@ -825,7 +857,7 @@ fn getAggregateElement(info: *const FnInfo, payload_index: usize, offset: usize)
         const ip_idx: u32 = @intFromEnum(interned_idx);
         // The analysis takes the type from the aggregate, but it has to be told about a null
         const type_str = nullTypeString(info, interned_idx) orelse ".{ .scalar = .{} }";
-        return clr_allocator.allocPrint(info.arena, ".{{ .interned = .{{ .ip_idx = {d}, .ty = {s} }} }}", .{ ip_idx, type_str }, null);
+        return clr_allocator.allocPrint(info.arena, ".{{ .interned = .{{ .ip_idx = {d}, .ty = {s}{s} }} }}", .{ ip_idx, type_str, valueString(info.arena, info.ip, interned_idx) }, null);
     }
     // Fallback
     return ".{ .inst = 0 }";
@@ -1566,10 +1598,31 @@ fn srcString(info: *const FnInfo, ref: Ref) []const u8 {
             clr_allocator.allocPrint(arena, ", .active_union_field = {d}", .{field_index}, null)
         else
             "";
-        return clr_allocator.allocPrint(arena, ".{{ .interned = .{{ .ip_idx = {d}, .ty = {s}{s} }} }}", .{ ip_idx, type_str, active_union_field_str }, null);
+        const value_str = valueString(arena, ip, interned_idx);
+        return clr_allocator.allocPrint(arena, ".{{ .interned = .{{ .ip_idx = {d}, .ty = {s}{s}{s} }} }}", .{ ip_idx, type_str, active_union_field_str, value_str }, null);
     }
     // Fallback - shouldn't normally happen
     return ".{ .interned = .{ .ip_idx = 0, .ty = .{ .unimplemented = {} } } }";
+}
+
+/// The `value` of an `Interned`, if it has one.
+fn valueString(arena: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index) []const u8 {
+    const value = intValue(ip, index) orelse return ""; // lib/ takes it for unknown
+    return clr_allocator.allocPrint(arena, ", .value = {d}", .{value}, null);
+}
+
+/// The value of a constant integer or boolean, if lib/ can track it.
+pub fn intValue(ip: *const InternPool, index: InternPool.Index) ?i64 {
+    if (index == .bool_false) return 0;
+    if (index == .bool_true) return 1;
+    // Unit tests have no pool for others
+    const key = if (@intFromEnum(index) < InternPool.static_len) InternPool.static_keys[@intFromEnum(index)] else ip.indexToKey(index);
+    if (key != .int) return null; // e.g. undefined
+    return switch (key.int.storage) {
+        .u64 => |value| std.math.cast(i64, value),
+        .i64 => |value| value,
+        .big_int => null, // too large
+    };
 }
 
 fn activeUnionFieldIndex(ip: *const InternPool, interned_idx: InternPool.Index) ?usize {
@@ -4463,6 +4516,10 @@ const SwitchCaseInfo = struct {
     field_type: ?[]const u8 = null,
     /// First item Ref for this case (used to match switch_dispatch targets)
     first_item: ?Ref = null,
+    /// Refs of the values of this case
+    items: []const u32 = &.{},
+    /// Pairs of refs
+    ranges: []const u32 = &.{},
 };
 
 /// Result of extracting switch bodies
@@ -4530,13 +4587,15 @@ fn extractSwitchBrBodies(arena: std.mem.Allocator, ip: *const InternPool, switch
             }
         }
 
-        // Skip items and ranges
+        if (extra_index + items_len + ranges_len * 2 > extra.len) return null;
+        const items = extra[extra_index..][0..items_len];
         extra_index += items_len;
-        extra_index += ranges_len * 2; // ranges are pairs
+        const ranges = extra[extra_index..][0 .. ranges_len * 2]; // ranges are pairs
+        extra_index += ranges_len * 2;
 
         // Extract body
         if (extra_index + body_len > extra.len) return null;
-        cases[i] = .{ .body = extra[extra_index..][0..body_len], .field_index = field_index, .field_type = field_type, .first_item = first_item };
+        cases[i] = .{ .body = extra[extra_index..][0..body_len], .field_index = field_index, .field_type = field_type, .first_item = first_item, .items = items, .ranges = ranges };
         extra_index += body_len;
     }
 
@@ -4922,6 +4981,75 @@ const BranchSkips = struct {
     jumped: ?Skip,
 };
 
+/// What to skip if only one branch runs.
+const KnownSkips = struct {
+    /// If the branch ended
+    left: Skip,
+    /// If it goes on, for each branch that can be the one
+    after: []const Skip,
+    /// `Inst.BranchEnd` of each branch, in the order of the branch functions
+    ends: []const BranchEnd,
+};
+
+/// Larger switches run every case. The code that is generated for each takes time to compile.
+const max_known_cases = 16;
+
+/// Whether lib/ can know the value of an integer or boolean. It only tracks fields of structs, so this
+/// leaves out what is loaded from other variables, which most conditions are.
+fn canBeKnown(info: *const FnInfo, inst: u32) bool {
+    const datum = info.data[inst];
+    return switch (info.tags[inst]) {
+        .load => {
+            if (datum.ty_op.operand == .none) return false; // only in unit tests
+            const pointer = datum.ty_op.operand.toIndex() orelse return false; // a global
+            return info.tags[@intFromEnum(pointer)] != .alloc;
+        },
+        .agg_field_val => true,
+        .arg, .call, .call_always_tail, .call_never_tail, .call_never_inline => true,
+        .block => datum.ty_pl.ty.toIntern() == .bool_type, // `and` or `or`
+        .not, .int_cast, .int_cast_safe => operandCanBeKnown(info, datum.ty_op.operand),
+        // Operands of comparisons are cast to integers
+        .bit_cast, .bit_cast_safe => info.ip.isIntegerType(datum.ty_op.ty.toIntern()) and operandCanBeKnown(info, datum.ty_op.operand),
+        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .add, .add_safe, .sub, .sub_safe => {
+            return operandCanBeKnown(info, datum.bin_op.lhs) and operandCanBeKnown(info, datum.bin_op.rhs);
+        },
+        else => false,
+    };
+}
+
+fn operandCanBeKnown(info: *const FnInfo, operand: Ref) bool {
+    if (operand == .none) return false; // no value
+    if (operand.toInterned()) |value| return intValue(info.ip, value) != null;
+    const inst = operand.toIndex() orelse return false; // no value
+    return canBeKnown(info, @intFromEnum(inst));
+}
+
+/// The values of each case as `[]const []const [2]i64`. Null if some aren't known integers.
+fn knownCasesString(info: *const FnInfo, bodies: SwitchBodies) ?[]const u8 {
+    const arena = info.arena;
+    var result: []const u8 = "&.{";
+    for (bodies.cases) |case| {
+        var ranges: []const u8 = "";
+        for (case.items) |item| {
+            const value = intValueOfRef(info, item) orelse return null;
+            ranges = clr_allocator.allocPrint(arena, "{s} .{{ {d}, {d} }},", .{ ranges, value, value }, ranges.len + 64);
+        }
+        for (0..case.ranges.len / 2) |i| {
+            const first = intValueOfRef(info, case.ranges[2 * i]) orelse return null;
+            const last = intValueOfRef(info, case.ranges[2 * i + 1]) orelse return null;
+            ranges = clr_allocator.allocPrint(arena, "{s} .{{ {d}, {d} }},", .{ ranges, first, last }, ranges.len + 64);
+        }
+        result = clr_allocator.allocPrint(arena, "{s} &.{{{s} }},", .{ result, ranges }, result.len + ranges.len + 64);
+    }
+    if (bodies.else_body.len > 0) result = clr_allocator.allocPrint(arena, "{s} &.{{}},", .{result}, result.len + 64);
+    return clr_allocator.allocPrint(arena, "{s} }}", .{result}, result.len + 64);
+}
+
+fn intValueOfRef(info: *const FnInfo, raw: u32) ?i64 {
+    const ref: Ref = @enumFromInt(raw);
+    return intValue(info.ip, ref.toInterned() orelse return null); // not a constant
+}
+
 /// Same as `Inst.BranchEnd`
 const BranchEnd = enum { goes_on, may_end, ends };
 
@@ -5027,9 +5155,52 @@ const NullChecks = struct {
         return result;
     }
 
+    /// What to skip after a `cond_br` or `switch_br` whose condition turns out to be known, so that only one
+    /// branch runs. Null if lib/ can't know it.
+    fn skipAfterKnown(self: *const NullChecks, inst: u32) ?KnownSkips {
+        const info = self.info;
+        const arena = info.arena;
+        switch (info.tags[inst]) {
+            .cond_br, .switch_br => {},
+            else => return null, // has no branches
+        }
+        const condition = info.data[inst].pl_op.operand.toIndex() orelse return null; // a constant
+        var bodies: std.ArrayListUnmanaged([]const u32) = .empty;
+        switch (info.tags[inst]) {
+            .cond_br => {
+                if (info.counted.byCondBr(inst) != null) return null; // has its own way to tell which branch runs
+                if (!canBeKnown(info, @intFromEnum(condition))) return null;
+                const branches = extractCondBrBodies(inst, info.data, info.extra) orelse return null;
+                bodies.appendSlice(arena, &.{ branches.then, branches.@"else" }) catch @panic("out of memory");
+            },
+            .switch_br => {
+                if (!canBeKnown(info, @intFromEnum(condition))) return null;
+                const branches = extractSwitchBrBodies(arena, info.ip, inst, info.tags, info.data, info.extra) orelse return null;
+                if (branches.cases.len > max_known_cases or knownCasesString(info, branches) == null) return null;
+                for (branches.cases) |case| bodies.append(arena, case.body) catch @panic("out of memory");
+                if (branches.else_body.len > 0) bodies.append(arena, branches.else_body) catch @panic("out of memory");
+            },
+            else => unreachable, // checked above
+        }
+        if (bodies.items.len == 0) return null;
+
+        const after = arena.alloc(Skip, bodies.items.len) catch @panic("out of memory");
+        for (after, 0..) |*skip, taken| {
+            var skipped: Set = .empty;
+            for (bodies.items, 0..) |body, i| if (i != taken) self.addAll(&skipped, body);
+            skip.* = self.skipOthers(inst, &skipped, bodies.items[taken]);
+        }
+        var skipped: Set = .empty;
+        for (bodies.items) |body| self.addAll(&skipped, body);
+        const ends = arena.alloc(BranchEnd, bodies.items.len) catch @panic("out of memory");
+        for (bodies.items, ends) |body, *end| end.* = branchEnd(info, body);
+        return .{ .left = self.skipOthers(inst, &skipped, &.{}), .after = after, .ends = ends };
+    }
+
     fn branchEnd(info: *const FnInfo, body: []const u32) BranchEnd {
         const inside: NullChecks = .init(info, body);
         if (!inside.jumpsOut(&.empty)) return .ends;
+        if (returnsAtEnd(info, body)) return .goes_on; // on the paths that jumped out before
         var it = inside.all.keyIterator();
         while (it.next()) |idx| switch (info.tags[idx.*]) {
             .call, .call_always_tail, .call_never_tail, .call_never_inline => if (!isDebugCall(info.ip, info.data[idx.*])) return .may_end,
@@ -5037,6 +5208,18 @@ const NullChecks = struct {
             else => {},
         };
         return .goes_on;
+    }
+
+    /// Whether the body returns outside of its own branches.
+    fn returnsAtEnd(info: *const FnInfo, body: []const u32) bool {
+        for (body) |idx| {
+            switch (info.tags[idx]) {
+                .ret, .ret_safe, .ret_load => return true,
+                else => {},
+            }
+            if (inlinedBody(info, idx)) |inner| if (returnsAtEnd(info, inner)) return true;
+        }
+        return false;
     }
 
     /// What to skip after a call if the function turns out not to return. Null if that can't be told
@@ -5731,10 +5914,21 @@ fn generateOneFunction(
     });
     var skips: std.AutoHashMapUnmanaged(u32, Skip) = .empty; // by cond_br or call
     var branch_skips: std.AutoHashMapUnmanaged(u32, BranchSkips) = .empty; // by cond_br or switch_br
+    var known_skips: std.AutoHashMapUnmanaged(u32, KnownSkips) = .empty; // same
     var labels: std.AutoHashMapUnmanaged(u32, void) = .empty; // blocks to skip the rest of
     var label_function = false;
     for (stack.items) |instr| {
         if (instr.is_noop or instr.is_dotq_pattern or instr.remap_call_idx != null) continue;
+        if (null_checks.skipAfterKnown(instr.idx)) |known| {
+            known_skips.put(info.arena, instr.idx, known) catch @panic("out of memory");
+            for (0..known.after.len + 1) |i| switch (if (i == 0) known.left else known.after[i - 1]) {
+                .nothing => {},
+                .rest_of_block => |block| labels.put(info.arena, block, {}) catch @panic("out of memory"),
+                .rest_of_function => if (item == .full) {
+                    label_function = true;
+                },
+            };
+        }
         const targets: [2]?Skip = if (null_checks.skipAfterBranches(instr.idx)) |ending| targets: {
             branch_skips.put(info.arena, instr.idx, ending) catch @panic("out of memory");
             break :targets .{ ending.left, ending.jumped };
@@ -5836,6 +6030,8 @@ fn generateOneFunction(
             }
         }
 
+        if (known_skips.get(instr.idx)) |known| line = generateKnownBrLine(info, instr.tag, instr.idx, func_index, known, item.isSub(), line);
+
         if (info.merged_slices) |merged| for (merged.items) |ip_idx| {
             line = clr_allocator.allocPrint(info.arena, "    Inst.mergeGlobalElements(state, {d});\n{s}", .{ ip_idx, line }, line.len + 64);
         };
@@ -5904,6 +6100,44 @@ fn generateNullCheckBrLine(arena: std.mem.Allocator, cond_br_idx: u32, func_inde
         else
             clr_allocator.allocPrint(arena, "    if ({s}) |end| return Inst.endPath(state, end);\n", .{call}, null),
     };
+}
+
+/// Generate branches of which only one runs if the condition is known. `unknown` is the code for when it isn't.
+fn generateKnownBrLine(info: *const FnInfo, tag: Tag, inst: u32, func_index: u32, skips: KnownSkips, is_sub: bool, unknown: []const u8) []const u8 {
+    const arena = info.arena;
+    const condition: u32 = @intFromEnum(info.data[inst].pl_op.operand.toIndex().?); // skipAfterKnown checks it
+    const left = skipStatement(arena, skips.left, ".left", is_sub);
+    if (tag == .cond_br) {
+        const after_true = skipStatement(arena, skips.after[0], ".jumped", is_sub);
+        const after_false = skipStatement(arena, skips.after[1], ".jumped", is_sub);
+        return clr_allocator.allocPrint(arena,
+            \\    if (Inst.known_condition(state, {d})) |is_true| switch (try Inst.known_cond_br(state, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d}, is_true, .{{ .{s}, .{s} }})) {{
+            \\        .left => {s},
+            \\        .jumped => if (is_true) {s} else {s},
+            \\    }} else {{
+            \\    {s}    }}
+            \\
+        , .{ condition, inst, func_index, inst, func_index, inst, @tagName(skips.ends[0]), @tagName(skips.ends[1]), left, after_true, after_false, unknown }, unknown.len + 1024);
+    }
+
+    const bodies = extractSwitchBrBodies(arena, info.ip, inst, info.tags, info.data, info.extra).?; // same
+    var functions: []const u8 = "";
+    var after: []const u8 = "";
+    var ends: []const u8 = "";
+    for (skips.after, skips.ends, 0..) |skip, end, i| {
+        ends = clr_allocator.allocPrint(arena, "{s} .{s},", .{ ends, @tagName(end) }, ends.len + 32);
+        functions = clr_allocator.allocPrint(arena, "{s} fn_{d}_switch_case_{d}_{d},", .{ functions, func_index, i, inst }, functions.len + 128);
+        after = clr_allocator.allocPrint(arena, "{s} {d} => {s},", .{ after, i, skipStatement(arena, skip, ".jumped", is_sub) }, after.len + 128);
+    }
+    const cases = knownCasesString(info, bodies).?; // same
+    return clr_allocator.allocPrint(arena,
+        \\    if (Inst.known_case(state, {d}, {s})) |case| switch (try Inst.known_switch_br(state, {d}, .{{{s} }}, case, .{{{s} }})) {{
+        \\        .left => {s},
+        \\        .jumped => switch (case) {{{s} else => unreachable }},
+        \\    }} else {{
+        \\    {s}    }}
+        \\
+    , .{ condition, cases, inst, functions, ends, left, after, unknown }, ends.len + cases.len + functions.len + after.len + unknown.len + 1024);
 }
 
 /// Generate branches that skip the code after them if they ended.

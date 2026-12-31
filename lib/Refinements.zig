@@ -1789,6 +1789,7 @@ const null_safety_analysis = @import("analysis/null_safety.zig");
 const variant_safety_analysis = @import("analysis/variant_safety.zig");
 const fd_safety_analysis = @import("analysis/fd_safety.zig");
 const fieldparentptr_safety_analysis = @import("analysis/fieldparentptr_safety.zig");
+const known_value_analysis = @import("analysis/known_value.zig");
 
 /// Validate refinements in the table.
 /// Only validates entities from base_gid onwards - caller-owned entities (below base_gid)
@@ -1802,6 +1803,7 @@ pub fn testValid(self: *Refinements, base_gid: Gid) void {
         variant_safety_analysis.testValid(refinement);
         fd_safety_analysis.testValid(refinement, i);
         fieldparentptr_safety_analysis.testValid(refinement, i);
+        known_value_analysis.testValid(refinement);
     }
 }
 

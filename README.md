@@ -233,6 +233,7 @@ clr/
 │       ├── memory_safety.zig     # Allocation/free tracking
 │       ├── null_safety.zig       # Optional unwrap checking
 │       ├── variant_safety.zig    # Tagged union field access
+│       ├── known_value.zig       # Integers and booleans in struct fields
 │       └── fd_safety.zig         # File descriptor tracking
 ├── test/
 │   ├── integration/         # BATS integration tests
