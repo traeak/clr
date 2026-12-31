@@ -4,6 +4,19 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Branches that all end
+
+**Date:** 2026-12-30
+
+- **Code after an `if` or `switch` was analyzed even if no branch reached it**, e.g. because each one exits the
+  program or calls a function that does. Its result was then never set, and using a pointer to a struct
+  stopped the analyzer with a panic. The same happened if the other branches leave with `return` or `break`,
+  and for `orelse` with a function that exits. Codegen now tells which branches can end
+  (`Inst.BranchEnd`), and the code that isn't reached is skipped. A branch only counts as ended if
+  no other path in it goes on. (`test/cases/null_safety/branches_end/`)
+
+---
+
 ## Fix: Functions that exit the program
 
 **Date:** 2026-12-30

@@ -316,7 +316,7 @@ pub fn cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
-    _ = try runCondBr(state, index, true_fn, false_fn, null, false);
+    _ = try runCondBr(state, index, true_fn, false_fn, null, false, null);
 }
 
 /// How a path ended at a null check.
@@ -326,6 +326,61 @@ pub const PathEnd = enum {
     /// It goes on at the end of a block around the check
     jumped,
 };
+
+/// How a branch can end, as far as the code tells.
+pub const BranchEnd = enum {
+    /// It goes on after the branches, or jumps to the end of a block around them
+    goes_on,
+    /// The same, unless it returns first, or a function that it calls doesn't return
+    may_end,
+    /// It never goes on
+    ends,
+};
+
+/// A `cond_br` with a branch that may end. If every branch that can end did, the result says whether
+/// others go on, and the caller has to skip the code that isn't reached. Null if there is nothing to skip.
+pub fn ending_cond_br(
+    state: State,
+    comptime index: usize,
+    comptime true_fn: fn (State) anyerror!void,
+    comptime false_fn: fn (State) anyerror!void,
+    comptime ends: [2]BranchEnd,
+) !?PathEnd {
+    const end = try runCondBr(state, index, true_fn, false_fn, null, false, &ends);
+    if (end != null) markPathEnd(state, index);
+    return end;
+}
+
+/// Like `null_check_br`, if a branch may end. The path only ends if the branch with the value did, or
+/// can't run. `.left` says that the other one ended too.
+pub fn ending_null_check_br(
+    state: State,
+    comptime index: usize,
+    comptime true_fn: fn (State) anyerror!void,
+    comptime false_fn: fn (State) anyerror!void,
+    comptime ends: [2]BranchEnd,
+) !?PathEnd {
+    const end = try runCondBr(state, index, true_fn, false_fn, null, true, &ends);
+    if (end != null) markPathEnd(state, index);
+    return end;
+}
+
+/// For localsAreStale. A check always has a condition otherwise.
+fn markPathEnd(state: State, index: usize) void {
+    state.results[index].inst_tag = .{ .cond_br = .{ .branch = false, .condition_idx = null } };
+}
+
+/// How the path ended if every branch that can end did. Whether a branch has a `.noreturn` result
+/// doesn't tell: another path in it can go on.
+fn endOfBranches(ends: []const BranchEnd, branches: []const State) ?PathEnd {
+    var end: PathEnd = .left;
+    for (ends, branches) |branch_end, branch| switch (branch_end) {
+        .goes_on => end = .jumped,
+        .may_end => if (!branch.branch_returns.?.*) return null,
+        .ends => {},
+    };
+    return end;
+}
 
 /// A `cond_br` that checks for null or an error, where the branch without a value goes elsewhere, e.g.
 /// `orelse return` or `catch break`, or exits the program. If it is known that there is no value, the branch that needs
@@ -337,9 +392,8 @@ pub fn null_check_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !?PathEnd {
-    const end = try runCondBr(state, index, true_fn, false_fn, null, true);
-    // For localsAreStale. A check always has a condition otherwise.
-    if (end != null) state.results[index].inst_tag = .{ .cond_br = .{ .branch = false, .condition_idx = null } };
+    const end = try runCondBr(state, index, true_fn, false_fn, null, true, null);
+    if (end != null) markPathEnd(state, index);
     return end;
 }
 
@@ -399,7 +453,7 @@ pub fn counted_cond_br(
     if (!state.refinements.isCounted(loop_index)) return cond_br(state, index, true_fn, false_fn);
     const run = state.refinements.currentRun(loop_index);
     if (run != Refinements.rest_run and run >= runs) {
-        _ = try runCondBr(state, index, true_fn, false_fn, false, false);
+        _ = try runCondBr(state, index, true_fn, false_fn, false, false, null);
         return;
     }
 
@@ -413,7 +467,7 @@ pub fn counted_cond_br(
         .deferred_region_gids = .empty,
         .pre_loop_refinements = null, // nothing looks at it
     });
-    _ = try runCondBr(state, index, true_fn, false_fn, true, false);
+    _ = try runCondBr(state, index, true_fn, false_fn, true, false, null);
     var frame = ctx.loop_stack.pop().?;
     defer frame.deinit(ctx.allocator);
 
@@ -434,7 +488,8 @@ pub fn counted_cond_br(
 }
 
 /// `condition` is null unless only one of the branches runs. With `can_end`, a path that needs the
-/// value of a known null or error ends, and the result says how. Otherwise the result is null.
+/// value of a known null or error ends, and the result says how. The same goes for `ends` if the
+/// branches end themselves. Otherwise the result is null.
 fn runCondBr(
     state: State,
     comptime index: usize,
@@ -442,6 +497,7 @@ fn runCondBr(
     comptime false_fn: fn (State) anyerror!void,
     condition: ?bool,
     can_end: bool,
+    ends: ?*const [2]BranchEnd,
 ) !?PathEnd {
     const ctx = state.ctx;
     const results = state.results;
@@ -529,6 +585,13 @@ fn runCondBr(
         ctx.restoreExecutionPoint(saved_meta, saved_trace);
         if (!true_ran) path_end = try skipBranch(state, true_fn, true_state, false_state, can_end);
         if (!false_ran) path_end = try skipBranch(state, false_fn, false_state, true_state, can_end);
+    } else if (ends) |branch_ends| {
+        path_end = endOfBranches(branch_ends, &.{ true_state, false_state });
+        if (can_end and path_end == .jumped) {
+            // The code after a null check is skipped for the branch with the value
+            const with_value: usize = if (needsValue(state, true_results[0].inst_tag.?.cond_br)) 0 else 1;
+            if (branch_ends[with_value] == .goes_on) path_end = null;
+        }
     }
 
     // Restore ctx.meta for the merge - errors should point to the cond_br location
@@ -905,6 +968,28 @@ pub fn switch_br(
     comptime index: usize,
     comptime case_fns: anytype,
 ) !void {
+    _ = try runSwitchBr(state, index, case_fns, null);
+}
+
+/// Like `ending_cond_br`, for a switch.
+pub fn ending_switch_br(
+    state: State,
+    comptime index: usize,
+    comptime case_fns: anytype,
+    comptime ends: [case_fns.len]BranchEnd,
+) !?PathEnd {
+    const end = try runSwitchBr(state, index, case_fns, &ends);
+    if (end != null) markPathEnd(state, index);
+    return end;
+}
+
+/// The result is null without `ends`. With it, the caller ends the path.
+fn runSwitchBr(
+    state: State,
+    comptime index: usize,
+    comptime case_fns: anytype,
+    ends: ?[]const BranchEnd,
+) !?PathEnd {
     // Large switch statements (e.g., byte-based tokenizers) need higher branch limit
     @setEvalBranchQuota(100000);
 
@@ -974,8 +1059,10 @@ pub fn switch_br(
     // Record base_len BEFORE creating void - branches may have created entities at same indices
     const branch_base_len: Gid = @intCast(state.refinements.list.items.len);
 
+    const path_end = if (ends) |branch_ends| endOfBranches(branch_ends, &branch_states) else null;
+
     // Check if ALL switch branches are unreachable (returned or noreturn)
-    var all_branches_unreachable = true;
+    var all_branches_unreachable = ends == null;
     inline for (0..num_cases) |i| {
         if (!tag.branchIsUnreachable(branch_states[i])) {
             all_branches_unreachable = false;
@@ -1027,6 +1114,7 @@ pub fn switch_br(
             try parent_modified.appendSlice(ctx.allocator, branch_modified[i].items);
         }
     }
+    return path_end;
 }
 
 /// Execute a loop_switch_br (labeled switch with continue :state support).

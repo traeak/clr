@@ -860,6 +860,43 @@ test "a null check ends the path if the null is known" {
     try std.testing.expectError(error.NullUnwrap, null_check.run(known, known_null_branches.fails));
 }
 
+const ending_branches = struct {
+    fn goesOn(_: State) !void {}
+
+    fn ends(state: State) !void {
+        Inst.endPath(state, .left);
+    }
+
+    /// Another path in the branch goes on
+    fn mayExit(state: State) !void {
+        try Inst.apply(state, 1, .{ .unreach = .{} });
+    }
+
+    fn run(comptime true_fn: fn (State) anyerror!void, comptime false_fn: fn (State) anyerror!void, comptime branch_ends: [2]Inst.BranchEnd) !?Inst.PathEnd {
+        var ctx, var refinements = initTest();
+        defer ctx.deinit();
+        defer refinements.deinit();
+        var results: [3]Inst = @splat(.{});
+        var state = testState(&ctx, &results, &refinements);
+        state.return_gid = try refinements.appendEntity(.{ .scalar = .{} });
+        const end = try Inst.ending_cond_br(state, 0, true_fn, false_fn, branch_ends);
+        var switch_results: [3]Inst = @splat(.{});
+        var switch_state = testState(&ctx, &switch_results, &refinements);
+        switch_state.return_gid = state.return_gid;
+        try std.testing.expectEqual(end, try Inst.ending_switch_br(switch_state, 0, .{ true_fn, false_fn }, branch_ends));
+        return end;
+    }
+};
+
+test "branches end the path if every branch that can end did" {
+    const branches = ending_branches;
+    try std.testing.expectEqual(.left, try branches.run(branches.ends, branches.ends, .{ .may_end, .may_end }));
+    try std.testing.expectEqual(.left, try branches.run(branches.ends, branches.mayExit, .{ .may_end, .ends }));
+    try std.testing.expectEqual(.jumped, try branches.run(branches.goesOn, branches.ends, .{ .goes_on, .may_end }));
+    try std.testing.expectEqual(null, try branches.run(branches.ends, branches.goesOn, .{ .may_end, .may_end }));
+    try std.testing.expectEqual(null, try branches.run(branches.ends, branches.mayExit, .{ .may_end, .may_end }));
+}
+
 test "a function without a reached return doesn't return" {
     var ctx, var refinements = initTest();
     defer ctx.deinit();

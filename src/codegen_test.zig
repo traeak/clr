@@ -1660,6 +1660,45 @@ test "a null check only skips the rest of a block that something breaks from" {
     }
 }
 
+/// Generates `block: { if (c) { <may exit>; break :block; } else <otherwise>; }; dbg; return`
+fn endingBranchLines(arena: std.mem.Allocator, condition: Tag, otherwise: Tag) []const u8 {
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    const zero = @as(Air.Inst.Index, @enumFromInt(0)).toRef();
+    const br: Data = .{ .br = .{ .block_inst = @enumFromInt(1), .operand = zero } };
+    const stmt: Data = .{ .dbg_stmt = .{ .line = 1, .column = 1 } };
+    const tags: []const Tag = &.{ condition, .block, .cond_br, .unreach, .br, otherwise, .dbg_stmt, .ret_safe };
+    const data: []const Data = &.{
+        if (condition == .dbg_stmt) stmt else .{ .un_op = zero },
+        .{ .ty_pl = .{ .ty = no_type, .payload = 6 } },
+        .{ .pl_op = .{ .operand = zero, .payload = 8 } },
+        .{ .no_op = {} },
+        br,
+        if (otherwise == .br) br else .{ .un_op = zero },
+        stmt,
+        .{ .un_op = zero },
+    };
+    const extra: []const u32 = &.{ 1, 4, 0, 1, 6, 7, 1, 2, 2, 1, 0, 3, 4, 5 };
+    const info = testFnInfo(arena, &name_map, &empty_field_map, tags, data, extra, &.{});
+    return codegen.generateFunction(42, "test.main", &info, 10, "test.zig");
+}
+
+test "branches that can all end skip the rest of the function" {
+    initTestAllocator();
+    defer deinitTestAllocator();
+    var arena = clr_allocator.newArena();
+    defer arena.deinit();
+
+    const ending = endingBranchLines(arena.allocator(), .dbg_stmt, .ret_safe);
+    try expectInOrder(ending, &.{ "    end: {\n", "    if (try Inst.ending_cond_br(state, 2, fn_42_cond_br_true_2, fn_42_cond_br_false_2, .{ .may_end, .ends }) != null) break :end;\n", "(state, 6, .{ .dbg_stmt", "(state, 7, .{ .ret_safe", "    }\n    try Inst.mergeEarlyReturns(state);\n" });
+
+    // The other branch goes on right after the block
+    const going_on = endingBranchLines(arena.allocator(), .dbg_stmt, .br);
+    try expectInOrder(going_on, &.{"    try Inst.cond_br(state, 2, fn_42_cond_br_true_2, fn_42_cond_br_false_2);\n"});
+    // The same if only the branch with a value can end
+    const for_value = endingBranchLines(arena.allocator(), .is_non_null, .br);
+    try expectInOrder(for_value, &.{"    _ = try Inst.null_check_br(state, 2, fn_42_cond_br_true_2, fn_42_cond_br_false_2);\n"});
+}
+
 fn expectInOrder(result: []const u8, lines: []const []const u8) !void {
     var pos: usize = 0;
     for (lines) |line| {

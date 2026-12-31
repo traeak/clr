@@ -898,3 +898,226 @@ load test_helper
     [[ "$output" =~ "called from freed_before.main" ]]
     [[ "$output" =~ "freed_before.zig:21:26)" ]]
 }
+
+@test "no error when both branches call a function that exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/if_helpers.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when both branches exit the program for a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/if_checks.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when one branch exits the program and the other calls a function that does" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/if_mixed_exit.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when one branch returns and the other calls a function that exits" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/if_mixed_return.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after one branch exits and the other leaves the block" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/if_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in if_break.main" ]]
+    [[ "$output" =~ "if_break.zig:33:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in if_break.main" ]]
+    [[ "$output" =~ "if_break.zig:32:21)" ]]
+    [[ "$output" =~ "originally allocated in if_break.create" ]]
+    [[ "$output" =~ "if_break.zig:8:36)" ]]
+    [[ "$output" =~ "called from if_break.main" ]]
+    [[ "$output" =~ "if_break.zig:27:26)" ]]
+}
+
+@test "no error when every case of a switch exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/switch_helpers.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when all nested branches exit the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/nested_if.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when the function that replaces a known null exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/orelse_helper.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when such a function exits the program inside of a branch" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/orelse_helper_unknown.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function exits the program with and without the value of an optional" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/capture.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop ends because both branches exit the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/in_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no leak when both branches exit the program before a free" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/live_alloc.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after only one branch exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/one_returns.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in one_returns.main" ]]
+    [[ "$output" =~ "one_returns.zig:31:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in one_returns.main" ]]
+    [[ "$output" =~ "one_returns.zig:30:21)" ]]
+    [[ "$output" =~ "originally allocated in one_returns.create" ]]
+    [[ "$output" =~ "one_returns.zig:8:36)" ]]
+    [[ "$output" =~ "called from one_returns.main" ]]
+    [[ "$output" =~ "one_returns.zig:29:26)" ]]
+}
+
+@test "detects double free after branches that exit the program on some paths" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/inner_breaks.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in inner_breaks.main" ]]
+    [[ "$output" =~ "inner_breaks.zig:40:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in inner_breaks.main" ]]
+    [[ "$output" =~ "inner_breaks.zig:39:21)" ]]
+    [[ "$output" =~ "originally allocated in inner_breaks.create" ]]
+    [[ "$output" =~ "inner_breaks.zig:8:36)" ]]
+    [[ "$output" =~ "called from inner_breaks.main" ]]
+    [[ "$output" =~ "inner_breaks.zig:38:26)" ]]
+}
+
+@test "detects double free after switch cases that exit the program on some paths" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/switch_inner_breaks.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in switch_inner_breaks.main" ]]
+    [[ "$output" =~ "switch_inner_breaks.zig:39:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in switch_inner_breaks.main" ]]
+    [[ "$output" =~ "switch_inner_breaks.zig:38:21)" ]]
+    [[ "$output" =~ "originally allocated in switch_inner_breaks.create" ]]
+    [[ "$output" =~ "switch_inner_breaks.zig:8:36)" ]]
+    [[ "$output" =~ "called from switch_inner_breaks.main" ]]
+    [[ "$output" =~ "switch_inner_breaks.zig:37:26)" ]]
+}
+
+@test "detects double free after a block that is left before both branches exit" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/earlier_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in earlier_break.main" ]]
+    [[ "$output" =~ "earlier_break.zig:34:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in earlier_break.main" ]]
+    [[ "$output" =~ "earlier_break.zig:33:21)" ]]
+    [[ "$output" =~ "originally allocated in earlier_break.create" ]]
+    [[ "$output" =~ "earlier_break.zig:8:36)" ]]
+    [[ "$output" =~ "called from earlier_break.main" ]]
+    [[ "$output" =~ "earlier_break.zig:27:26)" ]]
+}
+
+@test "detects double free after a branch in which both branches exit" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/in_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in in_branch.main" ]]
+    [[ "$output" =~ "in_branch.zig:33:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in in_branch.main" ]]
+    [[ "$output" =~ "in_branch.zig:32:21)" ]]
+    [[ "$output" =~ "originally allocated in in_branch.create" ]]
+    [[ "$output" =~ "in_branch.zig:8:36)" ]]
+    [[ "$output" =~ "called from in_branch.main" ]]
+    [[ "$output" =~ "in_branch.zig:27:26)" ]]
+}
+
+@test "detects double free before both branches exit the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/freed_before.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in freed_before.main" ]]
+    [[ "$output" =~ "freed_before.zig:29:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in freed_before.main" ]]
+    [[ "$output" =~ "freed_before.zig:28:21)" ]]
+    [[ "$output" =~ "originally allocated in freed_before.create" ]]
+    [[ "$output" =~ "freed_before.zig:8:36)" ]]
+    [[ "$output" =~ "called from freed_before.main" ]]
+    [[ "$output" =~ "freed_before.zig:27:26)" ]]
+}
+
+@test "detects double free after one branch exits and the other leaves the loop" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/loop_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in loop_break.main" ]]
+    [[ "$output" =~ "loop_break.zig:33:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in loop_break.main" ]]
+    [[ "$output" =~ "loop_break.zig:32:21)" ]]
+    [[ "$output" =~ "originally allocated in loop_break.create" ]]
+    [[ "$output" =~ "loop_break.zig:8:36)" ]]
+    [[ "$output" =~ "called from loop_break.main" ]]
+    [[ "$output" =~ "loop_break.zig:27:26)" ]]
+}
+
+@test "detects double free after one branch exits and the other continues the loop" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/loop_continue.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in loop_continue.main" ]]
+    [[ "$output" =~ "loop_continue.zig:34:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in loop_continue.main" ]]
+    [[ "$output" =~ "loop_continue.zig:33:21)" ]]
+    [[ "$output" =~ "originally allocated in loop_continue.create" ]]
+    [[ "$output" =~ "loop_continue.zig:8:36)" ]]
+    [[ "$output" =~ "called from loop_continue.main" ]]
+    [[ "$output" =~ "loop_continue.zig:27:26)" ]]
+}
+
+@test "detects double free after a function in which both branches can exit" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/in_function.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in in_function.main" ]]
+    [[ "$output" =~ "in_function.zig:39:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in in_function.main" ]]
+    [[ "$output" =~ "in_function.zig:38:21)" ]]
+    [[ "$output" =~ "originally allocated in in_function.create" ]]
+    [[ "$output" =~ "in_function.zig:8:36)" ]]
+    [[ "$output" =~ "called from in_function.main" ]]
+    [[ "$output" =~ "in_function.zig:37:26)" ]]
+}
+
+@test "detects unwrap of a known null when the other branch exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/unreachable_other.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null in unreachable_other.main" ]]
+    [[ "$output" =~ "unreachable_other.zig:27:61)" ]]
+}
+
+@test "detects double free after one branch exits and the other leaves an outer block" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/outer_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:36:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:35:21)" ]]
+    [[ "$output" =~ "originally allocated in outer_break.create" ]]
+    [[ "$output" =~ "outer_break.zig:8:36)" ]]
+    [[ "$output" =~ "called from outer_break.main" ]]
+    [[ "$output" =~ "outer_break.zig:27:26)" ]]
+}
+
+@test "detects double free after one case exits and the other leaves the block" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/switch_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in switch_break.main" ]]
+    [[ "$output" =~ "switch_break.zig:36:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in switch_break.main" ]]
+    [[ "$output" =~ "switch_break.zig:35:21)" ]]
+    [[ "$output" =~ "originally allocated in switch_break.create" ]]
+    [[ "$output" =~ "switch_break.zig:8:36)" ]]
+    [[ "$output" =~ "called from switch_break.main" ]]
+    [[ "$output" =~ "switch_break.zig:27:26)" ]]
+}
+
+@test "no error when a function exits the program for every variant of a union" {
+    run compile_and_run "$TEST_CASES/null_safety/branches_end/union_switch.zig"
+    [ "$status" -eq 0 ]
+}

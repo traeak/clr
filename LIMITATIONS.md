@@ -213,7 +213,7 @@ Known gaps:
 - If a called function always exits the program, the code after the call is still analyzed if the function
   contains `try`, turns runtime safety off, or is called through a function pointer. If it should have
   returned a pointer to a struct, that code can stop the analyzer with a panic. The same happens if
-  every branch of an `if` or `switch` exits the program or calls a function that does.
+  every case of a labeled `switch` with `continue` exits the program or calls a function that does.
 - If branches store different functions in a function pointer, only one of them is analyzed.
 - An allocation made before a loop that only ends by exiting the program is reported as a leak, even if
   the loop frees it first.

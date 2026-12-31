@@ -4908,7 +4908,20 @@ pub fn _canEndProgram(tags: []const Tag) bool {
     return ends;
 }
 
-/// Finds what to skip after the null checks and calls of a generated function.
+/// How branches can end, and what to skip then.
+const BranchSkips = struct {
+    /// `Inst.BranchEnd` of each branch, in the order of the branch functions
+    ends: []const BranchEnd,
+    /// If every branch ended
+    left: ?Skip,
+    /// If only the branches that go on are left
+    jumped: ?Skip,
+};
+
+/// Same as `Inst.BranchEnd`
+const BranchEnd = enum { goes_on, may_end, ends };
+
+/// Finds what to skip after the null checks, branches and calls of a generated function.
 const NullChecks = struct {
     info: *const FnInfo,
     /// The instructions of the generated function
@@ -4948,10 +4961,78 @@ const NullChecks = struct {
 
         var skipped: Set = .empty;
         self.addAll(&skipped, for_value);
-        const skip = self.skipRest(cond_br, &skipped, for_null);
-        // Nothing in the block of the check comes after it
-        if (skip == .rest_of_block and skip.rest_of_block == self.parents.get(cond_br).?) return .nothing;
+        return self.skipOthers(cond_br, &skipped, for_null);
+    }
+
+    /// Like `skipRest`, for an instruction with branches. Nothing in its block comes after it.
+    fn skipOthers(self: *const NullChecks, inst: u32, skipped: *Set, other_branch: []const u32) Skip {
+        const skip = self.skipRest(inst, skipped, other_branch);
+        if (skip == .rest_of_block and skip.rest_of_block == self.parents.get(inst).?) return .nothing;
         return skip;
+    }
+
+    /// What to skip after a `cond_br` or `switch_br` if its branches turn out to end. Null if none of them can,
+    /// or if that changes nothing. The other cases are left to `skipAfter`.
+    fn skipAfterBranches(self: *const NullChecks, inst: u32) ?BranchSkips {
+        const info = self.info;
+        const arena = info.arena;
+        var bodies: std.ArrayListUnmanaged([]const u32) = .empty;
+        var with_value: ?usize = null;
+        switch (info.tags[inst]) {
+            .cond_br => {
+                if (info.counted.byCondBr(inst) != null) return null; // it is known which branch runs
+                const branches = extractCondBrBodies(inst, info.data, info.extra) orelse return null;
+                bodies.appendSlice(arena, &.{ branches.then, branches.@"else" }) catch @panic("out of memory");
+                if (info.data[inst].pl_op.operand.toIndex()) |condition| with_value = switch (info.tags[@intFromEnum(condition)]) {
+                    .is_non_null, .is_non_err => 0,
+                    .is_null => 1,
+                    else => null, // checks something else
+                };
+            },
+            .switch_br => {
+                const branches = extractSwitchBrBodies(arena, info.ip, inst, info.tags, info.data, info.extra) orelse return null;
+                for (branches.cases) |case| bodies.append(arena, case.body) catch @panic("out of memory");
+                if (branches.else_body.len > 0) bodies.append(arena, branches.else_body) catch @panic("out of memory");
+            },
+            else => return null, // has no branches
+        }
+
+        const ends = arena.alloc(BranchEnd, bodies.items.len) catch @panic("out of memory");
+        for (bodies.items, ends) |body, *end| end.* = branchEnd(info, body);
+        if (std.mem.indexOfScalar(BranchEnd, ends, .may_end) == null) return null;
+
+        // The branch with the value also ends if there is none
+        const goes_on = for (ends, 0..) |end, i| {
+            if (end == .goes_on and i != with_value) break true;
+        } else false;
+        var result: BranchSkips = .{ .ends = ends, .left = null, .jumped = null };
+        if (!goes_on) {
+            var skipped: Set = .empty;
+            for (bodies.items) |body| self.addAll(&skipped, body);
+            result.left = self.skipOthers(inst, &skipped, &.{});
+        }
+        if (with_value) |value| {
+            if (ends[1 - value] != .ends) result.jumped = self.skipAfter(inst);
+        } else if (goes_on) {
+            var skipped: Set = .empty;
+            for (bodies.items, ends) |body, end| if (end != .goes_on) self.addAll(&skipped, body);
+            result.jumped = self.skipOthers(inst, &skipped, &.{});
+        }
+        // The others go on right after the branches
+        if (result.left == null and result.jumped.? == .nothing) return null;
+        return result;
+    }
+
+    fn branchEnd(info: *const FnInfo, body: []const u32) BranchEnd {
+        const inside: NullChecks = .init(info, body);
+        if (!inside.jumpsOut(&.empty)) return .ends;
+        var it = inside.all.keyIterator();
+        while (it.next()) |idx| switch (info.tags[idx.*]) {
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => if (!isDebugCall(info.ip, info.data[idx.*])) return .may_end,
+            .ret, .ret_safe, .ret_load, .unreach => return .may_end,
+            else => {},
+        };
+        return .goes_on;
     }
 
     /// What to skip after a call if the function turns out not to return. Null if that can't be told
@@ -5645,23 +5726,30 @@ fn generateOneFunction(
         .sub => |s| s.body_indices,
     });
     var skips: std.AutoHashMapUnmanaged(u32, Skip) = .empty; // by cond_br or call
+    var branch_skips: std.AutoHashMapUnmanaged(u32, BranchSkips) = .empty; // by cond_br or switch_br
     var labels: std.AutoHashMapUnmanaged(u32, void) = .empty; // blocks to skip the rest of
     var label_function = false;
     for (stack.items) |instr| {
         if (instr.is_noop or instr.is_dotq_pattern or instr.remap_call_idx != null) continue;
-        const skip = switch (instr.tag) {
-            .cond_br => null_checks.skipAfter(instr.idx),
-            .call, .call_always_tail, .call_never_tail, .call_never_inline => null_checks.skipAfterCall(instr.idx),
-            else => null,
-        } orelse continue; // nothing to skip
-        skips.put(info.arena, instr.idx, skip) catch @panic("out of memory");
-        switch (skip) {
+        const targets: [2]?Skip = if (null_checks.skipAfterBranches(instr.idx)) |ending| targets: {
+            branch_skips.put(info.arena, instr.idx, ending) catch @panic("out of memory");
+            break :targets .{ ending.left, ending.jumped };
+        } else targets: {
+            const skip = switch (instr.tag) {
+                .cond_br => null_checks.skipAfter(instr.idx),
+                .call, .call_always_tail, .call_never_tail, .call_never_inline => null_checks.skipAfterCall(instr.idx),
+                else => null,
+            } orelse continue; // nothing to skip
+            skips.put(info.arena, instr.idx, skip) catch @panic("out of memory");
+            break :targets .{ skip, null };
+        };
+        for (targets) |target| switch (target orelse continue) { // doesn't end like this
             .nothing => {},
             .rest_of_block => |block| labels.put(info.arena, block, {}) catch @panic("out of memory"),
             .rest_of_function => if (item == .full) {
                 label_function = true;
             },
-        }
+        };
     }
     var open_labels: std.ArrayListUnmanaged(u32) = .empty;
     if (label_function) {
@@ -5702,7 +5790,9 @@ fn generateOneFunction(
                 line = generateDotQCondBrLine(info.arena, instr.idx, condition_idx);
             } else {
                 // Generate Inst.cond_br call with function references
-                line = if (skips.get(instr.idx)) |skip|
+                line = if (branch_skips.get(instr.idx)) |ending|
+                    generateEndingBrLine(info.arena, endingCondBrCall(info, instr.idx, func_index, ending.ends), ending, item.isSub())
+                else if (skips.get(instr.idx)) |skip|
                     generateNullCheckBrLine(info.arena, instr.idx, func_index, skip, item.isSub())
                 else
                     generateCondBrLine(info, instr.idx, func_index);
@@ -5712,7 +5802,10 @@ fn generateOneFunction(
             if (extractSwitchBrBodies(info.arena, info.ip, instr.idx, info.tags, info.data, info.extra)) |bodies| {
                 const has_else = bodies.else_body.len > 0;
                 const num_cases: u32 = @intCast(bodies.cases.len + @as(usize, if (has_else) 1 else 0));
-                line = generateSwitchBrLine(info.arena, instr.idx, func_index, num_cases);
+                line = if (branch_skips.get(instr.idx)) |ending|
+                    generateEndingBrLine(info.arena, endingSwitchBrCall(info.arena, instr.idx, func_index, ending.ends), ending, item.isSub())
+                else
+                    generateSwitchBrLine(info.arena, instr.idx, func_index, num_cases);
             } else {
                 // Fallback to noop if extraction fails
                 line = generateNoopLine(info.arena, instr.idx);
@@ -5807,6 +5900,53 @@ fn generateNullCheckBrLine(arena: std.mem.Allocator, cond_br_idx: u32, func_inde
         else
             clr_allocator.allocPrint(arena, "    if ({s}) |end| return Inst.endPath(state, end);\n", .{call}, null),
     };
+}
+
+/// Generate branches that skip the code after them if they ended.
+fn generateEndingBrLine(arena: std.mem.Allocator, call: []const u8, skips: BranchSkips, is_sub: bool) []const u8 {
+    const jumped = skips.jumped orelse return clr_allocator.allocPrint(arena, "    if (try {s} != null) {s};\n", .{ call, skipStatement(arena, skips.left.?, ".left", is_sub) }, call.len + 256);
+    const left = skips.left orelse return clr_allocator.allocPrint(arena, "    if (try {s} != null) {s};\n", .{ call, skipStatement(arena, jumped, ".jumped", is_sub) }, call.len + 256);
+    return clr_allocator.allocPrint(arena,
+        \\    if (try {s}) |end| switch (end) {{
+        \\        .left => {s},
+        \\        .jumped => {s},
+        \\    }};
+        \\
+    , .{ call, skipStatement(arena, left, ".left", is_sub), skipStatement(arena, jumped, ".jumped", is_sub) }, call.len + 512);
+}
+
+fn skipStatement(arena: std.mem.Allocator, skip: Skip, end: []const u8, is_sub: bool) []const u8 {
+    return switch (skip) {
+        .nothing => "{}",
+        .rest_of_block => |block| clr_allocator.allocPrint(arena, "break :end_{d}", .{block}, null),
+        .rest_of_function => |rest| if (!is_sub)
+            "break :end"
+        else if (rest.jumped_before)
+            "return"
+        else
+            clr_allocator.allocPrint(arena, "return Inst.endPath(state, {s})", .{end}, null),
+    };
+}
+
+fn endingCondBrCall(info: *const FnInfo, inst: u32, func_index: u32, ends: []const BranchEnd) []const u8 {
+    const condition = info.data[inst].pl_op.operand.toIndex();
+    const is_null_check = if (condition) |idx| switch (info.tags[@intFromEnum(idx)]) {
+        .is_non_null, .is_null, .is_non_err => true,
+        else => false,
+    } else false;
+    return clr_allocator.allocPrint(info.arena, "Inst.{s}(state, {d}, fn_{d}_cond_br_true_{d}, fn_{d}_cond_br_false_{d}, .{{ .{s}, .{s} }})", .{
+        if (is_null_check) "ending_null_check_br" else "ending_cond_br", inst, func_index, inst, func_index, inst, @tagName(ends[0]), @tagName(ends[1]),
+    }, null);
+}
+
+fn endingSwitchBrCall(arena: std.mem.Allocator, inst: u32, func_index: u32, ends: []const BranchEnd) []const u8 {
+    var functions: []const u8 = "";
+    var names: []const u8 = "";
+    for (ends, 0..) |end, i| {
+        functions = clr_allocator.allocPrint(arena, "{s} fn_{d}_switch_case_{d}_{d},", .{ functions, func_index, i, inst }, functions.len + 128);
+        names = clr_allocator.allocPrint(arena, "{s} .{s},", .{ names, @tagName(end) }, names.len + 32);
+    }
+    return clr_allocator.allocPrint(arena, "Inst.ending_switch_br(state, {d}, .{{{s} }}, .{{{s} }})", .{ inst, functions, names }, functions.len + names.len + 128);
 }
 
 /// Generate the check after a call that skips the code after it if the function didn't return.
