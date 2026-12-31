@@ -793,6 +793,12 @@ const known_null_branches = struct {
         try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = 8 } });
         try Inst.apply(state, 5, .{ .unreach = .{} });
     }
+    fn exits(state: State) anyerror!void {
+        try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = 8 } });
+        // The result of a call that doesn't return
+        state.results[4].refinement = try state.refinements.appendEntity(.{ .void = {} });
+        try Inst.apply(state, 5, .{ .unreach = .{} });
+    }
 
     fn run(comptime otherwise: fn (State) anyerror!void) !void {
         var ctx, var refinements = initTest();
@@ -848,6 +854,8 @@ test "a null check ends the path if the null is known" {
     try std.testing.expectEqual(.left, try null_check.run(known, known_null_branches.returns));
     try std.testing.expectEqual(0, known_null_branches.needs_value_runs);
     try std.testing.expectEqual(.jumped, try null_check.run(known, known_null_branches.jumpsToOuterBlock));
+    try std.testing.expectEqual(0, known_null_branches.needs_value_runs);
+    try std.testing.expectEqual(.left, try null_check.run(known, known_null_branches.exits));
     try std.testing.expectEqual(0, known_null_branches.needs_value_runs);
     try std.testing.expectError(error.NullUnwrap, null_check.run(known, known_null_branches.fails));
 }

@@ -4,6 +4,20 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Checks that exit the program
+
+**Date:** 2026-12-30
+
+- **Code after `orelse std.process.exit(1)` was analyzed even if the optional is always null**, with the same
+  panic for lists as below. Codegen now also skips it. A path that ends like this isn't checked
+  for leaks. `orelse unreachable` and `orelse @panic` are still reported.
+  (`test/cases/null_safety/program_exits/`)
+- **A function that returns early and otherwise exits or panics stopped the analyzer with a panic.** This was a
+  mistake in the previous fix: with a single returning path, the locals of the rest of the function
+  referred to a table that was replaced. (`test/cases/allocator_safety/early_return/`)
+
+---
+
 ## Fix: Checks that always leave
 
 **Date:** 2026-12-30

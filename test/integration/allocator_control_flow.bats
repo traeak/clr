@@ -221,3 +221,31 @@ load test_helper
     [[ "$output" =~ "error union unwrap of error path in catch_unreachable.main" ]]
     [[ "$output" =~ "catch_unreachable.zig:15:18)" ]]
 }
+
+@test "no error when a function returns early or exits the program" {
+    run compile_and_run "$TEST_CASES/allocator_safety/early_return/returns_or_exits.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a function returns early or panics" {
+    run compile_and_run "$TEST_CASES/allocator_safety/early_return/returns_or_panics.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after a function returns early or exits the program" {
+    run compile_and_run "$TEST_CASES/allocator_safety/early_return/returns_or_exits_double.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in returns_or_exits_double.main" ]]
+    [[ "$output" =~ "returns_or_exits_double.zig:27:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in returns_or_exits_double.main" ]]
+    [[ "$output" =~ "returns_or_exits_double.zig:26:21)" ]]
+    [[ "$output" =~ "originally allocated in returns_or_exits_double.create" ]]
+    [[ "$output" =~ "returns_or_exits_double.zig:7:36)" ]]
+    [[ "$output" =~ "called from returns_or_exits_double.main" ]]
+    [[ "$output" =~ "returns_or_exits_double.zig:23:26)" ]]
+}
+
+@test "no error when catch exits the program for a function that always fails" {
+    run compile_and_run "$TEST_CASES/allocator_safety/known_error/catch_exit.zig"
+    [ "$status" -eq 0 ]
+}

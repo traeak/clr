@@ -3557,6 +3557,11 @@ pub fn splatMergeEarlyReturns(
     // the result. Merging would copy the global and the returned pointer to an allocation apart.
     if (early_returns.len == 1 and !hasFinalReturn(results)) {
         std.mem.swap(Refinements, refinements, early_returns[0].refinements);
+        // The rest of the function doesn't return, so what its locals refer to is gone. Arguments are
+        // older than the path.
+        for (results) |*inst| {
+            if (inst.inst_tag == null or inst.inst_tag.? != .arg) inst.refinement = null;
+        }
         // The path can have returned from a loop. Only the loops that the caller is in still run.
         std.mem.swap(@TypeOf(refinements.counted_runs), &refinements.counted_runs, &early_returns[0].refinements.counted_runs);
         return;
@@ -6932,7 +6937,10 @@ test "a single returning path keeps an allocation shared by a slot and the resul
     early.at(slot_gid).pointer.info.to = target;
     early.at(return_gid).pointer.info.to = target;
 
-    var results = [_]Inst{.{ .refinement = slot_gid }};
+    // The rest of the function doesn't return, e.g. it panics. Its locals are only in the other table.
+    _ = try refinements.appendEntity(.{ .scalar = .{} });
+    const local = try refinements.appendEntity(.{ .scalar = .{} });
+    var results = [_]Inst{ .{ .refinement = slot_gid, .inst_tag = .{ .arg = .{ .value = slot_gid, .name_id = 0 } } }, .{ .refinement = local } };
     var early_state = testState(&ctx, &results, &early);
     early_state.return_gid = return_gid;
     try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{early_state}, base_gid);
@@ -6942,6 +6950,8 @@ test "a single returning path keeps an allocation shared by a slot and the resul
     try std.testing.expectEqual(slot_target, refinements.at(return_gid).pointer.info.to);
     try std.testing.expectEqual(@as(usize, 1), refinements.counted_runs.items.len);
     try std.testing.expectEqual(@as(usize, 7), refinements.counted_runs.items[0].loop);
+    try std.testing.expectEqual(slot_gid, results[0].refinement.?);
+    try std.testing.expectEqual(null, results[1].refinement);
 }
 
 test "early_return merge drops a target another path already freed" {

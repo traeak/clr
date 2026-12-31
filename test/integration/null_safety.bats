@@ -623,3 +623,118 @@ load test_helper
     run compile_and_run "$TEST_CASES/null_safety/list_exits/try_error.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no error when a known null at the end of a list exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/list.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a known null exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/plain.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no leak when a known null exits the program before a free" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/live_alloc.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a loop over a list exits the program at its end" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a known null calls a function that doesn't return" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/own_noreturn.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error when a called function exits the program for a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/helper_value.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects double free after a loop over a list that can exit the program" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/loop_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in loop_break.main" ]]
+    [[ "$output" =~ "loop_break.zig:26:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in loop_break.main" ]]
+    [[ "$output" =~ "loop_break.zig:25:21)" ]]
+    [[ "$output" =~ "originally allocated in loop_break.create" ]]
+    [[ "$output" =~ "loop_break.zig:7:36)" ]]
+    [[ "$output" =~ "called from loop_break.main" ]]
+    [[ "$output" =~ "loop_break.zig:16:26)" ]]
+}
+
+@test "detects double free after a branch that exits the program for a known null" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in branch.main" ]]
+    [[ "$output" =~ "branch.zig:25:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in branch.main" ]]
+    [[ "$output" =~ "branch.zig:24:21)" ]]
+    [[ "$output" =~ "originally allocated in branch.create" ]]
+    [[ "$output" =~ "branch.zig:7:36)" ]]
+    [[ "$output" =~ "called from branch.main" ]]
+    [[ "$output" =~ "branch.zig:16:26)" ]]
+}
+
+@test "detects double free after a branch calls a function that exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/helper_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in helper_branch.main" ]]
+    [[ "$output" =~ "helper_branch.zig:27:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in helper_branch.main" ]]
+    [[ "$output" =~ "helper_branch.zig:26:21)" ]]
+    [[ "$output" =~ "originally allocated in helper_branch.create" ]]
+    [[ "$output" =~ "helper_branch.zig:7:36)" ]]
+    [[ "$output" =~ "called from helper_branch.main" ]]
+    [[ "$output" =~ "helper_branch.zig:21:26)" ]]
+}
+
+@test "detects leak on a path that returns before a known null exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/leak_other_path.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak_other_path.main" ]]
+    [[ "$output" =~ "leak_other_path.zig:19:19)" ]]
+    [[ "$output" =~ "allocated in leak_other_path.create" ]]
+    [[ "$output" =~ "leak_other_path.zig:7:36)" ]]
+    [[ "$output" =~ "called from leak_other_path.main" ]]
+    [[ "$output" =~ "leak_other_path.zig:16:26)" ]]
+}
+
+@test "detects double free after a loop that breaks or exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/maybe_break.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in maybe_break.main" ]]
+    [[ "$output" =~ "maybe_break.zig:28:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in maybe_break.main" ]]
+    [[ "$output" =~ "maybe_break.zig:27:21)" ]]
+    [[ "$output" =~ "originally allocated in maybe_break.create" ]]
+    [[ "$output" =~ "maybe_break.zig:7:36)" ]]
+    [[ "$output" =~ "called from maybe_break.main" ]]
+    [[ "$output" =~ "maybe_break.zig:16:26)" ]]
+}
+
+@test "detects unwrap of a known null that panics" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/panic.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null in panic.main" ]]
+    [[ "$output" =~ "panic.zig:16:21)" ]]
+    [[ "$output" =~ "optional set to null in panic.main" ]]
+    [[ "$output" =~ "panic.zig:13:4)" ]]
+}
+
+@test "detects double free after a function returns before a known null exits the program" {
+    run compile_and_run "$TEST_CASES/null_safety/program_exits/helper_returned.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in helper_returned.main" ]]
+    [[ "$output" =~ "helper_returned.zig:25:21)" ]]
+    [[ "$output" =~ "'pointer' previously freed in helper_returned.main" ]]
+    [[ "$output" =~ "helper_returned.zig:24:21)" ]]
+    [[ "$output" =~ "originally allocated in helper_returned.create" ]]
+    [[ "$output" =~ "helper_returned.zig:7:36)" ]]
+    [[ "$output" =~ "called from helper_returned.main" ]]
+    [[ "$output" =~ "helper_returned.zig:22:26)" ]]
+}

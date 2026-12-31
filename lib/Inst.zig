@@ -321,14 +321,14 @@ pub fn cond_br(
 
 /// How a path ended at a null check.
 pub const PathEnd = enum {
-    /// It returned, or left a loop or its current run
+    /// It returned, exited the program, or left a loop or its current run
     left,
     /// It goes on at the end of a block around the check
     jumped,
 };
 
 /// A `cond_br` that checks for null or an error, where the branch without a value goes elsewhere, e.g.
-/// `orelse return` or `catch break`. If it is known that there is no value, the branch that needs
+/// `orelse return` or `catch break`, or exits the program. If it is known that there is no value, the branch that needs
 /// the value isn't run, and the caller has to skip the code that only this branch reaches. Null if
 /// there is nothing to skip.
 pub fn null_check_br(
@@ -337,7 +337,10 @@ pub fn null_check_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !?PathEnd {
-    return runCondBr(state, index, true_fn, false_fn, null, true);
+    const end = try runCondBr(state, index, true_fn, false_fn, null, true);
+    // For localsAreStale. A check always has a condition otherwise.
+    if (end != null) state.results[index].inst_tag = .{ .cond_br = .{ .branch = false, .condition_idx = null } };
+    return end;
 }
 
 /// End a branch or a loop body early, because `null_check_br` ended the path.
@@ -574,7 +577,7 @@ fn skipBranch(state: State, comptime branch_fn: fn (State) anyerror!void, branch
     const other_fails = !other.branch_returns.?.* and endsInUnreachable(other.results);
     if (can_end and !other_fails and needsValue(state, params) and !continuesAsIfChecked(state, params, other)) {
         branch.branch_returns.?.* = true;
-        return if (other.branch_returns.?.*) .left else .jumped;
+        return if (other.branch_returns.?.* or endsInCall(other.results)) .left else .jumped;
     }
     const block_idx = enclosingBlock(state.results, params.condition_idx.?);
     const goes_on = if (isWhileBody(state, block_idx))
@@ -634,17 +637,30 @@ fn continuesAsIfChecked(state: State, params: tag.CondBr, other: State) bool {
     };
 }
 
-/// Whether a path reached `unreachable` or a panic. A call that doesn't return, e.g.
-/// std.process.exit, is also followed by `.unreach`, but isn't an error.
+/// Whether a path reached `unreachable` or a panic.
 fn endsInUnreachable(results: []const Inst) bool {
+    const unreach = findUnreach(results) orelse return false;
+    return !followsCall(results, unreach);
+}
+
+/// Whether a path ended in a call that doesn't return, e.g. std.process.exit. That is also followed by
+/// `.unreach`, but isn't an error.
+fn endsInCall(results: []const Inst) bool {
+    const unreach = findUnreach(results) orelse return false;
+    return followsCall(results, unreach);
+}
+
+fn findUnreach(results: []const Inst) ?usize {
     for (results, 0..) |inst, i| {
         const inst_tag = inst.inst_tag orelse continue; // a call, or not reached
-        if (inst_tag != .unreach) continue;
-        const previous = results[i - 1]; // .cond_br is at index 0
-        const is_call = previous.refinement != null and (previous.inst_tag == null or previous.inst_tag.? == .noop);
-        return !is_call;
+        if (inst_tag == .unreach) return i;
     }
-    return false;
+    return null;
+}
+
+fn followsCall(results: []const Inst, unreach: usize) bool {
+    const previous = results[unreach - 1]; // .cond_br is at index 0
+    return previous.refinement != null and (previous.inst_tag == null or previous.inst_tag.? == .noop);
 }
 
 /// The last block that started before the condition of a branch. That is the block around the branches,
@@ -1727,13 +1743,17 @@ pub fn onFinish(state: State) !void {
 }
 
 /// Whether the function's own table describes no path that exists at runtime: it
-/// returned only from nested blocks, e.g. out of a while (true). Locals are then
-/// left as they were before those blocks ran. ret_safe has already checked them on
-/// each path; ret_load doesn't, so functions using ret_ptr are never exempt.
+/// returned only from nested blocks, e.g. out of a while (true), or a null check exited the
+/// program. Locals are then left as they were before those blocks ran. ret_safe has already checked
+/// them on each path; ret_load doesn't, so functions using ret_ptr are never exempt.
 fn localsAreStale(state: State) bool {
     const early_returns = state.early_returns orelse return false; // not tracked
-    if (early_returns.items.len == 0) return false;
-    return !tag.hasFinalReturn(state.results);
+    if (tag.hasFinalReturn(state.results)) return false;
+    if (early_returns.items.len > 0) return true;
+    return for (state.results) |inst| {
+        const inst_tag = inst.inst_tag orelse continue; // a call, or not reached
+        if (inst_tag == .cond_br and inst_tag.cond_br.condition_idx == null) break true; // see null_check_br
+    } else false;
 }
 
 /// Assert all refinements are valid (non-null for all results that have one).

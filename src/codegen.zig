@@ -4921,8 +4921,8 @@ const NullChecks = struct {
         }
     }
 
-    /// Null if this isn't a check for null or an error, or if the branch without a value doesn't go
-    /// anywhere else in the function, e.g. it exits the program.
+    /// Null if this isn't a check for null or an error. No branch simply continues after a check: it
+    /// jumps, returns or reaches `.unreach`, e.g. after exiting the program.
     fn skipAfter(self: *const NullChecks, cond_br: u32) ?Skip {
         const info = self.info;
         const condition = info.data[cond_br].pl_op.operand.toIndex() orelse return null; // a constant
@@ -4932,7 +4932,6 @@ const NullChecks = struct {
             .is_null => .{ bodies.then, bodies.@"else" },
             else => return null, // checks something else
         };
-        if (!self.leaves(for_null)) return null;
 
         var skipped: Set = .empty;
         self.addAll(&skipped, for_value);
@@ -4949,19 +4948,6 @@ const NullChecks = struct {
         // The null check itself tells whether its other branch jumps
         self.addAll(&skipped, for_null);
         return .{ .rest_of_function = .{ .jumped_before = self.jumpsOut(&skipped) } };
-    }
-
-    /// Whether a path leaves for another place in the function, or returns.
-    fn leaves(self: *const NullChecks, body: []const u32) bool {
-        var inside: Set = .empty;
-        self.addAll(&inside, body);
-        var it = inside.keyIterator();
-        while (it.next()) |idx| switch (self.info.tags[idx.*]) {
-            .ret, .ret_safe, .ret_load, .repeat, .switch_dispatch => return true,
-            .br => if (!inside.contains(self.target(idx.*))) return true,
-            else => {},
-        };
-        return false;
     }
 
     /// Whether something that isn't skipped jumps to the end of the block.

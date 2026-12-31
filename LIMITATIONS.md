@@ -208,10 +208,12 @@ Known gaps:
 ### Known Nulls
 
 - Code that only runs if a known null has a value isn't analyzed, so errors in it are missed.
-- Code after `orelse std.process.exit(1)` is analyzed even if the optional is always null, so errors are
-  reported in code that never runs. If the optional points to a type that contains pointers to
-  itself, that code can stop the analyzer with a panic. `orelse return error.Failed` only skips the
-  code if nothing can stand in for the value, e.g. in a list.
+- `orelse return error.Failed` only skips the code after it if nothing can stand in for the value, e.g. in a
+  list.
+- If a called function always exits the program, the code after the call is still analyzed. If the
+  function should have returned a pointer to a struct, that code can stop the analyzer with a panic.
+- An allocation made before a loop that only ends by exiting the program is reported as a leak, even if
+  the loop frees it first.
 - `try` with a function that always fails is reported as an unwrap of an error.
 - A function that stores a new allocation in a global and also returns it gives a false leak, unless its
   only return is in a branch.

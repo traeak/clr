@@ -1577,8 +1577,9 @@ test "the body of a block runs before what follows the block, whatever its indic
     }
 }
 
-/// Generates `outer: { [earlier_break: if (c) break :outer;] const v = optional orelse <return or break :outer>; dbg }; dbg`
-fn nullCheckLines(arena: std.mem.Allocator, earlier_break: bool, breaks: bool) []const u8 {
+/// Generates `outer: { [earlier_break: if (c) break :outer;] const v = optional orelse <otherwise>; dbg }; dbg`
+/// where `.br` stands for `break :outer`
+fn nullCheckLines(arena: std.mem.Allocator, earlier_break: bool, otherwise: Tag) []const u8 {
     var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     const at = struct {
         fn ref(i: u32) Air.Inst.Ref {
@@ -1588,7 +1589,7 @@ fn nullCheckLines(arena: std.mem.Allocator, earlier_break: bool, breaks: bool) [
             return .{ .br = .{ .block_inst = @enumFromInt(block), .operand = ref(0) } };
         }
     };
-    const tags: []const Tag = &.{ .dbg_stmt, .block, .block, .is_non_null, .cond_br, .br, if (breaks) .br else .ret_safe, .dbg_stmt, .dbg_stmt, .ret_safe, .block, .cond_br, .br, .br };
+    const tags: []const Tag = &.{ .dbg_stmt, .block, .block, .is_non_null, .cond_br, .br, otherwise, .dbg_stmt, .dbg_stmt, .ret_safe, .block, .cond_br, .br, .br };
     const stmt: Data = .{ .dbg_stmt = .{ .line = 1, .column = 1 } };
     const data: []const Data = &.{
         stmt,
@@ -1597,7 +1598,7 @@ fn nullCheckLines(arena: std.mem.Allocator, earlier_break: bool, breaks: bool) [
         .{ .un_op = at.ref(0) },
         .{ .pl_op = .{ .operand = at.ref(3), .payload = 14 } },
         at.br(2),
-        if (breaks) at.br(1) else .{ .un_op = at.ref(0) },
+        if (otherwise == .br) at.br(1) else .{ .un_op = at.ref(0) },
         stmt,
         stmt,
         .{ .un_op = at.ref(0) },
@@ -1614,14 +1615,17 @@ fn nullCheckLines(arena: std.mem.Allocator, earlier_break: bool, breaks: bool) [
     return codegen.generateFunction(42, "test.main", &info, 10, "test.zig");
 }
 
-test "a null check that returns skips the rest of the function" {
+test "a null check that returns or exits the program skips the rest of the function" {
     initTestAllocator();
     defer deinitTestAllocator();
     var arena = clr_allocator.newArena();
     defer arena.deinit();
 
-    const result = nullCheckLines(arena.allocator(), false, false);
-    try expectInOrder(result, &.{ "    end: {\n", "if (try Inst.null_check_br(state, 4, fn_42_cond_br_true_4, fn_42_cond_br_false_4) != null) break :end;\n", "(state, 7, .{ .dbg_stmt", "(state, 8, .{ .dbg_stmt", "(state, 9, .{ .ret_safe", "    }\n    try Inst.mergeEarlyReturns(state);\n" });
+    // A call that doesn't return is followed by `.unreach`
+    for ([_]Tag{ .ret_safe, .unreach }) |otherwise| {
+        const result = nullCheckLines(arena.allocator(), false, otherwise);
+        try expectInOrder(result, &.{ "    end: {\n", "if (try Inst.null_check_br(state, 4, fn_42_cond_br_true_4, fn_42_cond_br_false_4) != null) break :end;\n", "(state, 7, .{ .dbg_stmt", "(state, 8, .{ .dbg_stmt", "(state, 9, .{ .ret_safe", "    }\n    try Inst.mergeEarlyReturns(state);\n" });
+    }
 }
 
 test "a null check only skips the rest of a block that something breaks from" {
@@ -1631,8 +1635,8 @@ test "a null check only skips the rest of a block that something breaks from" {
     defer arena.deinit();
 
     // The branch for null breaks from it, or an earlier branch does
-    for ([_][2]bool{ .{ false, true }, .{ true, false } }) |case| {
-        const result = nullCheckLines(arena.allocator(), case[0], case[1]);
+    for ([_]Tag{ .br, .ret_safe, .unreach }) |otherwise| {
+        const result = nullCheckLines(arena.allocator(), otherwise != .br, otherwise);
         try expectInOrder(result, &.{ "(state, 1, .{ .block", "    end_1: {\n", "(state, 4, fn_42_cond_br_true_4, fn_42_cond_br_false_4) != null) break :end_1;\n", "(state, 7, .{ .dbg_stmt", "    }\n", "(state, 8, .{ .dbg_stmt", "(state, 9, .{ .ret_safe" });
     }
 }
