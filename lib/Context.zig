@@ -52,9 +52,28 @@ loop_stack: std.ArrayListUnmanaged(LoopFrame),
 /// The blocks that are running and that a jump can leave early, innermost last. Like `loop_stack`, it is only
 /// about the running function.
 block_stack: std.ArrayListUnmanaged(BlockFrame) = .empty,
+/// The calls that are running, innermost last. Functions that call themselves are only followed as long as
+/// something is known about when that ends, see `Inst.recursesTooDeep`.
+active_calls: std.ArrayListUnmanaged(ActiveCall) = .empty,
+/// How many branches were decided by a known null, error or value so far, and how many weren't
+known_branches: usize = 0,
+unknown_branches: usize = 0,
+/// A recursion wasn't followed to its end. The outermost of its calls, as an index into `active_calls`.
+cut_recursion: ?usize = null,
+/// The branch that starts next was chosen because its condition is known
+branch_is_chosen: bool = false,
 /// While branches merge: entities from this one on were made in a branch, so another table can use the same
 /// number for something else. Null outside of merges.
 merge_base_len: ?u32 = null,
+
+pub const ActiveCall = struct {
+    function: *const anyopaque,
+    /// What the counters were when it started
+    known_branches: usize,
+    unknown_branches: usize,
+    /// How often the function was called again while this call runs. Only counted for its outermost call.
+    recursive_calls: usize = 0,
+};
 
 /// Collects the state of every path that ends a block, see `Inst.open_block`.
 pub const BlockFrame = struct {
@@ -183,6 +202,7 @@ pub fn deinit(self: *Context) void {
     self.loop_stack.deinit(self.allocator);
     for (self.block_stack.items) |*frame| frame.deinit(self.allocator);
     self.block_stack.deinit(self.allocator);
+    self.active_calls.deinit(self.allocator);
 }
 
 /// Build a full access path name for an instruction by walking the tag chain.

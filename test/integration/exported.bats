@@ -257,3 +257,19 @@ load test_helper
     [ "$status" -eq 0 ]
     [[ "$output" =~ "2 exported functions: 2 without errors" ]]
 }
+
+@test "no error if exported functions call themselves" {
+    run compile_library_and_run "$TEST_CASES/exported/accepts_recursion.zig"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "6 exported functions: 6 without errors" ]]
+}
+
+@test "detects errors in exported functions that call themselves" {
+    run compile_library_and_run "$TEST_CASES/exported/recursion.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in recursion.destroyTwice" ]]
+    [[ "$output" =~ "recursion.zig:8:" ]]
+    [[ "$output" =~ "memory leak in recursion.lose" ]]
+    [[ "$output" =~ "recursion.zig:15:" ]]
+    [[ "$output" =~ "2 exported functions: 0 without errors, 2 with an error" ]]
+}

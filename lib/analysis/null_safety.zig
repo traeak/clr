@@ -186,6 +186,7 @@ pub const NullSafety = union(enum) {
         const ns = opt_ref.optional.analyte.null_safety;
         // In an exported function, the safety check of `.?` doesn't make up for a missing check
         if (index != 0 and ns != null and ns.? == .unknown and valueIsFromC(state, opt_inst)) return;
+        if (index == 0 and ns != null and ns.?.isKnown()) ctx.known_branches += 1;
         if (ns != null and ns.? != .unknown) {
             // Branch functions apply cond_br at index 0. The safety check of `.?` applies it at
             // its own index, and has no branch to skip: optional_payload reports the known null.

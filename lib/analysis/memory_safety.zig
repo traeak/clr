@@ -1222,7 +1222,10 @@ pub const MemorySafety = union(enum) {
         const results = state.results;
         const refinements = state.refinements;
         // Branch functions apply cond_br at index 0
-        if (index == 0 and params.branch and checksKnownError(state, params)) return error.BranchCannotRun;
+        if (index == 0 and checksKnownError(state, params)) {
+            state.ctx.known_branches += 1;
+            if (params.branch) return error.BranchCannotRun;
+        }
         markSkippedHashMapIterator(state, params);
 
         // Only care about false branch (error path)

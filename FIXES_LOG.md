@@ -4,6 +4,21 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Feature: A limit for recursion
+
+**Date:** 2027-01-01
+
+- **A function that calls itself kept the analyzer running until its time or memory was used up, unless it knew
+  when the recursion ends.** Both branches of an unknown condition run, so the one with the recursive call was
+  always taken again. Now such a function is followed three levels deep, and the path that would go deeper ends
+  there, like one that exits the program. (`Inst.recursesTooDeep`, `test/cases/recursion/`)
+- Where something is known at each level, e.g. that a list goes on, the recursion is followed further: without a
+  limit if nothing else is unknown, and for 200 calls otherwise.
+- If no path returns, the code after the call is skipped. CLR prints a warning then.
+- What is missed is described in LIMITATIONS.md.
+
+---
+
 ## Fix: Constants whose fields are all null
 
 **Date:** 2027-01-01

@@ -210,13 +210,19 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
 
         // Call ALL possible target functions to get conservative analysis
         const saved_base_line = state.ctx.base_line;
+        var any_followed = choices.len == 0;
         for (choices) |func| {
+            if (recursesTooDeep(state.ctx, func)) continue; // the path with this target ends
+            any_followed = true;
+            try startCall(state.ctx, func);
             _ = try func(@ptrCast(state.ctx), @ptrCast(state.refinements), return_slot, arg_gids);
+            endCall(state, index, fqn);
             // Only one of them really runs
             if (choices.len > 1) tag.splatForgetValues(state.refinements);
         }
         // It can be any function
         if (choices.len == 0) tag.splatForgetValues(state.refinements);
+        if (!any_followed) state.results[index].refinement = try state.refinements.appendEntity(.noreturn);
         state.ctx.base_line = saved_base_line;
 
         return;
@@ -224,6 +230,14 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
 
     // Skip if called is null (shouldn't happen anymore, but keep for safety)
     if (@TypeOf(called) == @TypeOf(null)) return tag.splatForgetValues(state.refinements);
+
+    const function: *const anyopaque = if (@typeInfo(@TypeOf(called)) == .@"fn") &called else called;
+    if (recursesTooDeep(state.ctx, function)) {
+        // Like a function that exits: only paths that end the recursion earlier go on
+        state.results[index].refinement = try state.refinements.appendEntity(.noreturn);
+        return;
+    }
+    try startCall(state.ctx, function);
 
     // Direct call to known function
     // Save caller's base_line - callee will set its own
@@ -237,6 +251,71 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
     tag.splatCallReturn(state.refinements, return_gid);
     // Update result with actual returned GID (may differ from return_slot)
     state.results[index].refinement = return_gid;
+    endCall(state, index, fqn);
+}
+
+/// How many levels of a recursion are followed if nothing is known about when it ends
+const max_blind_levels = 3;
+/// How many calls a recursion can make if something is known at each level, but other branches could go either
+/// way. What is known can be about something else, and a function can call itself more than once. After that, it
+/// is followed as far as if nothing was known.
+const max_recursive_calls = 200;
+
+fn startCall(ctx: *Context, function: *const anyopaque) !void {
+    for (ctx.active_calls.items) |*active| {
+        if (active.function != function) continue;
+        active.recursive_calls += 1;
+        break; // the outermost one
+    }
+    try ctx.active_calls.append(ctx.allocator, .{
+        .function = function,
+        .known_branches = ctx.known_branches,
+        .unknown_branches = ctx.unknown_branches,
+    });
+}
+
+/// Whether another call of a function that is running already isn't followed. Both branches of a condition run
+/// unless it is known, so a recursion only ends where CLR knows something, e.g. that a list has no next node.
+fn recursesTooDeep(ctx: *Context, function: *const anyopaque) bool {
+    var known = ctx.known_branches;
+    var unknown = ctx.unknown_branches;
+    var blind: usize = 0; // innermost levels at which nothing was known
+    var only_blind = true;
+    var open: usize = 0; // levels with a branch that could go either way
+    var outermost: usize = undefined; // set if there is a level
+    var i = ctx.active_calls.items.len;
+    while (i > 0) {
+        i -= 1;
+        const active = ctx.active_calls.items[i];
+        if (active.function != function) continue;
+        if (active.known_branches != known) only_blind = false;
+        if (only_blind) blind += 1;
+        if (active.unknown_branches != unknown) open += 1;
+        known = active.known_branches;
+        unknown = active.unknown_branches;
+        outermost = i;
+    }
+    if (blind < max_blind_levels) {
+        if (open < max_blind_levels) return false;
+        if (ctx.active_calls.items[outermost].recursive_calls < max_recursive_calls) return false;
+    }
+    ctx.cut_recursion = @min(outermost, ctx.cut_recursion orelse outermost); // none was cut before
+    return true;
+}
+
+/// Called when a call ended. If a recursion in it was cut, and no path returned, then the code after the call is
+/// skipped, which would otherwise go unnoticed.
+fn endCall(state: State, index: usize, fqn: []const u8) void {
+    const ctx = state.ctx;
+    const ended = ctx.active_calls.items.len;
+    _ = ctx.active_calls.pop().?;
+    const outermost = ctx.cut_recursion orelse return; // the usual case
+    if (outermost < ended - 1) return; // the recursion goes on
+    ctx.cut_recursion = null;
+    if (!neverReturned(state, index)) return;
+    // Like when errors are printed, there is nothing to do if it fails
+    ctx.writer.print("WARNING: no end found for the recursion of {s}, so the code after this call isn't checked:\n", .{fqn}) catch {};
+    ctx.writer.print("  {s}:{d}\n", .{ ctx.meta.file, ctx.meta.line }) catch {};
 }
 
 fn rewriteMemAsBytesResult(state: State, index: usize, args: []const tag.Src) !void {
@@ -427,6 +506,7 @@ pub fn known_cond_br(
     condition: bool,
     comptime ends: [2]BranchEnd,
 ) !PathEnd {
+    state.ctx.known_branches += 1;
     const end = (try runCondBr(state, index, true_fn, false_fn, condition, false, &ends)).?;
     if (end == .left) markPathEnd(state, index);
     return end;
@@ -440,6 +520,7 @@ pub fn known_switch_br(
     case: usize,
     comptime ends: [case_fns.len]BranchEnd,
 ) !PathEnd {
+    state.ctx.known_branches += 1;
     const end = (try runSwitchBr(state, index, case_fns, &ends, case)).?;
     if (end == .left) markPathEnd(state, index);
     return end;
@@ -726,6 +807,7 @@ fn runCondBr(
     var true_ran = true;
     var false_ran = true;
     if (condition) |is_true| {
+        ctx.branch_is_chosen = true;
         if (is_true) try true_fn(true_state) else try false_fn(false_state);
         // Leave the other branch out of the merge
         if (is_true) false_returns = true else true_returns = true;
@@ -1209,6 +1291,7 @@ fn runSwitchBr(
     const saved_trace = ctx.captureTrace();
 
     // Execute all branches
+    if (known_case_index == null) ctx.unknown_branches += 1;
     inline for (0..num_cases) |i| {
         if (known_case_index == null or known_case_index.? == i) {
             try case_fns[i](branch_states[i]);
@@ -2109,6 +2192,48 @@ pub fn assertAllValid(refinements: *Refinements, results: []const Inst) void {
 // =============================================================================
 // Tests
 // =============================================================================
+
+test "a recursion is followed further if something is known at each level" {
+    var buffer: [64]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buffer);
+    var ctx = Context.init(std.testing.allocator, &discarding.writer);
+    defer ctx.deinit();
+    const function: *const u8 = &buffer[0];
+    const other: *const u8 = &buffer[1];
+
+    for (0..max_blind_levels) |_| {
+        try std.testing.expect(!recursesTooDeep(&ctx, function));
+        try startCall(&ctx, function);
+        try startCall(&ctx, other); // functions can also call each other
+        ctx.unknown_branches += 1;
+    }
+    try std.testing.expect(recursesTooDeep(&ctx, function));
+    ctx.known_branches += 1;
+    for (max_blind_levels..max_recursive_calls + 1) |_| {
+        try std.testing.expect(!recursesTooDeep(&ctx, function));
+        try startCall(&ctx, function);
+        ctx.known_branches += 1;
+        ctx.unknown_branches += 1;
+    }
+    try std.testing.expect(recursesTooDeep(&ctx, function));
+    // The limit is for all calls together, so returning from some doesn't allow more
+    for (0..100) |_| _ = ctx.active_calls.pop();
+    try std.testing.expect(recursesTooDeep(&ctx, function));
+    try std.testing.expectEqual(@as(?usize, 0), ctx.cut_recursion);
+}
+
+test "a recursion without unknown branches has no limit" {
+    var buffer: [64]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buffer);
+    var ctx = Context.init(std.testing.allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    for (0..2 * max_recursive_calls) |_| {
+        try std.testing.expect(!recursesTooDeep(&ctx, &buffer));
+        try startCall(&ctx, &buffer);
+        ctx.known_branches += 1;
+    }
+}
 
 /// Test helper to create a State for testing
 fn testState(ctx: *Context, results: []Inst, refinements: *Refinements) State {

@@ -2311,7 +2311,12 @@ pub const CondBr = struct {
     /// `index` is 0 at the start of a branch function. The safety check of `.?` has no
     /// branch functions and applies this at its own index.
     pub fn apply(self: @This(), state: State, index: usize) !void {
-        try splat(.cond_br, state, index, self);
+        const ctx = state.ctx;
+        const is_chosen = ctx.branch_is_chosen;
+        ctx.branch_is_chosen = false;
+        const known_before = ctx.known_branches;
+        try splat(.cond_br, state, index, self); // the analyses count what they know
+        if (index == 0 and !is_chosen and ctx.known_branches == known_before) ctx.unknown_branches += 1;
     }
 };
 

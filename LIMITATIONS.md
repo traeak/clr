@@ -312,6 +312,21 @@ If there is also a `main`, it is checked as before, in addition to the exported 
 than 120 seconds, or that uses something CLR doesn't support, is listed as one that it can't check, and the others are
 still checked. Any of these outcomes makes the analyzer exit with 1.
 
+### Recursion
+
+A function that calls itself, directly or through others, is only followed for three levels if nothing is known
+about when the recursion ends. Without that limit, it would never stop, because both branches of an unknown
+condition are checked. Deeper levels are assumed to do nothing new, so these aren't found:
+
+- errors that need more than three levels, e.g. a double free by the first and the fifth one
+- what a deeper level leaves behind, if it differs from what the first three do
+
+If something is known at each level, like the next node of a list that the program built, CLR goes on: without a
+limit if every condition is known, and for 200 calls in total otherwise.
+
+If none of the levels that are followed returns, CLR prints `WARNING: no end found for the recursion of ...` and
+doesn't check the code after the call.
+
 ### Known Values
 
 CLR knows the value of an integer or boolean in a field of a struct variable, like the position of an
