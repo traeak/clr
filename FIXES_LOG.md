@@ -4,6 +4,23 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Exported functions that took longer than 120 seconds
+
+**Date:** 2027-01-01
+
+- **Libraries with large globals were too slow to check.** CLR describes what every global can lead to, and then went
+  through all of it for each value in each branch. None of the changes affects what is reported.
+- `merge` in `memory_safety.zig` looked for the optionals that hold an allocation in every branch that didn't free it. This
+  took up to 98% of the time, but only matters if another branch freed it (`anyBranchKeeps`).
+- `checkEarlyReturnLeaks` and `onFinish` only collect what arguments and globals lead to if something can leak at all
+  (`anyCanLeak`), and visit each value once for all globals together.
+- The allocator of the analyzer no longer records a stack trace for each allocation (`core.DebugAllocator`), and
+  `Refinements.clone` copies the table at once.
+- In urtz, 16 of the 27 exported functions in `server/main.zig` took longer than 120 seconds. Now all of them finish.
+- Test: `exported.bats`, "checks exported functions of a library with large globals in time".
+
+---
+
 ## Feature: Exported functions
 
 **Date:** 2027-01-01

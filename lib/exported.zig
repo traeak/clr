@@ -232,7 +232,7 @@ pub const Function = struct {
 
 /// Check a function with any arguments and any values in globals. Exits if there is an error.
 fn run(program: *const Program, function: *const Function) void {
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    var gpa: core.DebugAllocator = .init;
     defer _ = gpa.deinit();
     var buffer: [4096]u8 = undefined;
     var file_writer = core.stdoutWriter(&buffer);

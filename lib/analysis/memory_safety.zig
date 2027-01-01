@@ -809,6 +809,12 @@ pub const MemorySafety = union(enum) {
         const results = state.results;
         const ctx = state.ctx;
 
+        // Iterate over local variables (results array) and check for unfreed allocations.
+        // This ensures we only check reachable allocations, not ones inside null optionals.
+        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements, ctx.traceDepth());
+        defer ctx.allocator.free(local_pointers);
+        if (!anyCanLeak(refinements, local_pointers)) return; // most functions end here, and the rest takes long
+
         // Collect GIDs reachable from the return value (these will be marked as returned)
         var returned_reachable = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer returned_reachable.deinit();
@@ -819,7 +825,9 @@ pub const MemorySafety = union(enum) {
             .inst => |idx| {
                 if (results[idx].refinement) |src_gid| {
                     collectReachableGids(refinements, src_gid, &returned_reachable);
-                    collectReachableAllocations(refinements, src_gid, &returned_alloc_ids);
+                    var visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+                    defer visited.deinit();
+                    collectReachableAllocations(refinements, src_gid, &returned_alloc_ids, &visited);
                 }
             },
             // Interned/fnptr returns don't contain allocations
@@ -831,19 +839,21 @@ pub const MemorySafety = union(enum) {
         defer arg_reachable.deinit();
         var arg_alloc_ids = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer arg_alloc_ids.deinit();
+        var arg_visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer arg_visited.deinit();
 
         for (results) |inst| {
             const any_tag = inst.inst_tag orelse continue;
             if (any_tag != .arg) continue;
             const arg_gid = inst.refinement orelse continue;
             collectReachableGids(refinements, arg_gid, &arg_reachable);
-            collectReachableAllocations(refinements, arg_gid, &arg_alloc_ids);
+            collectReachableAllocations(refinements, arg_gid, &arg_alloc_ids, &arg_visited);
         }
         for (results) |inst| {
             const gid = inst.refinement orelse continue;
             if (gid >= state.base_gid) continue;
             collectReachableGids(refinements, gid, &arg_reachable);
-            collectReachableAllocations(refinements, gid, &arg_alloc_ids);
+            collectReachableAllocations(refinements, gid, &arg_alloc_ids, &arg_visited);
         }
 
         // Collect GIDs reachable from globals (allocations stored there aren't leaks)
@@ -851,19 +861,17 @@ pub const MemorySafety = union(enum) {
         defer global_reachable.deinit();
         var global_alloc_ids = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer global_alloc_ids.deinit();
+        var global_visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer global_visited.deinit();
 
         if (refinements.global_cutoff) |cutoff| {
             for (0..cutoff) |gid_usize| {
                 const gid: Gid = @intCast(gid_usize);
                 collectReachableGids(refinements, gid, &global_reachable);
-                collectReachableAllocations(refinements, gid, &global_alloc_ids);
+                collectReachableAllocations(refinements, gid, &global_alloc_ids, &global_visited);
             }
         }
 
-        // Iterate over local variables (results array) and check for unfreed allocations.
-        // This ensures we only check reachable allocations, not ones inside null optionals.
-        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements, ctx.traceDepth());
-        defer ctx.allocator.free(local_pointers);
         for (local_pointers) |gid| {
             const pointee_gid = refinements.at(gid).pointer.info.to;
 
@@ -903,6 +911,16 @@ pub const MemorySafety = union(enum) {
             }
             return reportMemoryLeak(ctx, allocation);
         }
+    }
+
+    /// Whether one of the pointers refers to memory that has to be freed still. `orphaned` reports nothing for others.
+    fn anyCanLeak(refinements: *Refinements, pointers: []const Gid) bool {
+        for (pointers) |gid| {
+            const ms = getMemorySafety(refinements.at(refinements.at(gid).pointer.info.to)) orelse continue; // not tracked
+            if (ms != .allocated or ms.allocated.freed != null or ms.allocated.from_caller) continue;
+            if (refinements.at(ms.allocated.allocator_gid).allocator.deinit == null) return true;
+        }
+        return false;
     }
 
     fn hasEquivalentAllocationInSet(refinements: *Refinements, gids: *const std.AutoHashMap(Gid, void), allocation: Allocated) bool {
@@ -1432,16 +1450,25 @@ pub const MemorySafety = union(enum) {
             }
         }
 
+        // In main (stack depth 1), also check allocations stored in globals.
+        const in_main = ctx.traceDepth() == 1 and ctx.exported == null;
+
+        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements, null);
+        defer ctx.allocator.free(local_pointers);
+        if (!in_main and !anyCanLeak(refinements, local_pointers)) return; // see checkEarlyReturnLeaks
+
         // Build set of GIDs reachable from globals (allocations stored there aren't leaks)
         var global_reachable = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer global_reachable.deinit();
         var global_alloc_ids = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer global_alloc_ids.deinit();
+        var global_visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer global_visited.deinit();
         if (refinements.global_cutoff) |cutoff| {
             for (0..cutoff) |gid_usize| {
                 const gid: Gid = @intCast(gid_usize);
                 collectReachableGids(refinements, gid, &global_reachable);
-                collectReachableAllocations(refinements, gid, &global_alloc_ids);
+                collectReachableAllocations(refinements, gid, &global_alloc_ids, &global_visited);
             }
         }
 
@@ -1450,12 +1477,14 @@ pub const MemorySafety = union(enum) {
         defer arg_reachable.deinit();
         var arg_alloc_ids = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer arg_alloc_ids.deinit();
+        var arg_visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer arg_visited.deinit();
         for (results) |inst| {
             const any_tag = inst.inst_tag orelse continue;
             if (any_tag != .arg) continue;
             const arg_gid = inst.refinement orelse continue;
             collectReachableGids(refinements, arg_gid, &arg_reachable);
-            collectReachableAllocations(refinements, arg_gid, &arg_alloc_ids);
+            collectReachableAllocations(refinements, arg_gid, &arg_alloc_ids, &arg_visited);
         }
 
         // Build set of allocations reachable from return value (transferred to caller, not leaks).
@@ -1466,12 +1495,11 @@ pub const MemorySafety = union(enum) {
         var return_alloc_ids = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer return_alloc_ids.deinit();
         collectReachableGids(refinements, return_gid, &return_reachable);
-        collectReachableAllocations(refinements, return_gid, &return_alloc_ids);
+        var return_visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer return_visited.deinit();
+        collectReachableAllocations(refinements, return_gid, &return_alloc_ids, &return_visited);
 
         // Check for memory leaks via splatOrphaned.
-        // In main (stack depth 1), also check allocations stored in globals.
-        const in_main = ctx.traceDepth() == 1 and ctx.exported == null;
-
         // Build OrphanContext for function_end leak detection
         const orphan_ctx: core.OrphanContext = .{
             .function_end = .{
@@ -1485,8 +1513,6 @@ pub const MemorySafety = union(enum) {
         var checked_pointees = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer checked_pointees.deinit();
 
-        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements, null);
-        defer ctx.allocator.free(local_pointers);
         for (local_pointers) |idx| {
             if (locals_are_stale) break; // checked by ret_safe on every path
             const refinement = refinements.at(idx);
@@ -1844,18 +1870,15 @@ pub const MemorySafety = union(enum) {
         }
     }
 
-    /// Recursively collect allocation root GIDs from reachable allocated values.
-    fn collectReachableAllocations(refinements: *Refinements, gid: Gid, allocs: *std.AutoHashMap(Gid, void)) void {
-        var visited = std.AutoHashMap(Gid, void).init(refinements.list.allocator);
-        defer visited.deinit();
-        collectReachableAllocationsInner(refinements, gid, allocs, &visited);
-    }
 
     pub fn collectReachableAllocationsForTest(refinements: *Refinements, gid: Gid, allocs: *std.AutoHashMap(Gid, void)) void {
-        collectReachableAllocations(refinements, gid, allocs);
+        var visited = std.AutoHashMap(Gid, void).init(refinements.list.allocator);
+        defer visited.deinit();
+        collectReachableAllocations(refinements, gid, allocs, &visited);
     }
 
-    fn collectReachableAllocationsInner(
+    /// Recursively collect allocation root GIDs from reachable allocated values. What is in `visited` is in `allocs`.
+    fn collectReachableAllocations(
         refinements: *Refinements,
         gid: Gid,
         allocs: *std.AutoHashMap(Gid, void),
@@ -1875,7 +1898,7 @@ pub const MemorySafety = union(enum) {
                         .interned, .error_stub, .placeholder => null,
                     };
                     if (root_gid) |root| {
-                        collectReachableAllocationsInner(refinements, root, allocs, visited);
+                        collectReachableAllocations(refinements, root, allocs, visited);
                     }
                 }
                 // Check pointee for allocation
@@ -1885,7 +1908,7 @@ pub const MemorySafety = union(enum) {
                         allocs.put(allocationRootGid(p.info.to, ms.allocated), {}) catch return;
                     }
                 }
-                collectReachableAllocationsInner(refinements, p.info.to, allocs, visited);
+                collectReachableAllocations(refinements, p.info.to, allocs, visited);
             },
             .pointer_union => |p| {
                 for (p.members) |member| {
@@ -1895,30 +1918,30 @@ pub const MemorySafety = union(enum) {
                             .stack => |s| s.root_gid,
                             .interned, .error_stub, .placeholder => null,
                         };
-                        if (root_gid) |root| collectReachableAllocationsInner(refinements, root, allocs, visited);
+                        if (root_gid) |root| collectReachableAllocations(refinements, root, allocs, visited);
                     }
-                    collectReachableAllocationsInner(refinements, member.to, allocs, visited);
+                    collectReachableAllocations(refinements, member.to, allocs, visited);
                 }
             },
-            .optional => |o| collectReachableAllocationsInner(refinements, o.to, allocs, visited),
-            .errorunion => |e| collectReachableAllocationsInner(refinements, e.to, allocs, visited),
+            .optional => |o| collectReachableAllocations(refinements, o.to, allocs, visited),
+            .errorunion => |e| collectReachableAllocations(refinements, e.to, allocs, visited),
             .@"struct" => |s| {
                 for (s.fields) |field_gid| {
-                    collectReachableAllocationsInner(refinements, field_gid, allocs, visited);
+                    collectReachableAllocations(refinements, field_gid, allocs, visited);
                 }
             },
             .@"union" => |u| {
                 for (u.fields) |maybe_field_gid| {
                     if (maybe_field_gid) |field_gid| {
-                        collectReachableAllocationsInner(refinements, field_gid, allocs, visited);
+                        collectReachableAllocations(refinements, field_gid, allocs, visited);
                     }
                 }
             },
             .hashmap => |h| {
-                collectReachableAllocationsInner(refinements, h.metadata_gid, allocs, visited);
+                collectReachableAllocations(refinements, h.metadata_gid, allocs, visited);
                 for (h.entries) |entry| {
-                    collectReachableAllocationsInner(refinements, entry.key, allocs, visited);
-                    collectReachableAllocationsInner(refinements, entry.value, allocs, visited);
+                    collectReachableAllocations(refinements, entry.key, allocs, visited);
+                    collectReachableAllocations(refinements, entry.value, allocs, visited);
                 }
             },
             else => {},
@@ -2802,9 +2825,6 @@ pub const MemorySafety = union(enum) {
             else => getAnalytePtr(orig_ref),
         };
 
-        // Determine if this is a loop merge (where index 0 is the null case)
-        const is_loop_merge = comptime merge_tag == .loop;
-
         const BranchMemorySafety = struct {
             fn first(orig: Gid, branches_: []const ?State, branch_gids_: []const ?Gid) ?MemorySafety {
                 _ = orig;
@@ -2881,15 +2901,14 @@ pub const MemorySafety = union(enum) {
                                 if (first_freed == null) {
                                     first_freed = freed;
                                 }
-                            } else if ((!is_loop_merge or !heldBySkippedEntries(branch, branch_gid)) and
-                                !heldByNullInBranch(ctx, merge_tag, branch, branch_gid))
-                            {
-                                all_freed = false;
                             }
                         }
 
-                        // If all branches freed, propagate freed state
-                        if (all_freed and first_freed != null) {
+                        // If all branches freed, propagate freed state. Finding out whether the memory exists in
+                        // those that didn't takes long, so only do it if the answer matters.
+                        if (all_freed and first_freed != null and
+                            !anyBranchKeeps(ctx, merge_tag, branches, branch_gids))
+                        {
                             orig_alloc.freed = first_freed;
                         }
                         // Note: if only some branches freed, that's a leak in the
@@ -2912,6 +2931,24 @@ pub const MemorySafety = union(enum) {
                 orig_analyte.memory_safety = ms;
             }
         }
+    }
+
+    /// Whether an allocation still exists in a branch that didn't free it. It doesn't if only an optional that is null
+    /// there, or an entry that a loop skipped, would hold it. All branches that have it have `.allocated`.
+    fn anyBranchKeeps(ctx: *Context, comptime merge_tag: anytype, branches: []const ?State, branch_gids: []const ?Gid) bool {
+        for (branches, branch_gids) |branch_opt, branch_gid_opt| {
+            const branch = branch_opt orelse continue; // unreachable path
+            const gid = branch_gid_opt orelse continue; // doesn't exist in this branch, see merge
+            const ref = branch.refinements.at(gid);
+            switch (ref.*) {
+                .void, .noreturn, .unimplemented, .pointer_union => continue, // has no state, see merge
+                else => {},
+            }
+            if (getAnalytePtr(ref).memory_safety.?.allocated.freed != null) continue;
+            if (merge_tag == .loop and heldBySkippedEntries(branch, gid)) continue;
+            if (!heldByNullInBranch(ctx, merge_tag, branch, gid)) return true;
+        }
+        return false;
     }
 
     /// Handle orphaned entities detected during branch merge or function end.

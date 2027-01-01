@@ -378,7 +378,7 @@ test "epilogue generates correct output with typed return slot" {
         \\var file_writer: clr.FileWriter = undefined;
         \\
         \\pub fn main() void {
-        \\    var gpa: std.heap.DebugAllocator(.{}) = .init;
+        \\    var gpa: clr.DebugAllocator = .init;
         \\    defer _ = gpa.deinit();
         \\    const allocator = gpa.allocator();
         \\    clr.initAnalyses(allocator) catch |err| {

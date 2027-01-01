@@ -16,6 +16,7 @@ pub const Gid = Refinements.Gid;
 pub const GlobalDef = Refinements.GlobalDef;
 pub const FileWriter = @import("core.zig").FileWriter;
 pub const stdoutWriter = @import("core.zig").stdoutWriter;
+pub const DebugAllocator = @import("core.zig").DebugAllocator;
 const std = @import("std");
 const Analyte = @import("Analyte.zig");
 pub const initAnalyses = Analyte.initModules;

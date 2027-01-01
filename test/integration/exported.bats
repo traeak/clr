@@ -251,3 +251,9 @@ load test_helper
     [ "$status" -eq 0 ]
     [[ "$output" =~ "2 exported functions: 2 without errors" ]]
 }
+
+@test "checks exported functions of a library with large globals in time" {
+    run compile_library_and_run "$TEST_CASES/exported/accepts_large_globals.zig"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "2 exported functions: 2 without errors" ]]
+}

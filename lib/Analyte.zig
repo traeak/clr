@@ -66,6 +66,16 @@ pub fn copy(self: Analyte, allocator: std.mem.Allocator) error{OutOfMemory}!Anal
     return result;
 }
 
+/// Whether a plain copy would share memory with the original. Then `copy` is needed.
+pub fn ownsMemory(self: Analyte) bool {
+    inline for (comptime std.meta.fieldNames(Analyte)) |field_name| {
+        if (@field(self, field_name)) |value| {
+            if (@hasDecl(@TypeOf(value), "deinit")) return true;
+        }
+    }
+    return false;
+}
+
 /// Free allocated resources in analysis types (e.g., variant_safety.active_metas).
 pub fn deinit(self: Analyte, allocator: std.mem.Allocator) void {
     inline for (comptime std.meta.fieldNames(Analyte)) |field_name| {

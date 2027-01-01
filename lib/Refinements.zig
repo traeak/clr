@@ -1546,69 +1546,29 @@ pub fn appendEntity(self: *Refinements, value: Refinement) !Gid {
 /// Opcode handlers should not use this as a general value-copy mechanism.
 pub fn clone(self: *Refinements, allocator: Allocator) !Refinements {
     var new = Refinements.init(allocator);
-    try new.list.ensureTotalCapacity(self.list.items.len);
-    for (self.list.items) |item| {
-        switch (item) {
-            inline .@"struct", .@"union" => |data, ref_tag| {
-                // Deep copy fields
-                const new_fields = try allocator.alloc(@TypeOf(data.fields[0]), data.fields.len);
-                @memcpy(new_fields, data.fields);
-                // Deep copy analyte (handles variant_safety.active_metas slice duplication)
-                var copied = data;
-                copied.gid = INVALID_GID;
-                copied.analyte = try data.analyte.copy(allocator);
-                copied.fields = new_fields;
-                try new.list.append(@unionInit(Refinement, @tagName(ref_tag), copied));
+    try new.list.appendSlice(self.list.items);
+    // Entities that own memory get their own copy of it
+    for (new.list.items) |*item| {
+        switch (item.*) {
+            inline .@"struct", .@"union" => |*data| {
+                data.gid = INVALID_GID;
+                data.fields = try allocator.dupe(@TypeOf(data.fields[0]), data.fields);
             },
-            .fnptr => |data| {
-                // Deep copy choices array
-                const new_choices = try allocator.alloc(@import("lib.zig").FnInterpreter, data.choices.len);
-                @memcpy(new_choices, data.choices);
-                const new_analyte = try data.analyte.copy(allocator);
-                try new.list.append(.{ .fnptr = .{
-                    .gid = data.gid,
-                    .analyte = new_analyte,
-                    .multiplicity = data.multiplicity,
-                    .choices = new_choices,
-                } });
+            .fnptr => |*data| data.choices = try allocator.dupe(@import("lib.zig").FnInterpreter, data.choices),
+            .hashmap => |*data| data.entries = try allocator.dupe(Refinement.HashMapRef.Entry, data.entries),
+            .pointer_union => |*data| data.members = try allocator.dupe(Refinement.PointerInfo, data.members),
+            .scalar, .pointer, .optional, .errorunion, .recursive, .allocator, .noreturn, .void, .unimplemented => {},
+        }
+        switch (item.*) {
+            .noreturn, .void, .unimplemented => {}, // have no analyte
+            inline else => |*data| if (data.analyte.ownsMemory()) {
+                data.analyte = try data.analyte.copy(allocator);
             },
-            .hashmap => |data| {
-                var copied = data;
-                copied.analyte = try data.analyte.copy(allocator);
-                copied.entries = try allocator.dupe(Refinement.HashMapRef.Entry, data.entries);
-                try new.list.append(.{ .hashmap = copied });
-            },
-            // Deep copy analyte for types that have one - memory_safety state must be independent
-            .pointer => |data| {
-                var copied = data;
-                copied.analyte = try data.analyte.copy(allocator);
-                try new.list.append(.{ .pointer = copied });
-            },
-            .pointer_union => |data| {
-                const members = try allocator.alloc(Refinement.PointerInfo, data.members.len);
-                errdefer allocator.free(members);
-                @memcpy(members, data.members);
-                try new.list.append(.{ .pointer_union = .{
-                    .gid = data.gid,
-                    .analyte = try data.analyte.copy(allocator),
-                    .members = members,
-                } });
-            },
-            inline .scalar, .optional, .errorunion, .recursive, .allocator => |data, ref_tag| {
-                const new_analyte = try data.analyte.copy(allocator);
-                var new_data = data;
-                new_data.analyte = new_analyte;
-                try new.list.append(@unionInit(Refinement, @tagName(ref_tag), new_data));
-            },
-            // Types without analyte - just copy
-            .noreturn, .void, .unimplemented => try new.list.append(item),
         }
     }
-    // Copy global_map - GIDs are stable so we can just copy entries
-    var it = self.global_map.iterator();
-    while (it.next()) |entry| {
-        try new.global_map.put(entry.key_ptr.*, entry.value_ptr.*);
-    }
+    // GIDs are stable, so the entries stay the same
+    new.global_map.deinit();
+    new.global_map = try self.global_map.cloneWithAllocator(allocator);
     // Copy global_cutoff
     new.global_cutoff = self.global_cutoff;
     new.has_c_pointers = self.has_c_pointers;

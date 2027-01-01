@@ -29,6 +29,10 @@ pub fn dumpStackTrace(first_address: usize) void {
 /// Buffered file writer. Zig 0.16 moved files from std.fs to std.Io.
 pub const FileWriter = if (@hasDecl(std.Io, "File")) std.Io.File.Writer else std.fs.File.Writer;
 
+/// Allocator of the generated analyzers. It finds leaks and double frees of CLR itself. To see where they come from,
+/// remove the setting: recording a stack trace for each allocation took a third of the time.
+pub const DebugAllocator = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 });
+
 /// Writer the generated analyzers use to report on stdout. The caller must flush it.
 pub fn stdoutWriter(buffer: []u8) FileWriter {
     if (@hasDecl(std.Io, "File")) {

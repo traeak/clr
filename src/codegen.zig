@@ -7278,7 +7278,7 @@ fn epilogueNamed(declaration: []const u8, entrypoint_index: u32, return_type: ?[
         \\var file_writer: clr.FileWriter = undefined;
         \\
         \\{s}() void {{
-        \\    var gpa: std.heap.DebugAllocator(.{{}}) = .init;
+        \\    var gpa: clr.DebugAllocator = .init;
         \\    defer _ = gpa.deinit();
         \\    const allocator = gpa.allocator();
         \\    clr.initAnalyses(allocator) catch |err| {{
