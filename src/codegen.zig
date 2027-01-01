@@ -2276,7 +2276,7 @@ fn globalPlace(info: *const FnInfo, pointer: InternPool.Key.Ptr) ?Place {
             const nav = ip.getNav(nav_idx);
             const resolved = nav.resolved orelse return null; // nothing is known about it
             if (resolved.@"const") return null; // constants aren't tracked
-            if (!std.mem.startsWith(u8, nav.fqn.toSlice(ip), info.root_name)) return null; // only user globals are
+            if (!isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null; // only user globals are
             return .{ .nav_idx = nav_idx, .ty = resolved.type, .offset = pointer.byte_offset };
         },
         .field => |field| {
@@ -2333,6 +2333,13 @@ fn stepInto(info: *const FnInfo, place: *Place) bool {
     }
 }
 
+/// Whether a global belongs to the program, in any of its files and modules, and not to the standard library.
+pub fn isUserGlobal(maybe_zcu: ?*const compiler.Zcu, ip: *const InternPool, nav_idx: InternPool.Nav.Index, root_name: []const u8) bool {
+    const nav = ip.getNav(nav_idx);
+    const zcu = maybe_zcu orelse return std.mem.startsWith(u8, nav.fqn.toSlice(ip), root_name); // unit tests have no files
+    return zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod != zcu.std_mod;
+}
+
 /// Check if an interned value is a pointer to a user global variable.
 /// If so, register it and return the source string; otherwise return null.
 fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8 {
@@ -2353,7 +2360,6 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
 
     // Get the nav to check if it's a user global
     const nav = ip.getNav(nav_idx);
-    const fqn = nav.fqn.toSlice(ip);
 
     // Check if pointee is an allocator type - these need identity tracking for mismatch detection
     const resolved = nav.resolved orelse return null;
@@ -2361,7 +2367,7 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
     const is_allocator = isAllocatorType(ip, nav_type);
 
     // Only track user globals (starts with root module name), unless it's an allocator
-    if (!is_allocator and !std.mem.startsWith(u8, fqn, info.root_name)) return null;
+    if (!is_allocator and !isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null;
 
     // Check if it's a mutable variable (not a constant)
     // Constants are always defined, so we only track mutable vars - unless it's an allocator
@@ -2558,10 +2564,9 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
 
     // Get the nav to check if it's a user global
     const nav = ip.getNav(nav_idx);
-    const fqn = nav.fqn.toSlice(ip);
 
     // Only track user globals (starts with root module name)
-    if (!std.mem.startsWith(u8, fqn, info.root_name)) return null;
+    if (!isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null;
 
     // Get the type of the container (the global's type)
     const container_type = nav.resolved.?.type;

@@ -4,6 +4,17 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Globals in imported files
+
+**Date:** 2027-01-01
+
+- **The analyzer stopped if a function used a global of an imported file**, e.g. `settings.limit`. Only globals whose name
+  starts with the name of the root file were registered.
+- `isUserGlobal` in `src/codegen.zig` now decides by the module that the file belongs to, so all files of the program count.
+- Tests: `test/integration/several_files.bats`.
+
+---
+
 ## Fix: Operands of vector comparisons
 
 **Date:** 2027-01-01

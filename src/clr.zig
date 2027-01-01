@@ -792,12 +792,8 @@ fn updateNav(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, nav_index_raw: u32) 
     const type_tag = ip.zigTypeTag(resolved.type);
     if (type_tag == .@"fn") return;
 
-    // Get root module name to filter user code from stdlib
-    const root_name = zcu.root_mod.fully_qualified_name;
-    const fqn = nav.fqn.toSlice(ip);
-
     // Skip non-user globals (stdlib, compiler_rt, etc)
-    if (!std.mem.startsWith(u8, fqn, root_name)) return;
+    if (!clr_codegen.isUserGlobal(zcu, ip, nav_index, "")) return;
 
     // Create arena for type string generation
     var arena = clr_allocator.newArena();
