@@ -5095,6 +5095,12 @@ pub const MemorySafety = union(enum) {
         paintSpatialMemory(state.refinements, ref_idx, .{ .stack = .{ .trace = state.ctx.captureTrace(), .root_gid = null } });
     }
 
+    /// The pointer to the payload is a new value. What it points to is where the optional is.
+    pub fn optional_payload_ptr_set(state: State, index: usize, params: tag.OptionalPayloadPtrSet) !void {
+        _ = params;
+        paintSpatialMemory(state.refinements, state.results[index].refinement.?, .{ .stack = .{ .trace = state.ctx.captureTrace(), .root_gid = null } });
+    }
+
     /// Initialize memory_safety on global variables.
     /// Sets .interned on the pointer and recursively on the pointee.
     pub fn init_global(

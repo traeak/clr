@@ -474,7 +474,7 @@ pub const KnownValue = union(enum) {
             },
             .aggregate_init => untrackWrapped(state.refinements, state.results[index].refinement.?),
             .intcast, .intcast_safe => |t| cast(state, index, t),
-            .optional_payload_ptr_set, .unwrap_errunion_err_ptr, .addrspace_cast, .c_va_arg, .c_va_copy => |t| try hidePointers(state, t),
+            .unwrap_errunion_err_ptr, .addrspace_cast, .c_va_arg, .c_va_copy => |t| try hidePointers(state, t),
 
             // Can write any memory, or let other threads do it
             .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release, .atomic_store_seq_cst => forget_values(state.refinements),
@@ -482,7 +482,7 @@ pub const KnownValue = union(enum) {
             .c_va_start, .c_va_end, .runtime_nav_ptr, .inferred_alloc, .inferred_alloc_comptime => forget_values(state.refinements),
 
             // These only write memory that isn't tracked: unions, optionals, error unions and vectors
-            .set_union_tag, .errunion_payload_ptr_set, .vector_store_elem => {},
+            .set_union_tag, .errunion_payload_ptr_set, .optional_payload_ptr_set, .vector_store_elem => {},
 
             // A function that returns a constant can stand for a condition that isn't known, like a variable
             .ret_safe => {},

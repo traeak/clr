@@ -4,6 +4,18 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Structs returned in an optional
+
+**Date:** 2027-01-01
+
+- **The analyzer stopped for functions that return a struct literal in an optional**, like
+  `fn next() ?Pair { return .{ ... }; }`. Zig fills in the struct through `optional_payload_ptr_set`, which was handled
+  like an ordinary cast.
+- The new tag `OptionalPayloadPtrSet` returns a pointer to the payload and marks the optional as having a value.
+- Tests: `lib/tag.zig` ("optional_payload_ptr_set points to the payload"), `test/integration/returned_struct.bats`.
+
+---
+
 ## Fix: Const pointers to fields of globals
 
 **Date:** 2027-01-01

@@ -85,6 +85,19 @@ pub const NullSafety = union(enum) {
         result_ref.optional.analyte.null_safety = .{ .proven_non_null = state.ctx.meta };
     }
 
+    /// The optional gets a value. If the pointer can point to several, it isn't known which one does.
+    pub fn optional_payload_ptr_set(state: State, index: usize, params: tag.OptionalPayloadPtrSet) !void {
+        _ = index;
+        const ptr_gid = try Inst.srcToGid(state, params.src);
+        switch (state.refinements.at(ptr_gid).*) {
+            .pointer => |p| state.refinements.at(p.info.to).optional.analyte.null_safety = .{ .proven_non_null = state.ctx.meta },
+            .pointer_union => |p| for (p.members) |member| {
+                state.refinements.at(member.to).optional.analyte.null_safety = .unknown;
+            },
+            else => unreachable, // the tag handler panics for others
+        }
+    }
+
     /// bitcast from a pointer to an optional-pointer is taken to hold a value. It isn't proven:
     /// codegen uses wrap_optional for pointers that can't be null, and bitcast for e.g. C pointers.
     pub fn bitcast(state: State, index: usize, params: tag.Bitcast) !void {

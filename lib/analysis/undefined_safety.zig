@@ -318,6 +318,15 @@ pub const UndefinedSafety = union(enum) {
         // The payload's undefined state is already set from the error union
     }
 
+    pub fn optional_payload_ptr_set(state: State, index: usize, params: tag.OptionalPayloadPtrSet) !void {
+        _ = params;
+        // The pointer itself is defined. What it points to is set by stores.
+        switch (state.refinements.at(state.results[index].refinement.?).*) {
+            inline .pointer, .pointer_union => |*ptr| ptr.analyte.undefined_safety = .{ .defined = {} },
+            else => unreachable, // the tag handler makes one of these
+        }
+    }
+
     pub fn slice_ptr(state: State, index: usize, params: tag.SlicePtr) !void {
         _ = params;
         const results = state.results;

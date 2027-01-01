@@ -2026,6 +2026,35 @@ pub const WrapOptional = struct {
 };
 
 /// Entity operation: CREATE-PTR
+/// Makes an optional non-null and returns a pointer to its payload.
+///
+/// This is used to build up a struct in an optional, such as `return .{ ... };` in a function that returns `?S`.
+pub const OptionalPayloadPtrSet = struct {
+    /// Pointer to the optional
+    src: Src,
+
+    pub fn apply(self: @This(), state: State, index: usize) !void {
+        const refinements = state.refinements;
+        const ptr_gid = try Inst.srcToGid(state, self.src);
+        switch (refinements.at(ptr_gid).*) {
+            .pointer => |p| {
+                const optional = &refinements.at(p.info.to).optional;
+                optional.checked_null = false;
+                const payload_gid = optional.to;
+                _ = try Inst.clobberInst(refinements, state.results, index, .{ .pointer = .{ .info = .{ .to = payload_gid } } });
+            },
+            .pointer_union => |p| {
+                const members = try refinements.list.allocator.dupe(Refinement.PointerInfo, p.members);
+                for (members) |*member| member.* = .{ .to = refinements.at(member.to).optional.to };
+                _ = try Inst.clobberInst(refinements, state.results, index, .{ .pointer_union = .{ .members = members } });
+            },
+            else => |t| std.debug.panic("optional_payload_ptr_set: expected a pointer, got {s}", .{@tagName(t)}),
+        }
+        try splat(.optional_payload_ptr_set, state, index, self);
+    }
+};
+
+/// Entity operation: CREATE-PTR
 /// Creates pointer to error union payload.
 ///
 /// ErrunionPayloadPtrSet takes a pointer to an error union *(E!T) and returns
@@ -3113,7 +3142,7 @@ pub const AnyTag = union(enum) {
     is_err_ptr: UnOp(.is_err_ptr),
     is_non_err_ptr: UnOp(.is_non_err_ptr),
     error_set_has_value: UnOp(.error_set_has_value),
-    optional_payload_ptr_set: TransferOp,
+    optional_payload_ptr_set: OptionalPayloadPtrSet,
     unwrap_errunion_err_ptr: TransferOp,
 
     // Type conversions
@@ -7845,6 +7874,29 @@ test "an undefined global array still has elements" {
 
     const array = refinements.at(refinements.at(refinements.getGlobal(1).?).pointer.info.to).@"struct";
     try std.testing.expectEqual(array.fields[0], refinements.at(results[0].refinement.?).pointer.info.to);
+    refinements.testValid(0);
+}
+
+test "optional_payload_ptr_set points to the payload and makes the optional non-null" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    var results: [3]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    const pair: Type = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{ .{ .scalar = .{} }, .{ .scalar = .{} } } } };
+    try Inst.apply(state, 0, .{ .ret_ptr = .{ .ty = .{ .optional = .{ .to = &pair } } } });
+    try Inst.apply(state, 1, .{ .optional_payload_ptr_set = .{ .src = .{ .inst = 0 } } });
+    try Inst.apply(state, 2, .{ .struct_field_ptr = .{ .base = .{ .inst = 1 }, .field_index = 1, .ty = .{ .pointer = .{ .to = &.{ .scalar = .{} } } } } });
+
+    const optional = refinements.at(refinements.at(results[0].refinement.?).pointer.info.to).optional;
+    try std.testing.expectEqual(optional.to, refinements.at(results[1].refinement.?).pointer.info.to);
+    try std.testing.expect(splatPayloadPresent(&refinements, refinements.at(results[0].refinement.?).pointer.info.to));
+    try std.testing.expectEqual(refinements.at(optional.to).@"struct".fields[1], refinements.at(results[2].refinement.?).pointer.info.to);
     refinements.testValid(0);
 }
 
