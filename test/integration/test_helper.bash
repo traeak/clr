@@ -68,3 +68,21 @@ compile_and_run() {
     compile_air "$input" "$air_file" >/dev/null
     run_air "$air_file"
 }
+
+# Like compile_and_run, for a program without main. CLR checks each of its exported functions.
+# Usage: compile_library_and_run <input.zig>
+compile_library_and_run() {
+    local input="$1"
+    local air_file="${TEST_TEMP}/$(basename "$input" .zig).air.zig"
+
+    "$ZIG_COMPILER" build-lib \
+        -fair-out="$LIBCLR" \
+        -ofmt=air \
+        -femit-bin="$air_file" \
+        -fno-valgrind \
+        --cache-dir "$TEST_TEMP/.zig-local-cache" \
+        --global-cache-dir "$TEST_TEMP/.zig-global-cache" \
+        -lc \
+        "$input" >/dev/null 2>&1
+    run_air "$air_file"
+}

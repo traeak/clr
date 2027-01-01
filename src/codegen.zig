@@ -2014,9 +2014,52 @@ fn activeUnionFieldIndex(ip: *const InternPool, interned_idx: InternPool.Index) 
 
 /// Register the global that a constant refers to, if it is an address in one.
 fn registerAddress(info: *const FnInfo, interned_idx: InternPool.Index) void {
+    if (!info.with_extern) {
+        if (externNavOf(info.ip, interned_idx)) |nav_idx| return clr.registerExternAddress(@intFromEnum(interned_idx), @intFromEnum(nav_idx));
+    }
     if (tryFieldPtrRef(info, interned_idx) != null) return;
     if (tryGlobalRef(info, interned_idx) != null) return;
     tryGlobalPart(info, interned_idx);
+}
+
+fn isExternVariable(ip: *const InternPool, value: InternPool.Index) bool {
+    if (value == .none) return false; // only its type is known
+    const key = ip.indexToKey(value);
+    return key == .@"extern" and ip.indexToKey(key.@"extern".ty) != .func_type;
+}
+
+/// The variable of C code that a constant address leads to.
+fn externNavOf(ip: *const InternPool, interned_idx: InternPool.Index) ?InternPool.Nav.Index {
+    const pointer = switch (ip.indexToKey(interned_idx)) {
+        .ptr => |pointer| pointer,
+        .slice => |slice| return externNavOf(ip, slice.ptr),
+        else => return null, // not an address
+    };
+    return switch (pointer.base_addr) {
+        .nav => |nav_idx| if (isExternVariable(ip, (ip.getNav(nav_idx).resolved orelse return null).value)) nav_idx else null, // compile error
+        .field => |field| externNavOf(ip, field.base),
+        else => null, // e.g. the payload of an optional
+    };
+}
+
+/// Link the addresses of C variables that functions use to these variables. Runs after all functions are generated.
+pub fn linkExternAddresses(zcu: *const compiler.Zcu, addresses: []const u32) void {
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    var field_map: FieldHashMap = .empty;
+    const info: FnInfo = .{
+        .arena = clr_allocator.allocator(),
+        .name_map = &name_map,
+        .field_map = &field_map,
+        .ip = &zcu.intern_pool,
+        .tags = &.{},
+        .data = &.{},
+        .extra = &.{},
+        .param_names = &.{},
+        .root_name = zcu.root_mod.fully_qualified_name,
+        .zcu = zcu,
+        .with_extern = true,
+    };
+    for (addresses) |address| registerAddress(&info, @enumFromInt(address));
 }
 
 /// A place in a global that a constant address leads to.
@@ -2275,8 +2318,12 @@ fn globalPlace(info: *const FnInfo, pointer: InternPool.Key.Ptr) ?Place {
         .nav => |nav_idx| {
             const nav = ip.getNav(nav_idx);
             const resolved = nav.resolved orelse return null; // nothing is known about it
-            if (resolved.@"const") return null; // constants aren't tracked
-            if (!isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null; // only user globals are
+            if (isExternVariable(ip, resolved.value)) {
+                if (!info.with_extern) return null; // see linkExternAddresses
+            } else {
+                if (resolved.@"const") return null; // constants aren't tracked
+                if (!isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null; // only user globals are
+            }
             return .{ .nav_idx = nav_idx, .ty = resolved.type, .offset = pointer.byte_offset };
         },
         .field => |field| {
@@ -2367,11 +2414,12 @@ fn tryGlobalRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const u8
     const is_allocator = isAllocatorType(ip, nav_type);
 
     // Only track user globals (starts with root module name), unless it's an allocator
-    if (!is_allocator and !isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null;
+    const is_extern = info.with_extern and isExternVariable(ip, resolved.value);
+    if (!is_allocator and !is_extern and !isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null;
 
     // Check if it's a mutable variable (not a constant)
     // Constants are always defined, so we only track mutable vars - unless it's an allocator
-    if (!is_allocator and resolved.@"const") return null; // Skip constants (but not allocators)
+    if (!is_allocator and !is_extern and resolved.@"const") return null; // Skip constants (but not allocators)
 
     // Skip field pointers - these should be handled by tryFieldPtrRef
     // A field pointer has non-zero byte_offset OR points to a different type than the nav's type
@@ -2565,8 +2613,9 @@ fn tryFieldPtrRef(info: *const FnInfo, interned_idx: InternPool.Index) ?[]const 
     // Get the nav to check if it's a user global
     const nav = ip.getNav(nav_idx);
 
-    // Only track user globals (starts with root module name)
-    if (!isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null;
+    // Only track user globals (starts with root module name), and variables of C code if they are wanted
+    const is_extern = info.with_extern and isExternVariable(ip, nav.resolved.?.value);
+    if (!is_extern and !isUserGlobal(info.zcu, ip, nav_idx, info.root_name)) return null;
 
     // Get the type of the container (the global's type)
     const container_type = nav.resolved.?.type;
@@ -7038,9 +7087,119 @@ fn formatChildInfo(children: clr.ChildInfo) []const u8 {
 
 /// Generate epilogue with imports and main function
 pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []const []const u8) []u8 {
-    // Generate the global_defs array from registered globals
-    const globals_count = clr.getGlobalsCount();
+    return epilogueNamed("pub fn main", entrypoint_index, return_type, param_types);
+}
+
+/// What `emitExported` leaves out: the imports, the globals, and `main` of the program if it has one.
+pub fn epilogueExported(entrypoint_index: ?u32, return_type: ?[]const u8, param_types: []const []const u8) []const u8 {
+    if (entrypoint_index) |idx| return epilogueNamed("fn runMain", idx, return_type, param_types);
+    return clr_allocator.allocPrint(clr_allocator.allocator(), "{s}\n{s}", .{ epilogue_imports, formatGlobalDefs() }, formatGlobalDefs().len + 1024);
+}
+
+const epilogue_imports =
+    \\const std = @import("std");
+    \\const clr = @import("clr");
+    \\const Context = clr.Context;
+    \\const Inst = clr.Inst;
+    \\const Refinements = clr.Refinements;
+    \\const Gid = clr.Gid;
+    \\const Src = clr.Src;
+    \\const State = clr.State;
+    \\
+;
+
+/// The start of the generated analyzer for a program with exported functions: the table of these functions, and
+/// what they can find in globals.
+pub fn emitExported(
+    functions: []const clr.ExportedFunction,
+    variables: []const clr.GlobalInfo,
+    has_main: bool,
+    /// The generated functions and types
+    texts: []const []const u8,
+    name_map: *std.AutoHashMapUnmanaged(u32, []const u8),
+    field_map: *clr.FieldHashMap,
+    ip: *const InternPool,
+) []const u8 {
+    const allocator = clr_allocator.allocator();
+    var table: Text = .{};
+    table.add("const exported_functions = [_]clr.exported.Function{\n");
+    for (functions) |function| {
+        table.print("    .{{ .name = \"{s}\", .file = \"{s}\", .line = {d}, .run = &fn_{d}, .param_types = &.{{", .{ function.name, function.file, function.line, function.func_index }, function.name.len + function.file.len + 256);
+        for (function.param_types, 0..) |param_type, i| {
+            if (i > 0) table.add(", ");
+            table.add(param_type);
+        }
+        table.add("}, .return_type = ");
+        table.add(function.return_type);
+        table.add(" },\n");
+    }
+    table.add("};\n\nconst exported_program: clr.exported.Program = .{\n    .getName = &getName,\n    .getFieldId = &getFieldId,\n    .getType = &getType,\n    .initGlobals = &initGlobals,\n");
+    table.add(if (has_main) "    .main = &runMain,\n" else "    .main = null,\n");
+    table.add("    .variables = &.{\n");
+    for (variables) |variable| {
+        const nav_type: InternPool.Index = @enumFromInt(variable.variable_type.?); // the caller only passes variables
+        const ty = typeToStringForGlobal(allocator, ip, nav_type);
+        table.print("        .{{ .ip_idx = {d}, .ty = {s} }},\n", .{ variable.ip_idx, ty }, ty.len + 64);
+    }
+    table.add("    },\n};\n\n");
+
+    // Describe the types that are only named, and those that these descriptions name in turn
+    var described: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    addNamedTypes(&described, table.list.items);
+    for (texts) |text| addNamedTypes(&described, text);
+    table.add("fn getType(type_id: u32) ?*const clr.Type {\n    return switch (type_id) {\n");
+    var next: usize = 0;
+    while (next < described.count()) : (next += 1) {
+        const type_id = described.keys()[next];
+        const type_str = typeToString(name_map, field_map, allocator, ip, @enumFromInt(type_id));
+        addNamedTypes(&described, type_str);
+        table.print("        {d} => &{s},\n", .{ type_id, type_str }, type_str.len + 64);
+    }
+    table.add("        else => null,\n    };\n}\n\n");
+
+    const parts_init = formatGlobalParts(clr.linkedGlobalParts(allocator), clr.linkedNestedOptionals(), clr.linkedGlobalTargets(), clr.linkedNestedTargets());
+    table.add("fn initGlobals(allocator: std.mem.Allocator, ctx: *Context) Refinements {\n");
+    if (clr.getGlobalsCount() > 0) {
+        table.add(if (parts_init.len > 0) "    var refinements" else "    const refinements");
+        table.add(" = Refinements.initWithGlobals(allocator, ctx, &global_defs);\n");
+        table.add(parts_init);
+        table.add("    return refinements;\n}\n\n");
+    } else {
+        table.add("    _ = ctx;\n    return Refinements.init(allocator);\n}\n\n");
+    }
+    table.add("pub fn main() void {\n    clr.exported.runAll(&exported_program, &exported_functions);\n}\n\n");
+    return table.list.items;
+}
+
+/// Collects generated code.
+const Text = struct {
+    list: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn add(self: *Text, text: []const u8) void {
+        self.list.appendSlice(clr_allocator.allocator(), text) catch @panic("out of memory");
+    }
+
+    fn print(self: *Text, comptime format: []const u8, args: anytype, size_hint: usize) void {
+        self.add(clr_allocator.allocPrint(clr_allocator.allocator(), format, args, size_hint));
+    }
+};
+
+/// Add the types that a description only refers to by their index.
+pub fn addNamedTypes(types: *std.AutoArrayHashMapUnmanaged(u32, void), text: []const u8) void {
+    const prefix = ".{ .recursive = ";
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, prefix)) |start| {
+        rest = rest[start + prefix.len ..];
+        var type_id: u32 = 0;
+        var len: usize = 0;
+        while (rest[len] >= '0' and rest[len] <= '9') : (len += 1) type_id = type_id * 10 + (rest[len] - '0');
+        types.put(clr_allocator.allocator(), type_id, {}) catch @panic("out of memory");
+    }
+}
+
+fn formatGlobalDefs() []const u8 {
     var global_defs_str: std.ArrayListUnmanaged(u8) = .empty;
+    // Generate the global_defs array from registered globals
     global_defs_str.appendSlice(clr_allocator.allocator(), "const global_defs = [_]clr.GlobalDef{") catch @panic("out of memory");
     var it = clr.getGlobalsIterator();
     while (it.next()) |g| {
@@ -7060,6 +7219,13 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
         global_defs_str.appendSlice(clr_allocator.allocator(), entry) catch @panic("out of memory");
     }
     global_defs_str.appendSlice(clr_allocator.allocator(), "\n};\n") catch @panic("out of memory");
+    return global_defs_str.items;
+}
+
+/// `declaration` is how the generated function starts.
+fn epilogueNamed(declaration: []const u8, entrypoint_index: u32, return_type: ?[]const u8, param_types: []const []const u8) []u8 {
+    const globals_count = clr.getGlobalsCount();
+    const global_defs = formatGlobalDefs();
 
     const parts_init = formatGlobalParts(
         clr.linkedGlobalParts(clr_allocator.allocator()),
@@ -7111,7 +7277,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
         \\var writer_buf: [4096]u8 = undefined;
         \\var file_writer: clr.FileWriter = undefined;
         \\
-        \\pub fn main() void {{
+        \\{s}() void {{
         \\    var gpa: std.heap.DebugAllocator(.{{}}) = .init;
         \\    defer _ = gpa.deinit();
         \\    const allocator = gpa.allocator();
@@ -7144,7 +7310,7 @@ pub fn epilogue(entrypoint_index: u32, return_type: ?[]const u8, param_types: []
         \\    }};
         \\}}
         \\
-    , .{ global_defs_str.items, init_call, parts_init, return_slot_init, args_init.items, entrypoint_index, args_ref }, global_defs_str.items.len + parts_init.len + return_slot_init.len + args_init.items.len + 4096);
+    , .{ global_defs, declaration, init_call, parts_init, return_slot_init, args_init.items, entrypoint_index, args_ref }, global_defs.len + parts_init.len + return_slot_init.len + args_init.items.len + 4096);
 }
 
 /// Generate a stub function for a missing call target

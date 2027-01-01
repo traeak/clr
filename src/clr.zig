@@ -82,6 +82,8 @@ pub const FnInfo = struct {
     /// Constant slices of globals that the current instruction uses, and whose elements have to be
     /// merged before. Null in unit tests.
     merged_slices: ?*std.ArrayListUnmanaged(u32) = null,
+    /// Also refer to variables of C code as globals, see linkExternAddresses
+    with_extern: bool = false,
 };
 
 pub const FuncMir = struct {
@@ -129,6 +131,8 @@ pub const GlobalInfo = struct {
     type_id: ?u32 = null, // Type ID for struct/union globals (used for field name lookup)
     loc: ?SourceLoc = null,
     children: ChildInfo = .{ .scalar = {} },
+    /// The index of the type, if the program can change the global
+    variable_type: ?u32 = null,
 };
 
 /// A step from a value to a part of it - mirrors Refinements.PartStep
@@ -165,6 +169,10 @@ var nav_globals: std.AutoHashMapUnmanaged(u32, GlobalInfo) = .empty;
 
 /// Maps the ip_idx of each pointer that refers to a whole global to the nav_idx of that global.
 var ip_to_nav: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+
+/// Constant addresses in variables of C code, by InternPool index, with the nav_idx of the variable. Only programs
+/// with exported functions use them, see registerExternVariables.
+var extern_addresses: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
 
 /// Constant addresses in globals, by InternPool index. applyNavGlobals adds other pointers to a whole
 /// global to these, and `global_part_roots` gets the global_registry key of each one's global.
@@ -219,6 +227,7 @@ pub fn resetGlobals() void {
     nav_globals = .empty;
     ip_to_nav = .empty;
     field_addresses = .empty;
+    extern_addresses = .empty;
     global_parts = .empty;
     global_part_roots = .empty;
     global_targets = .empty;
@@ -256,6 +265,13 @@ pub fn applyNavGlobals() void {
         global_registry.put(clr_allocator.allocator(), ip_idx, global) catch @panic("out of memory");
     }
     linkGlobalParts();
+}
+
+/// Record a constant address in a variable of C code.
+pub fn registerExternAddress(ip_idx: u32, nav_idx: u32) void {
+    globals_lock.lock();
+    defer globals_lock.unlock();
+    extern_addresses.put(clr_allocator.allocator(), ip_idx, nav_idx) catch @panic("out of memory");
 }
 
 /// Record a constant address in a global. The path has to stay valid until the analyzer is written.
@@ -430,6 +446,18 @@ pub fn linkedGlobalParts(allocator: std.mem.Allocator) []const LinkedPart {
         parts.append(allocator, .{ .ip_idx = ip_idx, .root = root, .part = part }) catch @panic("out of memory");
     }
     return parts.items;
+}
+
+/// The globals that the program can change, without the addresses that lead to the same one.
+pub fn linkedVariables(allocator: std.mem.Allocator) []const GlobalInfo {
+    var variables: std.ArrayListUnmanaged(GlobalInfo) = .empty;
+    var it = global_registry.valueIterator();
+    while (it.next()) |global| {
+        if (global.variable_type == null) continue; // it is constant
+        if (global_part_roots.get(global.ip_idx)) |root| if (root != global.ip_idx) continue; // listed as the root
+        variables.append(allocator, global.*) catch @panic("out of memory");
+    }
+    return variables.items;
 }
 
 /// The initial targets of global pointers that applyNavGlobals linked.
@@ -911,10 +939,91 @@ fn updateNav(_: c_anyopaque_t, pt_ptr: c_anyopaque_const_t, nav_index_raw: u32) 
         .type_id = type_id,
         .loc = .{ .file = file_path, .line = line, .column = column },
         .children = children,
+        .variable_type = if (resolved.@"const") null else @intFromEnum(nav_type),
     });
 }
 
 fn updateLineNumber(_: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: u32) callconv(.c) void {}
+
+/// A function that C code can call
+pub const ExportedFunction = struct {
+    func_index: u32,
+    name: []const u8,
+    file: []const u8,
+    line: u32,
+    return_type: []const u8,
+    param_types: []const []const u8,
+};
+
+/// Register the variables of C code that functions use. updateNav doesn't report them, because they have no value.
+/// Only exported functions are checked with any value in them.
+fn registerExternVariables(zcu: *Zcu) void {
+    const allocator = clr_allocator.allocator();
+    const ip = &zcu.intern_pool;
+    for (extern_addresses.values()) |nav_idx| {
+        if (nav_globals.contains(nav_idx)) continue; // has several addresses
+        const nav = ip.getNav(@enumFromInt(nav_idx));
+        const resolved = nav.resolved.?; // it was when the address was registered
+        const key = ip.indexToKey(resolved.type);
+        if (key == .opaque_type) continue; // has no value that Zig code can use
+        const file = zcu.navFileScope(@enumFromInt(nav_idx));
+        registerNavGlobal(nav_idx, .{
+            .ip_idx = undefined, // set by applyNavGlobals
+            .type_str = clr_codegen.typeToStringForGlobal(allocator, ip, resolved.type),
+            .type_id = if (key == .struct_type or key == .union_type) @intFromEnum(resolved.type) else null,
+            .loc = .{
+                .file = file.path.sub_path,
+                .line = if (file.zir != null) zcu.navSrcLine(@enumFromInt(nav_idx)) + 1 else 0,
+                .column = 1,
+            },
+            .children = if (key == .union_type) .{ .union_field = .{
+                .active_field_index = null,
+                .num_fields = ip.loadUnionType(resolved.type).field_types.len,
+                .field_value_ip_idx = null,
+            } } else .{ .scalar = {} },
+            .variable_type = @intFromEnum(resolved.type),
+        });
+    }
+    clr_codegen.linkExternAddresses(zcu, extern_addresses.keys());
+}
+
+/// The functions that the program exports, in the order of their index. Leaves out those of the standard library,
+/// like the C `main` that starts a program.
+fn findExportedFunctions(zcu: *Zcu, name_map: *std.AutoHashMapUnmanaged(u32, []const u8), field_map: *FieldHashMap, main_index: ?u32) []ExportedFunction {
+    const allocator = clr_allocator.allocator();
+    const ip = &zcu.intern_pool;
+    var result: std.ArrayListUnmanaged(ExportedFunction) = .empty;
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty; // a function can have several names
+    for (zcu.all_exports.items, 0..) |item, i| {
+        if (std.mem.indexOfScalar(Zcu.Export.Index, zcu.free_exports.items, @enumFromInt(i)) != null) continue; // isn't used
+        if (item.exported != .nav) continue; // a constant
+        const value = (ip.getNav(item.exported.nav).resolved orelse continue).value; // compile error
+        if (value == .none or ip.indexToKey(value) != .func) continue; // a variable
+        const func_index: u32 = @intFromEnum(value);
+        if (func_index == main_index) continue; // is checked as `main`
+        const nav_index = ip.indexToKey(value).func.owner_nav;
+        const file = zcu.navFileScope(nav_index);
+        if (file.mod == zcu.std_mod) continue;
+        for (mir_list.items) |mir| {
+            if (mir.func_index == func_index) break;
+        } else continue; // has no body here, e.g. an external function that is exported again
+        if ((seen.getOrPut(allocator, func_index) catch @panic("out of memory")).found_existing) continue;
+        result.append(allocator, .{
+            .func_index = func_index,
+            .name = ip.getNav(nav_index).fqn.toSlice(ip),
+            .file = file.path.sub_path,
+            .line = if (file.zir != null) zcu.navSrcLine(nav_index) + 1 else 0,
+            .return_type = clr_codegen.extractFunctionReturnType(name_map, field_map, allocator, ip, value),
+            .param_types = clr_codegen.extractFunctionParamTypes(name_map, field_map, allocator, ip, value),
+        }) catch @panic("out of memory");
+    }
+    std.mem.sortUnstable(ExportedFunction, result.items, {}, struct {
+        fn lessThan(_: void, a: ExportedFunction, b: ExportedFunction) bool {
+            return a.func_index < b.func_index;
+        }
+    }.lessThan);
+    return result.items;
+}
 
 /// Writes the output file with direct system calls. `std.Io` can't be used here: its functions are
 /// called through a table that belongs to the compiler, and Zig's calling convention is only
@@ -969,14 +1078,20 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
         }
     }
 
+    // Define the types whose fields weren't known yet when the functions were generated
+    const zcu: *Zcu = lf.comp.zcu orelse @panic("no Zig code to analyze");
+    var combined_name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    var combined_field_map: FieldHashMap = .empty;
+    const deferred_types = clr_codegen.emitDeferredTypes(&combined_name_map, &combined_field_map, &zcu.intern_pool);
+    const exported = findExportedFunctions(zcu, &combined_name_map, &combined_field_map, entrypoint_index);
+
     // Tree shake to find reachable functions
-    const reachable: tree_shaker.FuncSet = if (entrypoint_index) |idx|
-        tree_shaker.shake(mir_list.items, idx)
-    else
-        .empty;
+    var roots: std.ArrayListUnmanaged(u32) = .empty;
+    if (entrypoint_index) |idx| roots.append(clr_allocator.allocator(), idx) catch @panic("out of memory");
+    for (exported) |function| roots.append(clr_allocator.allocator(), function.func_index) catch @panic("out of memory");
+    const reachable = tree_shaker.shake(mir_list.items, roots.items);
 
     // Combine name_mappings from reachable functions into one map
-    var combined_name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     for (mir_list.items) |mir| {
         if (!reachable.contains(mir.func_index)) continue;
         for (mir.name_mappings) |mapping| {
@@ -985,7 +1100,6 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     }
 
     // Combine field_mappings from reachable functions into one map
-    var combined_field_map: FieldHashMap = .empty;
     for (mir_list.items) |mir| {
         if (!reachable.contains(mir.func_index)) continue;
         for (mir.field_mappings) |mapping| {
@@ -994,8 +1108,11 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     }
 
     // Write all reachable function stubs
+    var texts: std.ArrayListUnmanaged([]const u8) = .empty;
+    texts.append(clr_allocator.allocator(), deferred_types) catch @panic("out of memory");
     for (mir_list.items) |mir| {
         if (!reachable.contains(mir.func_index)) continue;
+        texts.append(clr_allocator.allocator(), mir.text) catch @panic("out of memory");
         file.writeAll(mir.text);
         file.writeAll("\n");
     }
@@ -1010,9 +1127,22 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
         file.writeAll("\n");
     }
 
-    // Define the types whose fields weren't known yet when the functions were generated
-    const zcu = lf.comp.zcu orelse @panic("no Zig code to analyze");
-    file.writeAll(clr_codegen.emitDeferredTypes(&combined_name_map, &combined_field_map, &zcu.intern_pool));
+    file.writeAll(deferred_types);
+
+    if (roots.items.len > 0) {
+        if (exported.len > 0) registerExternVariables(zcu);
+        clr_codegen.linkInitialValues(zcu);
+        applyNavGlobals();
+    }
+    if (exported.len > 0) file.writeAll(clr_codegen.emitExported(
+        exported,
+        linkedVariables(clr_allocator.allocator()),
+        entrypoint_index != null,
+        texts.items,
+        &combined_name_map,
+        &combined_field_map,
+        &zcu.intern_pool,
+    ));
 
     // Emit getName function with combined mappings from reachable functions
     const getName_text = clr_codegen.emitGetName(&combined_name_map);
@@ -1023,11 +1153,10 @@ fn flush(lf_ptr: c_anyopaque_t, _: c_anyopaque_const_t, _: u32, _: c_anyopaque_c
     file.writeAll(getFieldId_text);
 
     // Write epilogue (imports and main function)
-    if (entrypoint_index) |idx| {
-        clr_codegen.linkInitialValues(zcu);
-        applyNavGlobals();
-        const entry_text = clr_codegen.epilogue(idx, entrypoint_return_type, entrypoint_param_types);
-        file.writeAll(entry_text);
+    if (exported.len > 0) {
+        file.writeAll(clr_codegen.epilogueExported(entrypoint_index, entrypoint_return_type, entrypoint_param_types));
+    } else if (entrypoint_index) |idx| {
+        file.writeAll(clr_codegen.epilogue(idx, entrypoint_return_type, entrypoint_param_types));
     }
 
     file.finish();

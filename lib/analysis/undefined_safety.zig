@@ -437,7 +437,7 @@ pub const UndefinedSafety = union(enum) {
                     break;
                 }
             }
-            if (!any_active) {
+            if (!any_active and !vs.canBeAnyVariant()) {
                 // No active variant - result tag is undefined
                 refinements.at(result_gid).scalar.analyte.undefined_safety = .{
                     .undefined = .{ .meta = ctx.meta },
@@ -858,6 +858,15 @@ pub const UndefinedSafety = union(enum) {
         const s = refinements.at(result_idx).@"struct";
         for (s.fields) |field_idx| {
             refinements.at(field_idx).scalar.analyte.undefined_safety = .{ .defined = {} };
+        }
+    }
+
+    /// C code can have set it.
+    pub fn written_by_c(refinements: *Refinements, gid: Gid, ctx: *Context) void {
+        _ = ctx;
+        switch (refinements.at(gid).*) {
+            inline .scalar, .allocator, .hashmap, .fnptr, .pointer, .pointer_union => |*data| data.analyte.undefined_safety = .{ .defined = {} },
+            .optional, .errorunion, .@"struct", .@"union", .recursive, .void, .noreturn, .unimplemented => {}, // their parts are set
         }
     }
 

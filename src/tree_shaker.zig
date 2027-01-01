@@ -6,8 +6,8 @@ const CallTarget = clr.CallTarget;
 
 pub const FuncSet = std.AutoHashMapUnmanaged(u32, void);
 
-/// Build a set of all function indices reachable from the entrypoint
-pub fn shake(mir_list: []*const FuncMir, entrypoint_index: u32) FuncSet {
+/// Build a set of all function indices reachable from the functions that the analysis starts with
+pub fn shake(mir_list: []*const FuncMir, roots: []const u32) FuncSet {
     const allocator = clr_allocator.allocator();
 
     // Build lookup map: func_index -> FuncMir
@@ -16,12 +16,14 @@ pub fn shake(mir_list: []*const FuncMir, entrypoint_index: u32) FuncSet {
         func_map.put(allocator, mir.func_index, mir) catch continue;
     }
 
-    // BFS from entrypoint
+    // BFS from the roots
     var reachable: FuncSet = .empty;
     var queue: std.ArrayListUnmanaged(u32) = .empty;
 
-    queue.append(allocator, entrypoint_index) catch return reachable;
-    reachable.put(allocator, entrypoint_index, {}) catch return reachable;
+    for (roots) |root| {
+        queue.append(allocator, root) catch return reachable;
+        reachable.put(allocator, root, {}) catch return reachable;
+    }
 
     while (queue.items.len > 0) {
         const func_index = queue.orderedRemove(0);

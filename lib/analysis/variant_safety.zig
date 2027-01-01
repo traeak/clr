@@ -67,6 +67,8 @@ pub const VariantSafety = struct {
     /// Set while the active variant comes from a check of the tag that disregarded what was known.
     /// It then only holds in the branch after the check. Storing to the union resets it.
     tag_check: ?TagCheck = null,
+    /// C code made the union. While no variant is known to be active, it can be any of them.
+    is_from_caller: bool = false,
 
     pub const TagCheck = enum {
         /// The union could hold other variants too
@@ -90,6 +92,7 @@ pub const VariantSafety = struct {
             .undefined_meta = self.undefined_meta,
             .name_when_set = self.name_when_set,
             .tag_check = self.tag_check,
+            .is_from_caller = self.is_from_caller,
         };
     }
 
@@ -105,6 +108,36 @@ pub const VariantSafety = struct {
         }
         hasher.update(&.{@as(u8, if (self.undefined_meta != null) 1 else 0)});
         hasher.update(&.{if (self.tag_check) |check| @as(u8, @intFromEnum(check)) + 1 else 0});
+        hasher.update(&.{@intFromBool(self.is_from_caller)});
+    }
+
+    /// C code can have stored any variant, and nothing tells which one yet.
+    pub fn canBeAnyVariant(self: @This()) bool {
+        return self.is_from_caller and self.activeCount() == 0;
+    }
+
+    /// C code can have set a union that was undefined.
+    pub fn written_by_c(refinements: *Refinements, gid: Gid, ctx: *Context) void {
+        _ = ctx;
+        if (refinements.at(gid).* != .@"union") return;
+        const vs = &refinements.at(gid).@"union".analyte.variant_safety.?;
+        if (vs.undefined_meta != null) vs.is_from_caller = true;
+        vs.undefined_meta = null;
+    }
+
+    /// Nothing is known about the unions in a value that C code made.
+    pub fn init_caller_value(refinements: *Refinements, gid: Gid, ctx: *Context) void {
+        switch (refinements.at(gid).*) {
+            .@"union" => |u| {
+                refinements.at(gid).@"union".analyte.variant_safety.?.is_from_caller = true;
+                for (u.fields) |field| init_caller_value(refinements, field.?, ctx); // it has all variants
+            },
+            .@"struct" => |s| for (s.fields) |field| init_caller_value(refinements, field, ctx),
+            .pointer => |p| init_caller_value(refinements, p.info.to, ctx),
+            inline .optional, .errorunion => |data| init_caller_value(refinements, data.to, ctx),
+            // These contain no unions. Nothing looks inside of a recursive entity.
+            .scalar, .allocator, .hashmap, .fnptr, .pointer_union, .recursive, .void, .noreturn, .unimplemented => {},
+        }
     }
 
     /// Validate that variant_safety state is consistent with the union refinement.
@@ -244,6 +277,7 @@ pub const VariantSafety = struct {
         const u = &pointee.@"union";
         const vs = ensureState(state.refinements, u);
         vs.tag_check = null;
+        vs.is_from_caller = false;
         if (is_undef) {
             for (vs.active_metas) |*m| m.* = null;
             vs.undefined_meta = state.ctx.meta;
@@ -266,6 +300,7 @@ pub const VariantSafety = struct {
             const src_vs = src_ref.@"union".analyte.variant_safety orelse
                 std.debug.panic("variant_safety.store: source union has no variant_safety", .{});
             @memcpy(vs.active_metas, src_vs.active_metas);
+            vs.is_from_caller = src_vs.is_from_caller;
             vs.undefined_meta = src_vs.undefined_meta;
             vs.name_when_set = src_vs.name_when_set;
         }
@@ -576,6 +611,7 @@ pub const VariantSafety = struct {
     fn checkVariantAccess(u: Refinements.Refinement.Union, field_index: usize, ctx: *Context) !void {
         const vs = u.analyte.variant_safety orelse
             std.debug.panic("variant_safety.checkVariantAccess: union has no variant_safety", .{});
+        if (vs.canBeAnyVariant()) return;
         if (field_index >= vs.active_metas.len) {
             std.debug.panic("variant_safety.checkVariantAccess: field index {d} out of bounds ({d})", .{ field_index, vs.active_metas.len });
         }
@@ -855,7 +891,7 @@ pub const VariantSafety = struct {
                 // Also copy field entities for active variants.
                 for (src_vs.active_metas, 0..) |meta_opt, i| {
                     if (i >= src_u.fields.len or i >= dst_fields_len) continue;
-                    if (meta_opt == null) {
+                    if (meta_opt == null and !src_vs.canBeAnyVariant()) {
                         state.refinements.at(dst_gid).@"union".fields[i] = null;
                         continue;
                     }
@@ -909,7 +945,7 @@ pub const VariantSafety = struct {
 
                     // Also copy field entities for active variants
                     for (src_vs.active_metas, 0..) |meta_opt, i| {
-                        if (meta_opt != null) {
+                        if (meta_opt != null or src_vs.canBeAnyVariant()) {
                             if (i < src_u.fields.len and i < dst_fields.len) {
                                 if (dst_fields[i] == null) {
                                     if (src_u.fields[i]) |src_field_gid| {

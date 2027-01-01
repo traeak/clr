@@ -4,6 +4,24 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Feature: Exported functions
+
+**Date:** 2027-01-01
+
+- **CLR checks each function that a program exports**, such as `export fn`, with a caller that it doesn't know. A library
+  for C has no `main`, so nothing was checked before.
+- `src/clr.zig` keeps exported functions as additional roots and lists them at the end of the generated program.
+  `lib/exported.zig` runs them one after the other, each in its own process with a limit of 120 seconds, and makes the
+  values that C code can pass, return or store in globals. `ctx.exported` tells the analyses that this is the case.
+- Memory of C code (`from_caller`) isn't a leak, and any of its variants and optionals have to be checked first.
+- `.?` on a global, or on a field or element of one, is accepted there, because another function usually sets it first.
+- `if (p) |x|` with a `[*c]` pointer, and casting an optional pointer to one that can't be null, no longer stop the
+  analyzer. This also helps ordinary programs.
+- What CLR assumes about callers is in LIMITATIONS.md ("Exported Functions").
+- Tests: `lib/exported_test.zig`, `src/codegen_test.zig`, `test/integration/exported.bats`.
+
+---
+
 ## Fix: Values made in a branch that returns them
 
 **Date:** 2027-01-01

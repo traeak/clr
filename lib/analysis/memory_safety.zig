@@ -39,6 +39,10 @@ pub const Allocated = struct {
     /// got another value on that path, e.g. a larger allocation or null.
     partly_freed: ?Free = null,
 
+    /// The caller of an exported function made it. It can be freed, with an allocator and in a way that CLR
+    /// doesn't know, but it isn't a leak if it is kept.
+    from_caller: bool = false,
+
     allocator_gid: Gid, // GID of the allocator used for this allocation (for mismatch detection)
     type_id: u32, // Type ID for error messages (from allocator refinement's type_id)
     name_at_alloc: ?[]const u8 = null, // Full path name when allocated (e.g., "container.ptr")
@@ -264,7 +268,7 @@ pub const MemorySafety = union(enum) {
         } orelse return;
         if (old_ms != .allocated) return;
         const old_alloc = old_ms.allocated;
-        if (old_alloc.freed != null) return;
+        if (old_alloc.freed != null or old_alloc.from_caller) return;
 
         if (hasMatchingAllocation(refinements, new_target, allocationRootGid(old_target, old_alloc))) return;
 
@@ -381,6 +385,7 @@ pub const MemorySafety = union(enum) {
                 .allocator_gid = a.allocator_gid,
                 .type_id = a.type_id,
                 .freed = a.freed,
+                .from_caller = a.from_caller,
                 .root_gid = container_gid,
             } },
             .interned => |g| .{ .interned = g },
@@ -436,6 +441,7 @@ pub const MemorySafety = union(enum) {
                 .allocator_gid = a.allocator_gid,
                 .type_id = a.type_id,
                 .freed = a.freed,
+                .from_caller = a.from_caller,
                 .root_gid = root_gid,
             } },
             .interned => |g| .{ .interned = g },
@@ -511,6 +517,7 @@ pub const MemorySafety = union(enum) {
                 .allocator_gid = a.allocator_gid,
                 .type_id = a.type_id,
                 .freed = a.freed,
+                .from_caller = a.from_caller,
                 .root_gid = region_gid,
             } },
             .interned => |g| .{ .interned = g },
@@ -585,6 +592,7 @@ pub const MemorySafety = union(enum) {
                 .allocator_gid = a.allocator_gid,
                 .type_id = a.type_id,
                 .freed = a.freed,
+                .from_caller = a.from_caller,
                 .root_gid = src_gid,
             } },
             .interned => |g| .{ .interned = g },
@@ -719,6 +727,7 @@ pub const MemorySafety = union(enum) {
                 .allocator_gid = a.allocator_gid,
                 .type_id = a.type_id,
                 .freed = a.freed,
+                .from_caller = a.from_caller,
                 .root_gid = null,
             } },
             .interned => |g| .{ .interned = g },
@@ -875,8 +884,8 @@ pub const MemorySafety = union(enum) {
             const allocation = ms.allocated;
             const alloc_id = allocationRootGid(pointee_gid, allocation);
 
-            // Skip if already freed
-            if (allocation.freed != null) continue;
+            // Skip if already freed, or if it belongs to C code
+            if (allocation.freed != null or allocation.from_caller) continue;
 
             // Check if allocator was deinited (for arena allocators)
             const alloc_ref = refinements.at(allocation.allocator_gid).allocator;
@@ -1461,7 +1470,7 @@ pub const MemorySafety = union(enum) {
 
         // Check for memory leaks via splatOrphaned.
         // In main (stack depth 1), also check allocations stored in globals.
-        const in_main = ctx.traceDepth() == 1;
+        const in_main = ctx.traceDepth() == 1 and ctx.exported == null;
 
         // Build OrphanContext for function_end leak detection
         const orphan_ctx: core.OrphanContext = .{
@@ -2169,6 +2178,7 @@ pub const MemorySafety = union(enum) {
     /// This propagates the freed state to all struct/union fields.
     fn setFreedRecursive(refinements: *Refinements, idx: Gid, free_meta: Free) void {
         const ref = refinements.at(idx);
+        if (ref.* == .void) return; // a variant without a value
 
         // Set freed on this entity if it has .allocated
         if (getAnalytePtr(ref).memory_safety) |*ms| {
@@ -2256,9 +2266,7 @@ pub const MemorySafety = union(enum) {
         }
 
         // Check if allocation came from a deinited arena
-        // allocator_gid always points to an allocator refinement
-        const alloc_ref = refinements.at(ms.allocated.allocator_gid).allocator;
-        if (alloc_ref.deinit) |deinit_meta| {
+        if (arenaDeinit(refinements, ms.allocated)) |deinit_meta| {
             return reportUseAfterArenaDeinit(ctx, ms.allocated, deinit_meta);
         }
     }
@@ -2268,8 +2276,15 @@ pub const MemorySafety = union(enum) {
         const ms = getAnalytePtr(pointee).memory_safety orelse return;
         if (ms != .allocated) return;
         if (freeSite(info, ms.allocated)) |free_site| return reportUseAfterFree(ctx, ms.allocated, free_site);
-        const alloc_ref = refinements.at(ms.allocated.allocator_gid).allocator;
-        if (alloc_ref.deinit) |deinit_meta| return reportUseAfterArenaDeinit(ctx, ms.allocated, deinit_meta);
+        if (arenaDeinit(refinements, ms.allocated)) |deinit_meta| return reportUseAfterArenaDeinit(ctx, ms.allocated, deinit_meta);
+    }
+
+    /// Where the arena that memory is from was freed, if it was.
+    fn arenaDeinit(refinements: *Refinements, allocated: Allocated) ?Context.Trace {
+        // Nothing is known about the allocator of C code. If only one branch got the memory, the entity doesn't exist.
+        if (allocated.from_caller) return null;
+        // allocator_gid always points to an allocator refinement
+        return refinements.at(allocated.allocator_gid).allocator.deinit;
     }
 
     /// Check a pointer operand for use-after-free (for memory operations)
@@ -2314,8 +2329,7 @@ pub const MemorySafety = union(enum) {
             }
 
             // Check if allocation came from a deinited arena
-            const alloc_ref = refinements.at(allocated.allocator_gid).allocator;
-            if (alloc_ref.deinit) |deinit_meta| {
+            if (arenaDeinit(refinements, allocated)) |deinit_meta| {
                 return reportUseAfterArenaDeinit(ctx, allocated, deinit_meta);
             }
         }
@@ -2443,6 +2457,7 @@ pub const MemorySafety = union(enum) {
                         .allocator_gid = a.allocator_gid,
                         .type_id = a.type_id,
                         .freed = a.freed,
+                        .from_caller = a.from_caller,
                         .root_gid = region_idx, // derived pointer - can't be freed directly
                     },
                 };
@@ -2551,6 +2566,7 @@ pub const MemorySafety = union(enum) {
         } else {
             try Context.printTrace(previous_free.trace, ctx.writer, "previously freed in ", .{});
         }
+        if (allocation.from_caller) return reportCallerMemory(ctx, allocation, error.DoubleFree);
         // Use name_at_alloc for "originally allocated" line
         var buf2: [256]u8 = undefined;
         const alloc_prefix = formatNamePrefix(allocation.name_at_alloc, &buf2);
@@ -2572,6 +2588,7 @@ pub const MemorySafety = union(enum) {
         } else {
             try Context.printTrace(free_site.trace, ctx.writer, "freed in ", .{});
         }
+        if (allocation.from_caller) return reportCallerMemory(ctx, allocation, error.UseAfterFree);
         // Use name_at_alloc for "allocated" line
         var buf2: [256]u8 = undefined;
         const alloc_prefix = formatNamePrefix(allocation.name_at_alloc, &buf2);
@@ -2581,6 +2598,12 @@ pub const MemorySafety = union(enum) {
             try Context.printTrace(allocation.trace, ctx.writer, "allocated in ", .{});
         }
         return error.UseAfterFree;
+    }
+
+    /// Ends a report about memory that an exported function didn't make itself.
+    fn reportCallerMemory(ctx: *Context, allocation: Allocated, err: anyerror) anyerror {
+        try Context.printTrace(allocation.trace, ctx.writer, "the memory is from before the call of ", .{});
+        return err;
     }
 
     fn reportUseAfterArenaDeinit(ctx: *Context, allocation: Allocated, deinit_trace: Context.Trace) anyerror {
@@ -2930,8 +2953,8 @@ pub const MemorySafety = union(enum) {
 
         const allocation = ms.allocated;
 
-        // If allocation is already freed, not a leak
-        if (allocation.freed != null) return;
+        // If allocation is already freed, not a leak. What C code made isn't either.
+        if (allocation.freed != null or allocation.from_caller) return;
 
         // Check if allocator was deinited (for arena allocators)
         // The allocator GID is stable, so we can check directly.
@@ -3485,6 +3508,7 @@ pub const MemorySafety = union(enum) {
                             .allocator_gid = a.allocator_gid,
                             .type_id = a.type_id,
                             .freed = a.freed,
+                            .from_caller = a.from_caller,
                             .root_gid = src,
                         } },
                         .interned => |g| .{ .interned = g },
@@ -3519,6 +3543,7 @@ pub const MemorySafety = union(enum) {
                             .allocator_gid = a.allocator_gid,
                             .type_id = a.type_id,
                             .freed = a.freed,
+                            .from_caller = a.from_caller,
                             .root_gid = src,
                         } },
                         .interned => |g| .{ .interned = g },
@@ -4190,6 +4215,60 @@ pub const MemorySafety = union(enum) {
         };
     }
 
+    /// A value that an exported function gets from C code, or finds in a global. What it points to belongs to
+    /// that code, which can have allocated it.
+    pub fn init_caller_value(refinements: *Refinements, gid: Gid, ctx: *Context) void {
+        const allocator_gid = refinements.appendEntity(.{ .allocator = .{ .type_id = 0 } }) catch @panic("out of memory");
+        tag.splatInitInterned(refinements, allocator_gid);
+        initCallerTargets(refinements, gid, .{ .allocated = .{
+            .trace = ctx.traceFromMeta(ctx.exported.?) catch @panic("out of memory"), // the caller only makes them for exported functions
+            .root_gid = null,
+            .from_caller = true,
+            .allocator_gid = allocator_gid,
+            .type_id = 0,
+        } });
+    }
+
+    /// C code can have stored pointers where there were none. They refer to its own memory.
+    pub fn written_by_c(refinements: *Refinements, gid: Gid, ctx: *Context) void {
+        if (refinements.at(gid).* != .pointer) return;
+        const ms = getMemorySafety(refinements.at(refinements.at(gid).pointer.info.to)) orelse return; // a type without memory
+        if (ms == .placeholder) init_caller_value(refinements, gid, ctx);
+    }
+
+    fn initCallerTargets(refinements: *Refinements, gid: Gid, ms: MemorySafety) void {
+        switch (refinements.at(gid).*) {
+            .pointer => |p| {
+                paintSpatialMemory(refinements, p.info.to, ms);
+                initCallerTargets(refinements, p.info.to, ms);
+            },
+            .optional => |o| initCallerTargets(refinements, o.to, ms),
+            .errorunion => |e| initCallerTargets(refinements, e.to, ms),
+            .@"struct" => |s| for (s.fields) |field_gid| initCallerTargets(refinements, field_gid, ms),
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                initCallerTargets(refinements, maybe_field orelse continue, ms); // inactive variant
+            },
+            .pointer_union => unreachable, // only merges make these, and the value is new
+            .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .noreturn, .unimplemented => {},
+        }
+    }
+
+    /// Whether C code made this memory, and CLR only assumes what is in it.
+    pub fn is_from_caller(refinements: *Refinements, gid: Gid) bool {
+        return isFromCaller(refinements, gid);
+    }
+
+    /// Whether this is a constant, a global, or what a null C pointer points to.
+    pub fn is_static(refinements: *Refinements, gid: Gid) bool {
+        const ms = getMemorySafety(refinements.at(gid)) orelse return false; // isn't tracked
+        return ms == .interned;
+    }
+
+    fn isFromCaller(refinements: *Refinements, gid: Gid) bool {
+        const ms = getMemorySafety(refinements.at(gid)) orelse return false; // isn't tracked
+        return ms == .allocated and ms.allocated.from_caller;
+    }
+
     /// Whether nothing was assigned yet to the pointer that `gid` is the target of, so that no other
     /// pointer can refer to it.
     pub fn is_unassigned_target(refinements: *Refinements, gid: Gid) bool {
@@ -4695,6 +4774,7 @@ pub const MemorySafety = union(enum) {
                 .allocator_gid = a.allocator_gid,
                 .type_id = a.type_id,
                 .freed = a.freed,
+                .from_caller = a.from_caller,
             } },
             else => map_ms,
         };
@@ -5017,6 +5097,7 @@ pub const MemorySafety = union(enum) {
                 .allocator_gid = a.allocator_gid,
                 .type_id = a.type_id,
                 .freed = a.freed,
+                .from_caller = a.from_caller,
             } },
             else => metadata_ms,
         };
@@ -5494,6 +5575,7 @@ pub const MemorySafety = union(enum) {
                         .type_id = alloc_ms.type_id,
                         .root_gid = buf_gid, // Derived from buffer
                         .freed = alloc_ms.freed,
+                        .from_caller = alloc_ms.from_caller,
                         .name_at_alloc = alloc_ms.name_at_alloc,
                     },
                 };
@@ -5776,7 +5858,7 @@ pub const MemorySafety = union(enum) {
                 // If both type_ids are 0, we can't determine mismatch (skip check)
                 // If both type_ids are non-zero and match, it's the same allocator type
                 if (a.type_id != 0 or destroy_type_id != 0) {
-                    if (a.type_id != destroy_type_id) {
+                    if (a.type_id != destroy_type_id and !a.from_caller) {
                         return reportMismatchedAllocator(ctx, a, destroy_type_id);
                     }
                 }
@@ -5785,7 +5867,7 @@ pub const MemorySafety = union(enum) {
 
         // destroy expects single item (create), not slice (alloc)
         // Slice allocations have metadata ON the region; single-item have metadata on scalar/struct
-        if (pointee.getMultiplicity() == .region) {
+        if (pointee.getMultiplicity() == .region and !a.from_caller) {
             return reportMethodMismatch(ctx, a, true, false);
         }
 
@@ -5821,10 +5903,10 @@ pub const MemorySafety = union(enum) {
             .allocated => |a| {
                 if (a.root_gid != null) return reportFreeFieldPointer(ctx, a);
                 if (freeSite(member, a)) |previous_free| return reportDoubleFree(ctx, a, previous_free);
-                if (a.allocator_gid != destroy_allocator.gid and a.type_id != destroy_allocator.type_id) {
+                if (a.allocator_gid != destroy_allocator.gid and a.type_id != destroy_allocator.type_id and !a.from_caller) {
                     return reportMismatchedAllocator(ctx, a, destroy_allocator.type_id);
                 }
-                if (pointee.getMultiplicity() == .region) return reportMethodMismatch(ctx, a, true, false);
+                if (pointee.getMultiplicity() == .region and !a.from_caller) return reportMethodMismatch(ctx, a, true, false);
             },
         }
     }
@@ -6037,7 +6119,8 @@ pub const MemorySafety = union(enum) {
         if (ptr_refinement.pointer.analyte.memory_safety) |ptr_ms| {
             switch (ptr_ms) {
                 .allocated => |a| {
-                    if (a.root_gid != null) return reportFreeFieldPointer(ctx, a);
+                    // C code passes the start of an array without its length, so it is sliced before it is freed
+                    if (a.root_gid != null and !isFromCaller(refinements, ptr_refinement.pointer.info.to)) return reportFreeFieldPointer(ctx, a);
                 },
                 .stack => |s| {
                     if (s.root_gid != null) return reportFreeFieldPointerStack(ctx, s);
@@ -6059,7 +6142,7 @@ pub const MemorySafety = union(enum) {
         if (pointee_analyte.memory_safety) |*ms| {
             switch (ms.*) {
                 .allocated => {
-                    if (pointee_ref.getMultiplicity() != .region and ptr_refinement.pointer.info.raw_bytes == null) {
+                    if (pointee_ref.getMultiplicity() != .region and ptr_refinement.pointer.info.raw_bytes == null and !ms.allocated.from_caller) {
                         return reportMethodMismatch(ctx, ms.allocated, false, true);
                     }
                 },
@@ -6093,7 +6176,7 @@ pub const MemorySafety = union(enum) {
         const alloc_id = resolveAllocatorIdentity(results, refinements, allocator_src, "allocator_free") orelse return error.InvalidReallocInput;
         if (a.allocator_gid != alloc_id.gid) {
             if (a.type_id != 0 or alloc_id.type_id != 0) {
-                if (a.type_id != alloc_id.type_id) {
+                if (a.type_id != alloc_id.type_id and !a.from_caller) {
                     return reportMismatchedAllocator(ctx, a, alloc_id.type_id);
                 }
             }
@@ -6143,10 +6226,10 @@ pub const MemorySafety = union(enum) {
                 if (freeSite(member, a)) |previous_free| return reportDoubleFree(ctx, a, previous_free);
                 // Like the single-pointer check: an allocator passed through a call or a
                 // field is a separate entity, so only a different type is a mismatch.
-                if (a.allocator_gid != allocator.gid and a.type_id != allocator.type_id) {
+                if (a.allocator_gid != allocator.gid and a.type_id != allocator.type_id and !a.from_caller) {
                     return reportMismatchedAllocator(ctx, a, allocator.type_id);
                 }
-                if (pointee.getMultiplicity() != .region and member.raw_bytes == null) {
+                if (pointee.getMultiplicity() != .region and member.raw_bytes == null and !a.from_caller) {
                     return reportMethodMismatch(ctx, a, false, true);
                 }
             },

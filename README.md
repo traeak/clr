@@ -123,6 +123,7 @@ Currently implemented:
 - Loop analysis (for, while, for-else, while-else with fixed-point iteration)
 - Global variable tracking (undefined, variant, and memory safety)
 - Recursive datatypes (linked lists, trees, recursive unions)
+- Exported functions, each checked with an unknown caller, so that libraries for C can be analyzed
 - Stdlib boundary reductions for common patterns such as `std.process.Args`,
   `std.mem.asBytes`, `std.HashMap`, and allocator/file APIs
 - Privileged `std.HashMap` refinements with canonical metadata/key/value storage
@@ -189,6 +190,15 @@ zig run --dep clr -Mroot=output.air.zig -Mclr=lib/lib.zig
 ```
 
 Output goes to stderr.
+
+A library can be analyzed through the functions that it exports:
+
+```sh
+zig/zig-out/bin/zig build-lib -fair-out=zig-out/lib/libclr.so -ofmt=air -femit-bin=output.air.zig library.zig
+zig run --dep clr -Mroot=output.air.zig -Mclr=lib/lib.zig
+```
+
+See "Exported Functions" in LIMITATIONS.md for what CLR assumes about the callers.
 
 ## Testing
 

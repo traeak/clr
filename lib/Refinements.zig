@@ -823,15 +823,19 @@ pub const Refinement = union(enum) {
 
     pub fn hasRegionAccess(self: Refinement, refinements: *Refinements) bool {
         return switch (self) {
-            .pointer => |p| p.info.raw_bytes != null or refinements.at(p.info.to).getMultiplicity() == .region,
-            .pointer_union => |p| blk: {
-                for (p.members) |member| {
-                    if (member.raw_bytes == null and refinements.at(member.to).getMultiplicity() != .region) break :blk false;
-                }
-                break :blk true;
-            },
+            .pointer => |p| mayHaveMany(refinements, p.info),
+            .pointer_union => |p| for (p.members) |member| {
+                if (!mayHaveMany(refinements, member)) break false;
+            } else true,
             else => self.getMultiplicity() == .region,
         };
+    }
+
+    fn mayHaveMany(refinements: *Refinements, info: PointerInfo) bool {
+        if (info.raw_bytes != null or refinements.at(info.to).getMultiplicity() == .region) return true;
+        // A C pointer doesn't tell that there are several elements
+        return tag.splatIsFromCaller(refinements, info.to) or
+            (refinements.has_c_pointers and tag.splatIsStatic(refinements, info.to));
     }
 
     /// Get the GID of this refinement. Unreachable for void/noreturn/unimplemented.
@@ -945,6 +949,9 @@ global_map: std.AutoHashMap(u32, Gid),
 /// Used by onFinish to determine which allocations are reachable from globals.
 /// Set at the end of initWithGlobals, null if no globals.
 global_cutoff: ?Gid = null,
+
+/// Set while an exported function is checked. C pointers to constants and globals can have several elements there.
+has_c_pointers: bool = false,
 
 /// The loops that are run a fixed number of times, with the number of their current run.
 /// The innermost one is last. Every run of the loop body has its own copy of the table, so
@@ -1452,36 +1459,41 @@ pub fn deinit(self: *Refinements) void {
     const allocator = self.list.allocator;
     // Free any struct and union field allocations, plus analyte resources
     for (self.list.items) |item| {
-        switch (item) {
-            inline .@"struct", .@"union" => |data| {
-                allocator.free(data.fields);
-                data.analyte.deinit(allocator);
-            },
-            .fnptr => |data| {
-                allocator.free(@constCast(data.choices));
-                data.analyte.deinit(allocator);
-            },
-            .pointer => |data| data.analyte.deinit(allocator),
-            .pointer_union => |data| {
-                data.analyte.deinit(allocator);
-                allocator.free(data.members);
-            },
-            .hashmap => |data| {
-                allocator.free(data.entries);
-                data.analyte.deinit(allocator);
-            },
-            inline .scalar, .optional, .recursive, .allocator => |data| {
-                data.analyte.deinit(allocator);
-            },
-            .errorunion => |data| {
-                data.analyte.deinit(allocator);
-            },
-            .void, .noreturn, .unimplemented => {},
-        }
+        freeEntity(allocator, item);
     }
     self.counted_runs.deinit(allocator);
     self.list.deinit();
     self.global_map.deinit();
+}
+
+/// Free what an entity owns.
+pub fn freeEntity(allocator: Allocator, item: Refinement) void {
+    switch (item) {
+        inline .@"struct", .@"union" => |data| {
+            allocator.free(data.fields);
+            data.analyte.deinit(allocator);
+        },
+        .fnptr => |data| {
+            allocator.free(@constCast(data.choices));
+            data.analyte.deinit(allocator);
+        },
+        .pointer => |data| data.analyte.deinit(allocator),
+        .pointer_union => |data| {
+            data.analyte.deinit(allocator);
+            allocator.free(data.members);
+        },
+        .hashmap => |data| {
+            allocator.free(data.entries);
+            data.analyte.deinit(allocator);
+        },
+        inline .scalar, .optional, .recursive, .allocator => |data| {
+            data.analyte.deinit(allocator);
+        },
+        .errorunion => |data| {
+            data.analyte.deinit(allocator);
+        },
+        .void, .noreturn, .unimplemented => {},
+    }
 }
 
 /// Get Refinement by GID. Crashes if GID is out of bounds.
@@ -1599,6 +1611,7 @@ pub fn clone(self: *Refinements, allocator: Allocator) !Refinements {
     }
     // Copy global_cutoff
     new.global_cutoff = self.global_cutoff;
+    new.has_c_pointers = self.has_c_pointers;
     try new.counted_runs.appendSlice(allocator, self.counted_runs.items);
     return new;
 }

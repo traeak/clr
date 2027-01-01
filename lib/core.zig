@@ -32,7 +32,8 @@ pub const FileWriter = if (@hasDecl(std.Io, "File")) std.Io.File.Writer else std
 /// Writer the generated analyzers use to report on stdout. The caller must flush it.
 pub fn stdoutWriter(buffer: []u8) FileWriter {
     if (@hasDecl(std.Io, "File")) {
-        return std.Io.File.stdout().writer(std.Options.debug_io, buffer);
+        // Several processes can write to the same file, see exported.zig
+        return std.Io.File.stdout().writerStreaming(std.Options.debug_io, buffer);
     } else {
         return std.fs.File.stdout().writer(buffer); // Zig 0.15
     }

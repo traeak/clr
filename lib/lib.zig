@@ -9,6 +9,7 @@ pub const splatInitGlobal = @import("tag.zig").splatInitGlobal;
 pub const splatInit = @import("tag.zig").splatInit;
 pub const splatInitEntrypointReturnSlot = @import("tag.zig").splatInitEntrypointReturnSlot;
 pub const initEntrypointArg = @import("tag.zig").initEntrypointArg;
+pub const exported = @import("exported.zig");
 pub const InitState = @import("tag.zig").InitState;
 pub const GlobalLocation = @import("tag.zig").GlobalLocation;
 pub const Gid = Refinements.Gid;
@@ -78,6 +79,7 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("SinglyLinkedList.zig");
     _ = @import("Trace.zig");
+    _ = @import("exported_test.zig");
     // Analysis module unit tests
     _ = @import("analysis/null_safety_test.zig");
     _ = @import("analysis/undefined_safety_test.zig");

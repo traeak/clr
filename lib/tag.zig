@@ -51,6 +51,7 @@ const Refinements = @import("Refinements.zig");
 const Refinement = Refinements.Refinement;
 const Context = @import("Context.zig");
 const core = @import("core.zig");
+const exported = @import("exported.zig");
 const Gid = core.Gid;
 const State = Inst.State;
 const Analyte = @import("Analyte.zig");
@@ -172,7 +173,7 @@ pub fn typeToRefinement(ty: Type, refinements: *Refinements) !Refinement {
     return result;
 }
 
-fn typeMultiplicity(ty: Type) core.Multiplicity {
+pub fn typeMultiplicity(ty: Type) core.Multiplicity {
     return switch (ty) {
         .scalar => |payload| payload.multiplicity,
         .pointer => |payload| payload.multiplicity,
@@ -317,7 +318,10 @@ pub const Bitcast = struct {
     pub fn apply(self: @This(), state: State, index: usize) !void {
         switch (self.src) {
             .inst => |src| {
-                const src_gid = state.results[src].refinement orelse return;
+                var src_gid = state.results[src].refinement orelse return;
+                // A cast from an optional pointer to a pointer leaves no optional. Zig checks it like `.?`.
+                if (self.ty == .pointer and state.refinements.at(src_gid).* == .optional) src_gid = state.refinements.at(src_gid).optional.to;
+                if (self.ty == .pointer) exported.describeOpaque(state, src_gid, self.ty.pointer.to);
                 if (self.ty == .pointer and !keepsElements(state.refinements, src_gid, self.ty.pointer.to.*)) {
                     collapsePointedToArrays(state.refinements, src_gid);
                 }
@@ -776,6 +780,7 @@ pub const StructFieldPtr = struct {
             const members = try state.ctx.allocator.alloc(Refinement.PointerInfo, base_union.members.len);
             errdefer state.ctx.allocator.free(members);
             for (base_union.members, 0..) |base_member, member_index| {
+                exported.describeNext(state, base_member.to, self.type_id);
                 const container = state.refinements.at(base_member.to).*;
                 const field_idx = switch (container) {
                     .@"struct" => |data| data.fields[self.field_index],
@@ -798,6 +803,7 @@ pub const StructFieldPtr = struct {
             return;
         }
         const container_idx = base_refinement.pointer.info.to;
+        exported.describeNext(state, container_idx, self.type_id);
         const container = state.refinements.at(container_idx).*;
 
         switch (container) {
@@ -961,12 +967,13 @@ pub const OptionalPayload = struct {
                 const src_ref_gid = state.results[src].refinement orelse return;
                 const src_ref = state.refinements.at(src_ref_gid);
 
-                if (src_ref.* == .optional) {
+                state.results[index].refinement = try state.refinements.valueCopy(switch (src_ref.*) {
                     // Extract the payload from the optional (optional.to is the inner value)
-                    state.results[index].refinement = try state.refinements.valueCopy(src_ref.optional.to);
-                } else {
-                    std.debug.panic("optional_payload: expected optional, got {s}", .{@tagName(src_ref.*)});
-                }
+                    .optional => |o| o.to,
+                    // `if (p) |x|` with a C pointer, which isn't described as an optional
+                    .pointer, .pointer_union => src_ref_gid,
+                    else => |t| std.debug.panic("optional_payload: expected optional, got {s}", .{@tagName(t)}),
+                });
             },
             .interned => |interned| {
                 // Try to look up as tracked global first
@@ -3603,6 +3610,52 @@ pub fn initEntrypointArg(refinements: *Refinements, ty: Type) Gid {
     const gid = refinements.appendEntity(ref) catch @panic("out of memory creating an entrypoint argument");
     splatInitInternedValue(refinements, gid, ty);
     return gid;
+}
+
+/// Called for a new value that C code made. It is initialized like a constant before.
+pub fn splatInitCallerValue(refinements: *Refinements, gid: Gid, ctx: *Context) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "init_caller_value")) Analysis.init_caller_value(refinements, gid, ctx);
+    }
+}
+
+/// Called for memory that an exported function lets C code write, with everything that it refers to.
+pub fn splatWrittenByC(refinements: *Refinements, gid: Gid, ctx: *Context) void {
+    var reached: std.AutoArrayHashMapUnmanaged(Gid, void) = .empty;
+    defer reached.deinit(ctx.allocator);
+    reached.put(ctx.allocator, gid, {}) catch @panic("out of memory");
+    var next: usize = 0;
+    while (next < reached.count()) : (next += 1) {
+        const current = reached.keys()[next];
+        inline for (Analyte.analyses) |Analysis| {
+            if (@hasDecl(Analysis, "written_by_c")) Analysis.written_by_c(refinements, current, ctx);
+        }
+        // Values can refer to each other, so each one is added once
+        switch (refinements.at(current).*) {
+            .pointer => |p| reached.put(ctx.allocator, p.info.to, {}) catch @panic("out of memory"),
+            .pointer_union => |p| for (p.members) |member| reached.put(ctx.allocator, member.to, {}) catch @panic("out of memory"),
+            inline .optional, .errorunion => |data| reached.put(ctx.allocator, data.to, {}) catch @panic("out of memory"),
+            .@"struct" => |s| for (s.fields) |field| reached.put(ctx.allocator, field, {}) catch @panic("out of memory"),
+            .@"union" => |u| for (u.fields) |field| reached.put(ctx.allocator, field orelse continue, {}) catch @panic("out of memory"), // inactive variant
+            .scalar, .allocator, .hashmap, .fnptr, .recursive, .void, .noreturn, .unimplemented => {},
+        }
+    }
+}
+
+/// Whether this is a constant, a global, or what a null C pointer points to.
+pub fn splatIsStatic(refinements: *Refinements, gid: Gid) bool {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "is_static") and Analysis.is_static(refinements, gid)) return true;
+    }
+    return false;
+}
+
+/// Whether C code made this memory, so that CLR only assumes what is in it.
+pub fn splatIsFromCaller(refinements: *Refinements, gid: Gid) bool {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "is_from_caller") and Analysis.is_from_caller(refinements, gid)) return true;
+    }
+    return false;
 }
 
 /// Initialize a call's return slot.

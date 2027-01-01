@@ -68,6 +68,7 @@ pub const NullSafety = union(enum) {
     /// Instruction sources already carry their state through the value copy.
     pub fn br(state: State, index: usize, params: tag.Br) !void {
         _ = index;
+        if (state.ctx.exported != null) noteCombinedCheck(state, params);
         if (params.src != .interned) return;
         const interned = params.src.interned;
         // Tracked globals are value-copied by the tag handler, state included
@@ -183,6 +184,8 @@ pub const NullSafety = union(enum) {
 
         // Only narrow if state is unchecked (null) or .unknown - don't overwrite known state
         const ns = opt_ref.optional.analyte.null_safety;
+        // In an exported function, the safety check of `.?` doesn't make up for a missing check
+        if (index != 0 and ns != null and ns.? == .unknown and valueIsFromC(state, opt_inst)) return;
         if (ns != null and ns.? != .unknown) {
             // Branch functions apply cond_br at index 0. The safety check of `.?` applies it at
             // its own index, and has no branch to skip: optional_payload reports the known null.
@@ -196,10 +199,181 @@ pub const NullSafety = union(enum) {
 
         if (is_non_null_branch) {
             opt_ref.optional.analyte.null_safety = .{ .non_null = ctx.meta };
+            if (ctx.exported != null) markOriginsChecked(state, opt_inst);
         } else {
             opt_ref.optional.analyte.null_safety = .{ .null = ctx.meta };
         }
         try narrowStructFieldValOrigin(state, opt_inst, opt_ref.optional.analyte.null_safety.?);
+    }
+
+    /// The variable that the checked value was loaded from, and those that it was stored in, hold a value too. Only done for exported functions: C code often checks an argument once with `if (arg == null) return`
+    /// and then uses `arg.?`. In other programs, only the idiomatic forms count (see LIMITATIONS.md).
+    fn markOriginsChecked(state: State, checked_inst: usize) void {
+        for (state.results, 0..) |result, inst| {
+            const inst_tag = result.inst_tag orelse continue; // hasn't run
+            switch (inst_tag) {
+                .load => |params| if (inst == checked_inst) markVariableChecked(state, params.ptr, checked_inst),
+                .store => |params| if (params.src == .inst and params.src.inst == checked_inst) markVariableChecked(state, params.ptr, checked_inst),
+                else => {}, // doesn't connect a variable with the value
+            }
+        }
+    }
+
+    /// `a == null or b == null` ends with a boolean that doesn't tell which optional it is about. Remember the
+    /// optionals, so that nothing is reported about them if it isn't known later whether they are null.
+    fn noteCombinedCheck(state: State, params: tag.Br) void {
+        if (state.refinements.at(state.results[params.block].refinement.?).* != .scalar) return; // not a condition
+        switch (params.src) {
+            .inst => |inst| noteChecked(state, state.results[inst].inst_tag orelse return), // the result of a call
+            .interned => {
+                // The branch that the first check led to, which gives `true` for `or` and `false` for `and`
+                const inst_tag = state.results[0].inst_tag orelse return; // the first instruction doesn't run
+                if (inst_tag != .cond_br) return; // not in a branch
+                const condition = inst_tag.cond_br.condition_idx orelse return; // comptime condition
+                noteChecked(state, state.results[condition].inst_tag orelse return); // the result of a call
+            },
+            .fnptr => {}, // not a condition
+        }
+    }
+
+    fn noteChecked(state: State, check: tag.AnyTag) void {
+        const src = switch (check) {
+            inline .is_null, .is_non_null => |params| params.src,
+            else => return, // another condition
+        };
+        if (src != .inst) return; // constant
+        const checks = &state.ctx.combined_null_checks;
+        checks.put(state.ctx.allocator, state.results[src.inst].refinement.?, {}) catch @panic("out of memory");
+        for (state.results, 0..) |result, inst| {
+            const inst_tag = result.inst_tag orelse continue; // hasn't run
+            const ptr = switch (inst_tag) {
+                .load => |params| if (inst == src.inst) params.ptr else continue,
+                .store => |params| if (params.src == .inst and params.src.inst == src.inst) params.ptr else continue,
+                else => continue, // doesn't connect a variable with the value
+            };
+            const variable = variableOf(state, ptr) orelse continue; // constant, or one of several variables
+            checks.put(state.ctx.allocator, variable, {}) catch @panic("out of memory");
+        }
+    }
+
+    /// Whether a combined condition checked this value, or the variable that it was loaded from.
+    fn hasCombinedCheck(state: State, inst: usize) bool {
+        const checks = state.ctx.combined_null_checks;
+        if (checks.count() == 0) return false;
+        if (checks.contains(state.results[inst].refinement.?)) return true;
+        const inst_tag = state.results[inst].inst_tag orelse return false; // the result of a call
+        if (inst_tag != .load) return false; // isn't the value of a variable
+        return checks.contains(variableOf(state, inst_tag.load.ptr) orelse return false); // constant, or one of several
+    }
+
+    fn markVariableChecked(state: State, ptr: tag.Src, checked_inst: usize) void {
+        const refinements = state.refinements;
+        const variable_gid = variableOf(state, ptr) orelse return; // constant, or one of several variables
+        const variable = &refinements.at(variable_gid).optional;
+        if (variable.analyte.null_safety.? != .unknown) return;
+        // The variable can have another value since
+        const checked_payload = refinements.at(refinements.at(state.results[checked_inst].refinement.?).optional.to);
+        const payload = refinements.at(variable.to);
+        if (payload.* == .pointer and checked_payload.* == .pointer and payload.pointer.info.to != checked_payload.pointer.info.to) return;
+        variable.analyte.null_safety = .{ .non_null = state.ctx.meta };
+    }
+
+    /// The optional that a pointer leads to. Null if it isn't tracked, or can be one of several.
+    fn variableOf(state: State, ptr: tag.Src) ?Gid {
+        const ptr_gid = switch (ptr) {
+            .inst => |inst| state.results[inst].refinement.?,
+            .interned => |interned| state.refinements.getGlobal(interned.ip_idx) orelse return null, // constant
+            .fnptr => return null, // not a variable
+        };
+        if (state.refinements.at(ptr_gid).* != .pointer) return null; // one of several
+        const gid = state.refinements.at(ptr_gid).pointer.info.to;
+        return if (state.refinements.at(gid).* == .optional) gid else null;
+    }
+
+    /// `x.?.field` and `if (x) |*value|` take a pointer to the value of an optional. In an exported function, that
+    /// has to be checked first if it came from C code, like the value itself.
+    pub fn optional_payload_ptr(state: State, index: usize, params: tag.OptionalPayloadPtr) !void {
+        _ = index;
+        if (state.ctx.exported == null) return;
+        const gid = variableOf(state, params.src) orelse return; // constant, or one of several variables
+        const in_global = isInGlobal(state, params.src, gid);
+        if (!in_global and !variableIsFromC(state, gid) or isInCheckedBranch(state, params.src)) return;
+        const name_id = switch (params.src) {
+            .inst => |inst| state.results[inst].name_id,
+            .interned, .fnptr => null,
+        };
+        const ns = state.refinements.at(gid).optional.analyte.null_safety.?;
+        switch (ns) {
+            .unknown => if (!in_global and !state.ctx.combined_null_checks.contains(gid)) return reportUncheckedUnwrap(state.ctx, name_id),
+            .null => return ns.reportNullUnwrap(state.ctx, name_id),
+            .non_null, .proven_non_null => {},
+        }
+    }
+
+    /// Whether C code made this optional, so that `.?` needs a check first. Zig code often knows when one that it made
+    /// itself holds a value. The same goes for globals, which another function usually has to set first.
+    fn valueIsFromC(state: State, inst: usize) bool {
+        if (state.ctx.exported == null) return false;
+        const refinements = state.refinements;
+        const optional = refinements.at(state.results[inst].refinement.?).optional;
+        if (isLoadedFromGlobal(state, inst)) return false;
+        const payload_is_from_c = pointsToC(refinements, optional.to);
+        const inst_tag = state.results[inst].inst_tag orelse return payload_is_from_c; // the result of a call
+        if (inst_tag != .load) return payload_is_from_c; // not in memory
+        const gid = variableOf(state, inst_tag.load.ptr) orelse return payload_is_from_c; // constant, or one of several variables
+        return payload_is_from_c or variableIsFromC(state, gid);
+    }
+
+    /// Whether an exported function took this value from a global. `.?` is accepted then.
+    fn isLoadedFromGlobal(state: State, inst: usize) bool {
+        if (state.ctx.exported == null) return false;
+        const inst_tag = state.results[inst].inst_tag orelse return false; // the result of a call
+        if (inst_tag != .load) return false; // not in memory
+        const gid = variableOf(state, inst_tag.load.ptr) orelse return false; // constant, or one of several variables
+        return isInGlobal(state, inst_tag.load.ptr, gid);
+    }
+
+    /// Another function gets a value, and can't tell that it comes from a global. Take it to be set from here on. It
+    /// isn't proven, so that function can still check it.
+    fn passGlobalOn(state: State, src: tag.Src) void {
+        if (src != .inst or !isLoadedFromGlobal(state, src.inst)) return; // constant, or from elsewhere
+        const ref = state.refinements.at(state.results[src.inst].refinement.?);
+        if (ref.* != .optional or ref.optional.analyte.null_safety.? != .unknown) return; // nothing to assume
+        ref.optional.analyte.null_safety = .{ .non_null = state.ctx.meta };
+    }
+
+    pub fn ret_safe(state: State, index: usize, params: tag.RetSafe) !void {
+        _ = index;
+        passGlobalOn(state, params.src);
+    }
+
+    /// Whether a variable is a global, or a field or an element of one. What a pointer in a global leads to isn't.
+    fn isInGlobal(state: State, ptr: tag.Src, gid: Gid) bool {
+        return ptr == .interned or tag.splatIsStatic(state.refinements, gid);
+    }
+
+    fn variableIsFromC(state: State, gid: Gid) bool {
+        const refinements = state.refinements;
+        return tag.splatIsFromCaller(refinements, gid) or pointsToC(refinements, refinements.at(gid).optional.to);
+    }
+
+    fn pointsToC(refinements: *Refinements, gid: Gid) bool {
+        const payload = refinements.at(gid);
+        return payload.* == .pointer and tag.splatIsFromCaller(refinements, payload.pointer.info.to);
+    }
+
+    /// Whether the running branch belongs to a check of this optional. A `.?` also checks it, but takes the value
+    /// after that branch.
+    fn isInCheckedBranch(state: State, src: tag.Src) bool {
+        const inst_tag = state.results[0].inst_tag orelse return false; // the first instruction doesn't run
+        if (inst_tag != .cond_br) return false; // not in a branch
+        const condition = inst_tag.cond_br.condition_idx orelse return false; // comptime condition
+        const condition_tag = state.results[condition].inst_tag orelse return false; // result of a call
+        return switch (condition_tag) {
+            .is_non_null_ptr => |check| inst_tag.cond_br.branch and std.meta.eql(check.src, src),
+            .is_null_ptr => |check| !inst_tag.cond_br.branch and std.meta.eql(check.src, src),
+            else => false,
+        };
     }
 
     fn narrowStructFieldValOrigin(state: State, value_inst: usize, null_safety: NullSafety) !void {
@@ -385,6 +559,7 @@ pub const NullSafety = union(enum) {
             .unknown => {
                 // Unknown state means we tracked this optional and know it might be null
                 // (e.g., after branch merge). This is an error regardless of runtime checks.
+                if (hasCombinedCheck(state, src_idx) or isLoadedFromGlobal(state, src_idx)) return;
                 return reportUncheckedUnwrap(ctx, results[src_idx].name_id);
             },
             .null => return ns.reportNullUnwrap(ctx, results[src_idx].name_id),
@@ -458,6 +633,8 @@ pub const NullSafety = union(enum) {
                     const src_state = if (src.* == .optional) src.optional.analyte.null_safety else null;
                     pointee.optional.analyte.null_safety = if (src_state != null and src_state.?.isKnown())
                         src_state
+                    else if (src_state != null and src_state.? == .unknown and valueIsFromC(state, src_inst))
+                        .unknown // C code can pass null
                     else
                         .{ .non_null = ctx.meta };
                 } else {
@@ -981,6 +1158,7 @@ pub const NullSafety = union(enum) {
         fqn: []const u8,
     ) anyerror!bool {
         _ = return_type;
+        for (args) |arg| passGlobalOn(state, arg);
 
         if (gates.isExtern(fqn)) {
             var visited = std.AutoHashMap(Gid, void).init(state.ctx.allocator);

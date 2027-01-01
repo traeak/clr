@@ -25,6 +25,17 @@ getName: *const fn (u32) []const u8 = undefined,
 /// Returns null for tuple types or unknown fields
 getFieldId: *const fn (u32, u32) ?u32 = undefined,
 
+/// Type lookup function pointer - set by generated .air.zig main(). Describes a type that other types only
+/// name, because they contain it again. Null if nothing needs it.
+getType: *const fn (u32) ?*const tag.Type = &noType,
+
+/// The running program starts with a function that C code calls. What it keeps in globals or gives back belongs
+/// to that code, and isn't a leak. Null if it starts with `main`.
+exported: ?core.Meta = null,
+
+/// The optionals that a condition like `a == null or b == null` checked. Only used for exported functions.
+combined_null_checks: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
 /// Arena for error path names - strings allocated here are freed all at once at end of run
 error_name_arena: std.heap.ArenaAllocator,
 
@@ -139,6 +150,10 @@ fn testGetFieldId(_: u32, _: u32) ?u32 {
     return null;
 }
 
+fn noType(_: u32) ?*const tag.Type {
+    return null;
+}
+
 pub fn init(allocator: std.mem.Allocator, writer: *std.Io.Writer) Context {
     return .{
         .allocator = allocator,
@@ -159,6 +174,7 @@ pub fn init(allocator: std.mem.Allocator, writer: *std.Io.Writer) Context {
 }
 
 pub fn deinit(self: *Context) void {
+    self.combined_null_checks.deinit(self.allocator);
     self.trace_arena.deinit();
     self.error_name_arena.deinit();
     for (self.loop_stack.items) |*frame| {

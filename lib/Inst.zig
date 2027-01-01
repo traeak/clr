@@ -1,4 +1,5 @@
 const std = @import("std");
+const exported = @import("exported.zig");
 const tag = @import("tag.zig");
 const core = @import("core.zig");
 const Context = @import("Context.zig");
@@ -169,6 +170,8 @@ pub fn call(state: State, index: usize, called: anytype, return_type: tag.Type, 
     // Convert args from Src to Gid (FnInterpreter uses []const Gid)
     const arg_gids = try srcSliceToGidSlice(state, args);
     defer state.ctx.allocator.free(arg_gids);
+
+    if (state.ctx.exported != null and gates.isExtern(fqn) and try exported.externCall(state, index, return_type, arg_gids)) return;
 
     // Blocks are numbered per function, so a break in the callee must not find the loops of its callers.
     const caller_loops = state.ctx.loop_stack;

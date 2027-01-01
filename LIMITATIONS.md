@@ -271,6 +271,47 @@ A false leak is reported if a loop sets the optional only for some value, like `
 and returns early without freeing it. CLR doesn't connect the value with the optional, so it takes `p` to be possibly set by
 an earlier run. Freeing it with `defer` avoids the report.
 
+### Exported Functions
+
+CLR checks every function that the program exports, such as `export fn`, with a caller that it doesn't know. It assumes
+this about what the function gets, what C functions return, and what is in globals:
+
+| Type | Assumption |
+|---|---|
+| Numbers, enums and other plain values | any value that is set |
+| `*T`, `*const T` | points to one value of its own that is set |
+| `[*c]T` | never null, length unknown |
+| `[*]T`, `[*:0]T` | length unknown |
+| `?*T` and other optionals | can be null, so using one without a check is reported |
+| Pointers to `anyopaque` | valid. The first cast tells what they point to |
+| Unions | any variant can be active |
+
+Globals can also hold anything that another call left there. But `.?` on a global optional, or on a field or element of
+a global, is taken to be correct, because another function usually has to set it first and CLR doesn't know the order of
+the calls. Memory that is returned, or stored in a global or an argument, isn't a leak, and a function can free what it
+gets as an argument. So these are missed:
+
+- Mistakes of the C code, such as passing null to `[*c]T`, a wrong length, or memory that is too short.
+- Mistakes in the order of calls, such as using something before the function that creates it was called, or after
+  the one that frees it. This includes `.?` on a global that is still null, unless the same function set it to null.
+  What a pointer in a global leads to is checked, so `global.?.next.?` is reported for `next`.
+- Arguments that point to the same memory, or to a global.
+- Casting an optional directly to a pointer that can't be null, as in `const p: *T = @ptrCast(malloc(n));`.
+- Indexing a C pointer to a single constant or global. CLR can't tell it from one to an array. If the index is
+  constant too, the analyzer stops.
+
+Only for exported functions, CLR also
+
+- accepts hand-written null checks such as `if (p == null) return;`. After a condition with several checks, like
+  `a == null or b == null`, it reports nothing about unwrapping these optionals.
+- checks `x.?.field` and a `.?` inside of a branch.
+- assumes that C functions write to what their arguments point to.
+- supports variables of C code (`extern var`). In other programs, using one stops the analyzer.
+
+If there is also a `main`, it is checked as before, in addition to the exported functions. A function that takes longer
+than 120 seconds, or that uses something CLR doesn't support, is listed as one that it can't check, and the others are
+still checked. Any of these outcomes makes the analyzer exit with 1.
+
 ### Known Values
 
 CLR knows the value of an integer or boolean in a field of a struct variable, like the position of an
@@ -513,7 +554,8 @@ CLR narrows optional null-safety only through the structural forms Zig generates
 prove non-nullness some other way, such as `if (opt != null) { use opt.? } else
 @panic()`. These patterns can produce a conservative unchecked-unwrap result. Use
 the idiomatic capture/`.?` forms, or an eventual declaration, to express the
-invariant instead.
+invariant instead. Exported functions are an exception, because C pointers are
+usually checked that way. See "Exported Functions".
 
 ### Derived Pointers And Pointer Arithmetic
 

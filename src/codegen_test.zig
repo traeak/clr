@@ -1819,3 +1819,52 @@ test "elements of an aggregate have the value of a constant" {
     const elements = codegen._aggregateElements(&info, 0, 1);
     try std.testing.expect(std.mem.endsWith(u8, elements, ".ty = .{ .scalar = .{} }, .value = 1 } }"));
 }
+
+fn expectContains(text: []const u8, part: []const u8) !void {
+    if (std.mem.indexOf(u8, text, part) == null) {
+        std.debug.print("expected to find\n{s}\nin\n{s}\n", .{ part, text });
+        return error.TestExpectedContains;
+    }
+}
+
+test "types that are only named are found in generated code" {
+    initTestAllocator();
+    var types: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+    codegen.addNamedTypes(&types, ".{ .pointer = .{ .to = &.{ .recursive = 41 } } }, .{ .recursive = 7 }, .{ .recursive = 41 }");
+    codegen.addNamedTypes(&types, ".{ .scalar = .{} }");
+    try std.testing.expectEqualSlices(u32, &.{ 41, 7 }, types.keys());
+}
+
+test "a program with exported functions gets a table of them" {
+    initTestAllocator();
+    clr.resetGlobals();
+    defer clr.resetGlobals();
+    var name_map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    var field_map: clr.FieldHashMap = .empty;
+    const functions = [_]clr.ExportedFunction{
+        .{ .func_index = 5, .name = "a.first", .file = "a.zig", .line = 3, .return_type = ".{ .void = {} }", .param_types = &.{} },
+        .{ .func_index = 8, .name = "a.second", .file = "a.zig", .line = 9, .return_type = ".{ .scalar = .{} }", .param_types = &.{ ".{ .scalar = .{} }", ".{ .void = {} }" } },
+    };
+    const library = codegen.emitExported(&functions, &.{}, false, &.{""}, &name_map, &field_map, dummy_ip);
+    try expectContains(library, ".{ .name = \"a.first\", .file = \"a.zig\", .line = 3, .run = &fn_5, .param_types = &.{}, .return_type = .{ .void = {} } },");
+    try expectContains(library, ".run = &fn_8, .param_types = &.{.{ .scalar = .{} }, .{ .void = {} }}, .return_type = .{ .scalar = .{} } },");
+    try expectContains(library, ".main = null,");
+
+    const with_main = codegen.emitExported(&functions, &.{}, true, &.{""}, &name_map, &field_map, dummy_ip);
+    try expectContains(with_main, ".main = &runMain,");
+    try expectContains(codegen.epilogueExported(1, ".{ .void = {} }", &.{}), "fn runMain");
+    try std.testing.expect(std.mem.indexOf(u8, codegen.epilogueExported(null, null, &.{}), "fn runMain") == null);
+}
+
+test "functions that only an exported function calls are kept" {
+    initTestAllocator();
+    const Mir = clr.FuncMir;
+    const main: Mir = .{ .func_index = 1, .owner_nav = 1, .text = "", .call_targets = &.{}, .name_mappings = &.{}, .field_mappings = &.{} };
+    const exported: Mir = .{ .func_index = 2, .owner_nav = 2, .text = "", .call_targets = &.{.{ .index = 3, .arity = 0 }}, .name_mappings = &.{}, .field_mappings = &.{} };
+    const called: Mir = .{ .func_index = 3, .owner_nav = 3, .text = "", .call_targets = &.{}, .name_mappings = &.{}, .field_mappings = &.{} };
+    const unused: Mir = .{ .func_index = 4, .owner_nav = 4, .text = "", .call_targets = &.{}, .name_mappings = &.{}, .field_mappings = &.{} };
+    var list = [_]*const Mir{ &main, &exported, &called, &unused };
+    const reachable = @import("tree_shaker.zig").shake(&list, &.{ 1, 2 });
+    try std.testing.expectEqual(3, reachable.count());
+    try std.testing.expect(reachable.contains(3) and !reachable.contains(4));
+}
