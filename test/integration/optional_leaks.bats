@@ -255,3 +255,8 @@ load test_helper
     run compile_and_run "$TEST_CASES/optional_leaks/accepts_remap.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no error if a function that reads two optionals returns early" {
+    run compile_and_run "$TEST_CASES/optional_leaks/accepts_early_returns.zig"
+    [ "$status" -eq 0 ]
+}

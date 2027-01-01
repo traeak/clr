@@ -4,6 +4,18 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Crash when a function with early returns reads optionals
+
+**Date:** 2027-01-01
+
+- **The analyzer stopped with "index out of bounds"** for functions that return early from a check of an optional and have
+  more local variables after it. Merging early returns asks `heldByNull` about each entity of the function, but a path
+  that returned earlier doesn't have the later ones.
+- `heldByNullInBranch` now treats entities that a path doesn't have as unknown there (`ctx.merge_base_len`).
+- Tests: `test/integration/optional_leaks.bats` ("no error if a function that reads two optionals returns early").
+
+---
+
 ## Fix: Leaks of allocations in optionals
 
 **Date:** 2026-12-31

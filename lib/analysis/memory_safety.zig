@@ -1562,7 +1562,7 @@ pub const MemorySafety = union(enum) {
                     const ms = getMemorySafety(refinements.at(payload.pointer.info.to)) orelse return; // isn't tracked
                     if (ms != .allocated or ms.allocated.trace.len() > depth) return;
                 }
-                if (heldByNull(allocator, results, refinements, payload.pointer.info.to)) return;
+                if (heldByNull(allocator, results, refinements, payload.pointer.info.to, null)) return;
                 try pointers.append(allocator, o.to);
             },
             .@"struct" => |s| if (!s.hasSeparateElements()) {
@@ -1574,7 +1574,8 @@ pub const MemorySafety = union(enum) {
 
     /// True if `gid` doesn't exist on this path: an optional that would hold it is null, and nothing else surely
     /// holds it. A null check only marks the value it loaded, so the variable still counts as unknown.
-    fn heldByNull(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, gid: Gid) bool {
+    /// With `shared_len`, the results aren't those of this path. Only entities before it are the same in both.
+    fn heldByNull(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, gid: Gid, shared_len: ?Gid) bool {
         var visited = std.AutoHashMap(Gid, void).init(allocator);
         defer visited.deinit();
         const known_null = for (refinements.list.items, 0..) |ref, optional_gid| {
@@ -1587,6 +1588,7 @@ pub const MemorySafety = union(enum) {
         visited.clearRetainingCapacity();
         for (results) |inst| {
             const root = inst.refinement orelse continue; // an instruction without a result
+            if (shared_len) |len| if (root >= len) continue; // a local, which is gone when the path returns
             if (surelyReachesGid(refinements, root, gid, &visited)) return false;
         }
         const cutoff = refinements.global_cutoff orelse return true; // no globals
@@ -1594,6 +1596,14 @@ pub const MemorySafety = union(enum) {
             if (surelyReachesGid(refinements, @intCast(root), gid, &visited)) return false;
         }
         return true;
+    }
+
+    fn heldByNullInBranch(ctx: *Context, comptime merge_tag: anytype, branch: State, gid: Gid) bool {
+        if (merge_tag != .early_return) return heldByNull(branch.ctx.allocator, branch.results, branch.refinements, gid, null);
+        // `splatMergeEarlyReturns` passes the results from the end of the function for every path. It merges the
+        // returned value without telling which entities are shared, so nothing is known about that.
+        const shared_len = ctx.merge_base_len orelse return false;
+        return heldByNull(branch.ctx.allocator, branch.results, branch.refinements, gid, shared_len);
     }
 
     /// Like `reachesGid`, but only through optionals that are known to have a value.
@@ -2833,7 +2843,7 @@ pub const MemorySafety = union(enum) {
                                     first_freed = freed;
                                 }
                             } else if ((!is_loop_merge or !heldBySkippedEntries(branch, branch_gid)) and
-                                !heldByNull(branch.ctx.allocator, branch.results, branch.refinements, branch_gid))
+                                !heldByNullInBranch(ctx, merge_tag, branch, branch_gid))
                             {
                                 all_freed = false;
                             }

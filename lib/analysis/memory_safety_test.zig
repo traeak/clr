@@ -3472,3 +3472,32 @@ test "an allocation doesn't exist where the optional that holds it is null" {
         try std.testing.expectEqual(is_freed, refinements.at(target).scalar.analyte.memory_safety.?.allocated.freed != null);
     }
 }
+
+test "merging early returns ignores locals that a path didn't have" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const target = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = allocator_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } });
+    const payload = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+    _ = try refinements.appendEntity(.{ .optional = .{ .to = payload, .analyte = .{ .null_safety = .{ .null = ctx.meta } } } });
+    ctx.merge_base_len = @intCast(refinements.list.items.len);
+
+    var frees = try refinements.clone(std.testing.allocator);
+    defer frees.deinit();
+    frees.at(target).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
+    var is_null = try refinements.clone(std.testing.allocator);
+    defer is_null.deinit();
+
+    // The results are those at the end of the function, which has a local that neither path has
+    const local = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+    var results = [_]Inst{.{ .refinement = local }};
+    const branches = [_]?State{ testState(&ctx, &results, &frees), testState(&ctx, &results, &is_null) };
+    try MemorySafety.merge(&ctx, .early_return, &refinements, target, &branches, &.{ target, target });
+    try std.testing.expect(refinements.at(target).scalar.analyte.memory_safety.?.allocated.freed != null);
+}
