@@ -370,6 +370,9 @@ shape of a `.recursive`-collapsed type can fail analysis. For example, these cau
 `node.next.?.next.?.value` if the nodes are constants, `node.next.?` if `next` is null, and
 `std.DoublyLinkedList.append`.
 
+Values that refer to each other, like the nodes of a ring or a doubly linked list, can stop the
+analyzer too: some analyses follow pointers without an end.
+
 ### Indirect Function Calls
 
 Function pointer refinements can track possible target functions, and indirect

@@ -782,7 +782,9 @@ pub const MemorySafety = union(enum) {
             .interned, .fnptr => return,
         };
         // Check for stack pointer escapes in the return value
-        try checkReturnedStackEscape(refinements, src_idx, ctx);
+        var visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer visited.deinit();
+        try checkReturnedStackEscape(refinements, src_idx, ctx, &visited);
     }
 
     /// Check for memory leaks at an early return point.
@@ -906,7 +908,9 @@ pub const MemorySafety = union(enum) {
     /// This handles pointers, optionals containing pointers, unions containing pointers, and structs.
     /// Note: Allocation tracking uses connectivity - allocations reachable from returned
     /// values are automatically not detected as leaks (no explicit marking needed).
-    fn checkReturnedStackEscape(refinements: *Refinements, idx: Gid, ctx: *Context) !void {
+    /// Values can refer to each other, so each one is visited once.
+    fn checkReturnedStackEscape(refinements: *Refinements, idx: Gid, ctx: *Context, visited: *std.AutoHashMap(Gid, void)) !void {
+        if ((try visited.getOrPut(idx)).found_existing) return;
         const refinement = refinements.at(idx);
         switch (refinement.*) {
             .pointer => |*p| {
@@ -930,43 +934,43 @@ pub const MemorySafety = union(enum) {
                 }
                 // Also recurse into the pointee to check nested structures
                 // (e.g., slices/regions containing pointers)
-                try checkReturnedStackEscape(refinements, pointee_idx, ctx);
+                try checkReturnedStackEscape(refinements, pointee_idx, ctx, visited);
             },
             .pointer_union => |p| {
                 for (p.members) |member| {
-                    try checkReturnedStackEscape(refinements, member.to, ctx);
+                    try checkReturnedStackEscape(refinements, member.to, ctx, visited);
                 }
             },
             .optional => |o| {
                 // Check inner for pointers
-                try checkReturnedStackEscape(refinements, o.to, ctx);
+                try checkReturnedStackEscape(refinements, o.to, ctx, visited);
             },
             .errorunion => |e| {
                 // Check payload for pointers
-                try checkReturnedStackEscape(refinements, e.to, ctx);
+                try checkReturnedStackEscape(refinements, e.to, ctx, visited);
             },
             .@"struct" => |s| {
                 // Check all fields for pointers
                 for (s.fields) |field_idx| {
-                    try checkReturnedStackEscape(refinements, field_idx, ctx);
+                    try checkReturnedStackEscape(refinements, field_idx, ctx, visited);
                 }
             },
             .@"union" => |u| {
                 // Check all fields for pointers
                 for (u.fields) |field_idx_opt| {
                     if (field_idx_opt) |field_idx| {
-                        try checkReturnedStackEscape(refinements, field_idx, ctx);
+                        try checkReturnedStackEscape(refinements, field_idx, ctx, visited);
                     }
                 }
             },
             .hashmap => |h| {
-                try checkReturnedStackEscape(refinements, h.metadata_gid, ctx);
+                try checkReturnedStackEscape(refinements, h.metadata_gid, ctx, visited);
                 for (h.entries) |entry| {
-                    try checkReturnedStackEscape(refinements, entry.key, ctx);
-                    try checkReturnedStackEscape(refinements, entry.value, ctx);
+                    try checkReturnedStackEscape(refinements, entry.key, ctx, visited);
+                    try checkReturnedStackEscape(refinements, entry.value, ctx, visited);
                 }
             },
-            .recursive => |r| if (r.to != 0) try checkReturnedStackEscape(refinements, r.to, ctx),
+            .recursive => |r| if (r.to != 0) try checkReturnedStackEscape(refinements, r.to, ctx, visited),
             .scalar, .allocator, .fnptr, .void, .noreturn, .unimplemented => {},
         }
     }
@@ -998,14 +1002,18 @@ pub const MemorySafety = union(enum) {
         const func_name = ctx.currentFunction();
 
         // Check for stack pointers escaping via struct/union fields
-        try checkStackEscapeRecursive(refinements, pointee_idx, ctx, func_name);
+        var visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer visited.deinit();
+        try checkStackEscapeRecursive(refinements, pointee_idx, ctx, func_name, &visited);
         // Note: allocation tracking is handled via connectivity - allocations reachable
         // from the returned value are automatically not detected as leaks.
     }
 
     /// Recursively check refinement tree for escaping stack pointers.
     /// Only checks for stack_ptr escapes - does NOT modify allocation state.
-    fn checkStackEscapeRecursive(refinements: *Refinements, idx: Gid, ctx: *Context, func_name: []const u8) !void {
+    /// Values can refer to each other, so each one is visited once.
+    fn checkStackEscapeRecursive(refinements: *Refinements, idx: Gid, ctx: *Context, func_name: []const u8, visited: *std.AutoHashMap(Gid, void)) !void {
+        if ((try visited.getOrPut(idx)).found_existing) return;
         const ref = refinements.at(idx);
         switch (ref.*) {
             .pointer => |p| {
@@ -1026,35 +1034,35 @@ pub const MemorySafety = union(enum) {
                     }
                 }
                 // Also recurse into the pointee in case it contains nested pointers
-                try checkStackEscapeRecursive(refinements, p.info.to, ctx, func_name);
+                try checkStackEscapeRecursive(refinements, p.info.to, ctx, func_name, visited);
             },
             .pointer_union => |p| {
                 for (p.members) |member| {
-                    try checkStackEscapeRecursive(refinements, member.to, ctx, func_name);
+                    try checkStackEscapeRecursive(refinements, member.to, ctx, func_name, visited);
                 }
             },
             .@"struct" => |s| {
                 for (s.fields) |field_idx| {
-                    try checkStackEscapeRecursive(refinements, field_idx, ctx, func_name);
+                    try checkStackEscapeRecursive(refinements, field_idx, ctx, func_name, visited);
                 }
             },
             .@"union" => |u| {
                 for (u.fields) |field_idx_opt| {
                     if (field_idx_opt) |field_idx| {
-                        try checkStackEscapeRecursive(refinements, field_idx, ctx, func_name);
+                        try checkStackEscapeRecursive(refinements, field_idx, ctx, func_name, visited);
                     }
                 }
             },
             .hashmap => |h| {
-                try checkStackEscapeRecursive(refinements, h.metadata_gid, ctx, func_name);
+                try checkStackEscapeRecursive(refinements, h.metadata_gid, ctx, func_name, visited);
                 for (h.entries) |entry| {
-                    try checkStackEscapeRecursive(refinements, entry.key, ctx, func_name);
-                    try checkStackEscapeRecursive(refinements, entry.value, ctx, func_name);
+                    try checkStackEscapeRecursive(refinements, entry.key, ctx, func_name, visited);
+                    try checkStackEscapeRecursive(refinements, entry.value, ctx, func_name, visited);
                 }
             },
-            .optional => |o| try checkStackEscapeRecursive(refinements, o.to, ctx, func_name),
-            .errorunion => |e| try checkStackEscapeRecursive(refinements, e.to, ctx, func_name),
-            .recursive => |r| if (r.to != 0) try checkStackEscapeRecursive(refinements, r.to, ctx, func_name),
+            .optional => |o| try checkStackEscapeRecursive(refinements, o.to, ctx, func_name, visited),
+            .errorunion => |e| try checkStackEscapeRecursive(refinements, e.to, ctx, func_name, visited),
+            .recursive => |r| if (r.to != 0) try checkStackEscapeRecursive(refinements, r.to, ctx, func_name, visited),
             .scalar, .allocator, .fnptr, .void, .noreturn, .unimplemented => {},
         }
     }
@@ -1386,6 +1394,8 @@ pub const MemorySafety = union(enum) {
     /// Stack pointer escapes through args are detected by checking arg pointees.
     pub fn onFinish(results: []Inst, ctx: *Context, refinements: *Refinements, return_gid: Gid, locals_are_stale: bool) !void {
         const func_name = ctx.currentFunction();
+        var visited = std.AutoHashMap(Gid, void).init(ctx.allocator);
+        defer visited.deinit();
 
         // Check for stack pointer escapes via pointer arguments
         // If a pointer arg's pointee contains a stack pointer from this function,
@@ -1401,7 +1411,7 @@ pub const MemorySafety = union(enum) {
             if (refinement.* != .pointer) continue;
 
             // Check the pointee for stack pointers
-            try checkStackEscapeRecursive(refinements, refinement.pointer.info.to, ctx, func_name);
+            try checkStackEscapeRecursive(refinements, refinement.pointer.info.to, ctx, func_name, &visited);
         }
 
         // Check for stack pointer escapes to global variables
@@ -1409,7 +1419,7 @@ pub const MemorySafety = union(enum) {
         if (refinements.global_cutoff) |cutoff| {
             for (0..cutoff) |gid_usize| {
                 const gid: Gid = @intCast(gid_usize);
-                try checkStackEscapeRecursive(refinements, gid, ctx, func_name);
+                try checkStackEscapeRecursive(refinements, gid, ctx, func_name, &visited);
             }
         }
 
@@ -1827,7 +1837,9 @@ pub const MemorySafety = union(enum) {
 
     /// Recursively collect allocation root GIDs from reachable allocated values.
     fn collectReachableAllocations(refinements: *Refinements, gid: Gid, allocs: *std.AutoHashMap(Gid, void)) void {
-        collectReachableAllocationsInner(refinements, gid, allocs, 0);
+        var visited = std.AutoHashMap(Gid, void).init(refinements.list.allocator);
+        defer visited.deinit();
+        collectReachableAllocationsInner(refinements, gid, allocs, &visited);
     }
 
     pub fn collectReachableAllocationsForTest(refinements: *Refinements, gid: Gid, allocs: *std.AutoHashMap(Gid, void)) void {
@@ -1838,10 +1850,10 @@ pub const MemorySafety = union(enum) {
         refinements: *Refinements,
         gid: Gid,
         allocs: *std.AutoHashMap(Gid, void),
-        depth: usize,
+        visited: *std.AutoHashMap(Gid, void), // values can refer to each other
     ) void {
-        if (depth > 100) return; // Prevent infinite recursion
         if (gid >= refinements.list.items.len) return;
+        if ((visited.getOrPut(gid) catch @panic("out of memory")).found_existing) return;
 
         const ref = refinements.at(gid);
         collectCurrentAllocationRoot(refinements, gid, allocs);
@@ -1854,7 +1866,7 @@ pub const MemorySafety = union(enum) {
                         .interned, .error_stub, .placeholder => null,
                     };
                     if (root_gid) |root| {
-                        collectReachableAllocationsInner(refinements, root, allocs, depth + 1);
+                        collectReachableAllocationsInner(refinements, root, allocs, visited);
                     }
                 }
                 // Check pointee for allocation
@@ -1864,7 +1876,7 @@ pub const MemorySafety = union(enum) {
                         allocs.put(allocationRootGid(p.info.to, ms.allocated), {}) catch return;
                     }
                 }
-                collectReachableAllocationsInner(refinements, p.info.to, allocs, depth + 1);
+                collectReachableAllocationsInner(refinements, p.info.to, allocs, visited);
             },
             .pointer_union => |p| {
                 for (p.members) |member| {
@@ -1874,30 +1886,30 @@ pub const MemorySafety = union(enum) {
                             .stack => |s| s.root_gid,
                             .interned, .error_stub, .placeholder => null,
                         };
-                        if (root_gid) |root| collectReachableAllocationsInner(refinements, root, allocs, depth + 1);
+                        if (root_gid) |root| collectReachableAllocationsInner(refinements, root, allocs, visited);
                     }
-                    collectReachableAllocationsInner(refinements, member.to, allocs, depth + 1);
+                    collectReachableAllocationsInner(refinements, member.to, allocs, visited);
                 }
             },
-            .optional => |o| collectReachableAllocationsInner(refinements, o.to, allocs, depth + 1),
-            .errorunion => |e| collectReachableAllocationsInner(refinements, e.to, allocs, depth + 1),
+            .optional => |o| collectReachableAllocationsInner(refinements, o.to, allocs, visited),
+            .errorunion => |e| collectReachableAllocationsInner(refinements, e.to, allocs, visited),
             .@"struct" => |s| {
                 for (s.fields) |field_gid| {
-                    collectReachableAllocationsInner(refinements, field_gid, allocs, depth + 1);
+                    collectReachableAllocationsInner(refinements, field_gid, allocs, visited);
                 }
             },
             .@"union" => |u| {
                 for (u.fields) |maybe_field_gid| {
                     if (maybe_field_gid) |field_gid| {
-                        collectReachableAllocationsInner(refinements, field_gid, allocs, depth + 1);
+                        collectReachableAllocationsInner(refinements, field_gid, allocs, visited);
                     }
                 }
             },
             .hashmap => |h| {
-                collectReachableAllocationsInner(refinements, h.metadata_gid, allocs, depth + 1);
+                collectReachableAllocationsInner(refinements, h.metadata_gid, allocs, visited);
                 for (h.entries) |entry| {
-                    collectReachableAllocationsInner(refinements, entry.key, allocs, depth + 1);
-                    collectReachableAllocationsInner(refinements, entry.value, allocs, depth + 1);
+                    collectReachableAllocationsInner(refinements, entry.key, allocs, visited);
+                    collectReachableAllocationsInner(refinements, entry.value, allocs, visited);
                 }
             },
             else => {},
@@ -1908,12 +1920,14 @@ pub const MemorySafety = union(enum) {
     /// This is used during branch merge to detect if an allocation is still reachable
     /// through another entity (avoiding false positive leak reports).
     fn hasMatchingAllocation(refinements: *Refinements, gid: Gid, allocation_root_gid: Gid) bool {
-        return hasMatchingAllocationInner(refinements, gid, allocation_root_gid, 0);
+        var visited = std.AutoHashMap(Gid, void).init(refinements.list.allocator);
+        defer visited.deinit();
+        return hasMatchingAllocationInner(refinements, gid, allocation_root_gid, &visited);
     }
 
-    fn hasMatchingAllocationInner(refinements: *Refinements, gid: Gid, allocation_root_gid: Gid, depth: usize) bool {
-        if (depth > 100) return false; // Prevent infinite recursion
+    fn hasMatchingAllocationInner(refinements: *Refinements, gid: Gid, allocation_root_gid: Gid, visited: *std.AutoHashMap(Gid, void)) bool {
         if (gid >= refinements.list.items.len) return false;
+        if ((visited.getOrPut(gid) catch @panic("out of memory")).found_existing) return false; // values can refer to each other
 
         const ref = refinements.at(gid);
         switch (ref.*) {
@@ -1934,7 +1948,7 @@ pub const MemorySafety = union(enum) {
                         .interned, .error_stub, .placeholder => null,
                     };
                     if (root_gid) |root| {
-                        if (hasMatchingAllocationInner(refinements, root, allocation_root_gid, depth + 1)) {
+                        if (hasMatchingAllocationInner(refinements, root, allocation_root_gid, visited)) {
                             return true;
                         }
                     }
@@ -1948,27 +1962,27 @@ pub const MemorySafety = union(enum) {
                         }
                     }
                 }
-                return hasMatchingAllocationInner(refinements, p.info.to, allocation_root_gid, depth + 1);
+                return hasMatchingAllocationInner(refinements, p.info.to, allocation_root_gid, visited);
             },
             .pointer_union => |p| {
                 for (p.members) |member| {
-                    if (hasMatchingAllocationInner(refinements, member.to, allocation_root_gid, depth + 1)) return true;
+                    if (hasMatchingAllocationInner(refinements, member.to, allocation_root_gid, visited)) return true;
                 }
                 return false;
             },
             .hashmap => |h| {
-                if (hasMatchingAllocationInner(refinements, h.metadata_gid, allocation_root_gid, depth + 1)) return true;
+                if (hasMatchingAllocationInner(refinements, h.metadata_gid, allocation_root_gid, visited)) return true;
                 for (h.entries) |entry| {
-                    if (hasMatchingAllocationInner(refinements, entry.key, allocation_root_gid, depth + 1) or
-                        hasMatchingAllocationInner(refinements, entry.value, allocation_root_gid, depth + 1)) return true;
+                    if (hasMatchingAllocationInner(refinements, entry.key, allocation_root_gid, visited) or
+                        hasMatchingAllocationInner(refinements, entry.value, allocation_root_gid, visited)) return true;
                 }
                 return false;
             },
-            .optional => |o| return hasMatchingAllocationInner(refinements, o.to, allocation_root_gid, depth + 1),
-            .errorunion => |e| return hasMatchingAllocationInner(refinements, e.to, allocation_root_gid, depth + 1),
+            .optional => |o| return hasMatchingAllocationInner(refinements, o.to, allocation_root_gid, visited),
+            .errorunion => |e| return hasMatchingAllocationInner(refinements, e.to, allocation_root_gid, visited),
             .@"struct" => |s| {
                 for (s.fields) |field_gid| {
-                    if (hasMatchingAllocationInner(refinements, field_gid, allocation_root_gid, depth + 1)) {
+                    if (hasMatchingAllocationInner(refinements, field_gid, allocation_root_gid, visited)) {
                         return true;
                     }
                 }
@@ -1977,7 +1991,7 @@ pub const MemorySafety = union(enum) {
             .@"union" => |u| {
                 for (u.fields) |maybe_field_gid| {
                     if (maybe_field_gid) |field_gid| {
-                        if (hasMatchingAllocationInner(refinements, field_gid, allocation_root_gid, depth + 1)) {
+                        if (hasMatchingAllocationInner(refinements, field_gid, allocation_root_gid, visited)) {
                             return true;
                         }
                     }
@@ -2006,12 +2020,14 @@ pub const MemorySafety = union(enum) {
     }
 
     fn hasEquivalentAllocation(refinements: *Refinements, gid: Gid, allocation: Allocated) bool {
-        return hasEquivalentAllocationInner(refinements, gid, allocation, 0);
+        var visited = std.AutoHashMap(Gid, void).init(refinements.list.allocator);
+        defer visited.deinit();
+        return hasEquivalentAllocationInner(refinements, gid, allocation, &visited);
     }
 
-    fn hasEquivalentAllocationInner(refinements: *Refinements, gid: Gid, allocation: Allocated, depth: usize) bool {
-        if (depth > 100) return false;
+    fn hasEquivalentAllocationInner(refinements: *Refinements, gid: Gid, allocation: Allocated, visited: *std.AutoHashMap(Gid, void)) bool {
         if (gid >= refinements.list.items.len) return false;
+        if ((visited.getOrPut(gid) catch @panic("out of memory")).found_existing) return false; // values can refer to each other
 
         const ref = refinements.at(gid);
         switch (ref.*) {
@@ -2025,34 +2041,34 @@ pub const MemorySafety = union(enum) {
         }
 
         return switch (ref.*) {
-            .pointer => |p| hasEquivalentAllocationInner(refinements, p.info.to, allocation, depth + 1),
+            .pointer => |p| hasEquivalentAllocationInner(refinements, p.info.to, allocation, visited),
             .pointer_union => |p| blk: {
                 for (p.members) |member| {
-                    if (hasEquivalentAllocationInner(refinements, member.to, allocation, depth + 1)) break :blk true;
+                    if (hasEquivalentAllocationInner(refinements, member.to, allocation, visited)) break :blk true;
                 }
                 break :blk false;
             },
-            .optional => |o| hasEquivalentAllocationInner(refinements, o.to, allocation, depth + 1),
-            .errorunion => |e| hasEquivalentAllocationInner(refinements, e.to, allocation, depth + 1),
-            .recursive => |r| r.to != 0 and hasEquivalentAllocationInner(refinements, r.to, allocation, depth + 1),
+            .optional => |o| hasEquivalentAllocationInner(refinements, o.to, allocation, visited),
+            .errorunion => |e| hasEquivalentAllocationInner(refinements, e.to, allocation, visited),
+            .recursive => |r| r.to != 0 and hasEquivalentAllocationInner(refinements, r.to, allocation, visited),
             .@"struct" => |s| blk: {
                 for (s.fields) |field_gid| {
-                    if (hasEquivalentAllocationInner(refinements, field_gid, allocation, depth + 1)) break :blk true;
+                    if (hasEquivalentAllocationInner(refinements, field_gid, allocation, visited)) break :blk true;
                 }
                 break :blk false;
             },
             .@"union" => |u| blk: {
                 for (u.fields) |maybe_field_gid| {
                     const field_gid = maybe_field_gid orelse continue;
-                    if (hasEquivalentAllocationInner(refinements, field_gid, allocation, depth + 1)) break :blk true;
+                    if (hasEquivalentAllocationInner(refinements, field_gid, allocation, visited)) break :blk true;
                 }
                 break :blk false;
             },
             .hashmap => |h| blk: {
-                if (hasEquivalentAllocationInner(refinements, h.metadata_gid, allocation, depth + 1)) break :blk true;
+                if (hasEquivalentAllocationInner(refinements, h.metadata_gid, allocation, visited)) break :blk true;
                 for (h.entries) |entry| {
-                    if (hasEquivalentAllocationInner(refinements, entry.key, allocation, depth + 1) or
-                        hasEquivalentAllocationInner(refinements, entry.value, allocation, depth + 1)) break :blk true;
+                    if (hasEquivalentAllocationInner(refinements, entry.key, allocation, visited) or
+                        hasEquivalentAllocationInner(refinements, entry.value, allocation, visited)) break :blk true;
                 }
                 break :blk false;
             },
@@ -3898,7 +3914,9 @@ pub const MemorySafety = union(enum) {
     }
 
     pub fn preserve_early_return_payload(refinements: *Refinements, gid: Gid) bool {
-        return containsReachableAllocation(refinements, gid, 0);
+        var visited = std.AutoHashMap(Gid, void).init(refinements.list.allocator);
+        defer visited.deinit();
+        return containsReachableAllocation(refinements, gid, &visited);
     }
 
     /// Whether a pointer target is only a stand-in: the payload slot of an error or
@@ -3916,12 +3934,13 @@ pub const MemorySafety = union(enum) {
         return merged_ms.allocated.freed != null and path_ms.allocated.freed == null;
     }
 
-    fn containsReachableAllocation(refinements: *Refinements, gid: Gid, depth: usize) bool {
-        if (depth > 100 or gid >= refinements.list.items.len) return false;
+    fn containsReachableAllocation(refinements: *Refinements, gid: Gid, visited: *std.AutoHashMap(Gid, void)) bool {
+        if (gid >= refinements.list.items.len) return false;
+        if ((visited.getOrPut(gid) catch @panic("out of memory")).found_existing) return false; // values can refer to each other
         const ref = refinements.at(gid);
         if (ref.* == .pointer_union) {
             for (ref.pointer_union.members) |member| {
-                if (containsReachableAllocation(refinements, member.to, depth + 1)) return true;
+                if (containsReachableAllocation(refinements, member.to, visited)) return true;
             }
             return false;
         }
@@ -3933,34 +3952,34 @@ pub const MemorySafety = union(enum) {
             if (ms == .allocated) return true;
         }
         return switch (ref.*) {
-            .pointer => |p| containsReachableAllocation(refinements, p.info.to, depth + 1),
+            .pointer => |p| containsReachableAllocation(refinements, p.info.to, visited),
             .pointer_union => |p| blk: {
                 for (p.members) |member| {
-                    if (containsReachableAllocation(refinements, member.to, depth + 1)) break :blk true;
+                    if (containsReachableAllocation(refinements, member.to, visited)) break :blk true;
                 }
                 break :blk false;
             },
-            .optional => |o| containsReachableAllocation(refinements, o.to, depth + 1),
-            .errorunion => |e| containsReachableAllocation(refinements, e.to, depth + 1),
-            .recursive => |r| r.to != 0 and containsReachableAllocation(refinements, r.to, depth + 1),
+            .optional => |o| containsReachableAllocation(refinements, o.to, visited),
+            .errorunion => |e| containsReachableAllocation(refinements, e.to, visited),
+            .recursive => |r| r.to != 0 and containsReachableAllocation(refinements, r.to, visited),
             .@"struct" => |s| blk: {
                 for (s.fields) |field_gid| {
-                    if (containsReachableAllocation(refinements, field_gid, depth + 1)) break :blk true;
+                    if (containsReachableAllocation(refinements, field_gid, visited)) break :blk true;
                 }
                 break :blk false;
             },
             .@"union" => |u| blk: {
                 for (u.fields) |maybe_field_gid| {
                     const field_gid = maybe_field_gid orelse continue;
-                    if (containsReachableAllocation(refinements, field_gid, depth + 1)) break :blk true;
+                    if (containsReachableAllocation(refinements, field_gid, visited)) break :blk true;
                 }
                 break :blk false;
             },
             .hashmap => |h| blk: {
-                if (containsReachableAllocation(refinements, h.metadata_gid, depth + 1)) break :blk true;
+                if (containsReachableAllocation(refinements, h.metadata_gid, visited)) break :blk true;
                 for (h.entries) |entry| {
-                    if (containsReachableAllocation(refinements, entry.key, depth + 1) or
-                        containsReachableAllocation(refinements, entry.value, depth + 1)) break :blk true;
+                    if (containsReachableAllocation(refinements, entry.key, visited) or
+                        containsReachableAllocation(refinements, entry.value, visited)) break :blk true;
                 }
                 break :blk false;
             },
@@ -4186,11 +4205,19 @@ pub const MemorySafety = union(enum) {
     /// IMPORTANT: Only paints if target doesn't already have memory_safety set.
     /// This prevents overwriting caller-owned entities when store aliases a pointer
     /// to point at an existing entity with valid memory_safety.
+    /// Values can refer to each other, so each pointer is followed once. Following it again would change nothing.
     pub fn initPointerTargetsPlaceholder(refinements: *Refinements, gid: Gid) void {
+        var followed: std.AutoHashMapUnmanaged(Gid, void) = .empty;
+        defer followed.deinit(refinements.list.allocator);
+        initPointerTargetsPlaceholderInner(refinements, gid, &followed);
+    }
+
+    fn initPointerTargetsPlaceholderInner(refinements: *Refinements, gid: Gid, followed: *std.AutoHashMapUnmanaged(Gid, void)) void {
         const ref = refinements.at(gid);
         switch (ref.*) {
             .scalar, .allocator, .hashmap, .fnptr, .void, .noreturn, .unimplemented => {},
             .pointer => |p| {
+                if ((followed.getOrPut(refinements.list.allocator, gid) catch @panic("out of memory")).found_existing) return;
                 // Only set target to placeholder if it doesn't already have memory_safety set
                 // This prevents overwriting caller-owned entities that were aliased via store
                 const target_ref = refinements.at(p.info.to);
@@ -4199,30 +4226,32 @@ pub const MemorySafety = union(enum) {
                 } else {
                     paintSpatialMemory(refinements, p.info.to, .{ .placeholder = {} });
                 }
-                initPointerTargetsPlaceholder(refinements, p.info.to);
+                initPointerTargetsPlaceholderInner(refinements, p.info.to, followed);
             },
             .pointer_union => |p| {
+                if ((followed.getOrPut(refinements.list.allocator, gid) catch @panic("out of memory")).found_existing) return;
                 for (p.members) |member| {
-                    initPointerTargetsPlaceholder(refinements, member.to);
+                    initPointerTargetsPlaceholderInner(refinements, member.to, followed);
                 }
             },
-            .optional => |o| initPointerTargetsPlaceholder(refinements, o.to),
-            .errorunion => |e| initPointerTargetsPlaceholder(refinements, e.to),
+            .optional => |o| initPointerTargetsPlaceholderInner(refinements, o.to, followed),
+            .errorunion => |e| initPointerTargetsPlaceholderInner(refinements, e.to, followed),
             .@"struct" => |s| {
                 for (s.fields) |field_gid| {
-                    initPointerTargetsPlaceholder(refinements, field_gid);
+                    initPointerTargetsPlaceholderInner(refinements, field_gid, followed);
                 }
             },
             .@"union" => |u| {
                 for (u.fields) |maybe_field_gid| {
                     if (maybe_field_gid) |field_gid| {
-                        initPointerTargetsPlaceholder(refinements, field_gid);
+                        initPointerTargetsPlaceholderInner(refinements, field_gid, followed);
                     }
                 }
             },
             .recursive => |r| {
+                if ((followed.getOrPut(refinements.list.allocator, gid) catch @panic("out of memory")).found_existing) return;
                 if (r.to != 0) {
-                    initPointerTargetsPlaceholder(refinements, r.to);
+                    initPointerTargetsPlaceholderInner(refinements, r.to, followed);
                 }
             },
         }

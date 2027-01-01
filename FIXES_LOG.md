@@ -4,6 +4,18 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Checks of values that refer to each other
+
+**Date:** 2027-01-01
+
+- **Some checks followed pointers without an end** if values refer to each other, like the nodes of a ring. The checks for
+  stack escapes, leaks and open files when a function returns, and the one that prepares what a pointer refers to, now
+  visit each value once.
+- Other functions still don't, so such a program can still stop the analyzer. See "`.recursive` type placeholder" in LIMITATIONS.md.
+- Tests: `lib/analysis/memory_safety_test.zig` ("ret_safe checks values that refer to each other").
+
+---
+
 ## Fix: Structs returned in an optional
 
 **Date:** 2027-01-01

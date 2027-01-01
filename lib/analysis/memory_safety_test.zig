@@ -2085,6 +2085,34 @@ test "ret_safe does not report stack escape when pointer points to allocated mem
     // refinements.deinit() handles cleanup of all fields
 }
 
+/// Return one of two nodes that refer to each other.
+fn returnRing(other_is_local: bool) !void {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    ctx.push_fn("test_func") catch unreachable;
+    _ = try refinements.appendEntity(.{ .scalar = .{} }); // where the returned value goes
+
+    const fields_a = try refinements.list.allocator.alloc(Gid, 1);
+    const a = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields_a, .type_id = 200 } });
+    const fields_b = try refinements.list.allocator.alloc(Gid, 1);
+    fields_b[0] = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = a } } });
+    const b = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields_b, .type_id = 200 } });
+    fields_a[0] = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = b } } });
+    if (other_is_local) {
+        refinements.at(b).@"struct".analyte.memory_safety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+    }
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = a } } });
+    try Inst.apply(testState(&ctx, &results, &refinements), 1, .{ .ret_safe = .{ .src = .{ .inst = 0 } } });
+}
+
+test "ret_safe checks values that refer to each other" {
+    try returnRing(false);
+    try std.testing.expectError(error.StackPointerEscape, returnRing(true));
+}
+
 test "init with runtime leaves memory_safety null" {
     var ctx, var refinements = initTest();
     defer ctx.deinit();

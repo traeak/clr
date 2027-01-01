@@ -438,17 +438,19 @@ pub const FdSafety = struct {
 
     /// Recursively collect FD identities from a refinement tree.
     fn collectReachableFds(refinements: *Refinements, gid: Gid, fds: *std.AutoHashMap(FdRef, void)) void {
-        collectReachableFdsInner(refinements, gid, fds, 0);
+        var visited = std.AutoHashMap(Gid, void).init(refinements.list.allocator);
+        defer visited.deinit();
+        collectReachableFdsInner(refinements, gid, fds, &visited);
     }
 
     fn collectReachableFdsInner(
         refinements: *Refinements,
         gid: Gid,
         fds: *std.AutoHashMap(FdRef, void),
-        depth: usize,
+        visited: *std.AutoHashMap(Gid, void),
     ) void {
-        if (depth > 100) return;
         if (gid >= refinements.list.items.len) return;
+        if ((visited.getOrPut(gid) catch @panic("out of memory")).found_existing) return; // values can refer to each other
 
         const ref = refinements.at(gid);
         switch (ref.*) {
@@ -458,18 +460,18 @@ pub const FdSafety = struct {
                     fds.put(fd.ref, {}) catch return;
                 }
             },
-            .pointer => |p| collectReachableFdsInner(refinements, p.info.to, fds, depth + 1),
-            .optional => |o| collectReachableFdsInner(refinements, o.to, fds, depth + 1),
-            .errorunion => |e| collectReachableFdsInner(refinements, e.to, fds, depth + 1),
+            .pointer => |p| collectReachableFdsInner(refinements, p.info.to, fds, visited),
+            .optional => |o| collectReachableFdsInner(refinements, o.to, fds, visited),
+            .errorunion => |e| collectReachableFdsInner(refinements, e.to, fds, visited),
             .@"struct" => |s| {
                 for (s.fields) |field_gid| {
-                    collectReachableFdsInner(refinements, field_gid, fds, depth + 1);
+                    collectReachableFdsInner(refinements, field_gid, fds, visited);
                 }
             },
             .@"union" => |u| {
                 for (u.fields) |maybe_field_gid| {
                     if (maybe_field_gid) |field_gid| {
-                        collectReachableFdsInner(refinements, field_gid, fds, depth + 1);
+                        collectReachableFdsInner(refinements, field_gid, fds, visited);
                     }
                 }
             },
