@@ -3186,6 +3186,15 @@ fn constantTypeString(arena: std.mem.Allocator, ip: *const InternPool, ty: Inter
     return typeToStringInner(null, null, arena, ip, ty, visited);
 }
 
+/// The value of a field or element of a constant. Null if the constant doesn't have one for it.
+pub fn _aggregateElement(aggregate: InternPool.Key.Aggregate, index: usize) ?InternPool.Index {
+    return switch (aggregate.storage) {
+        .elems => |elems| if (index < elems.len) elems[index] else null,
+        .repeated_elem => |elem| elem, // all of them are the same, e.g. null
+        .bytes => null, // only used for arrays
+    };
+}
+
 fn isZero(ip: *const InternPool, value: InternPool.Index) bool {
     return switch (ip.indexToKey(value)) {
         .int => |int| switch (int.storage) {
@@ -3208,12 +3217,6 @@ fn structTypeToStringWithInit(arena: std.mem.Allocator, ip: *const InternPool, t
         return clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{}} }} }}", .{type_id}, null);
     }
 
-    // Get the init values for each field
-    const field_values = switch (agg.storage) {
-        .elems => |elems| elems,
-        .repeated_elem, .bytes => return structTypeToStringSimpleNoVisited(arena, ip, type_index), // All same value or bytes, use simple path
-    };
-
     var result: std.ArrayListUnmanaged(u8) = .empty;
     const header = clr_allocator.allocPrint(arena, ".{{ .@\"struct\" = &.{{ .type_id = {d}, .fields = &.{{ ", .{type_id}, null);
     result.appendSlice(arena, header) catch @panic("out of memory");
@@ -3226,13 +3229,11 @@ fn structTypeToStringWithInit(arena: std.mem.Allocator, ip: *const InternPool, t
             result.appendSlice(arena, ", ") catch @panic("out of memory");
         }
         // Check if this field's init value is undefined
-        const field_is_undef = if (i < field_values.len) blk: {
-            const field_val = field_values[i];
-            break :blk ip.indexToKey(field_val) == .undef;
-        } else false;
+        const field_value = _aggregateElement(agg, i);
+        const field_is_undef = if (field_value) |value| ip.isUndef(value) else false;
 
-        const field_type_str = if (i < field_values.len and !field_is_undef)
-            constantTypeString(arena, ip, field_type, field_values[i], &visited)
+        const field_type_str = if (field_value != null and !field_is_undef)
+            constantTypeString(arena, ip, field_type, field_value.?, &visited)
         else
             typeToStringInner(null, null, arena, ip, field_type, &visited);
         if (field_is_undef) {
@@ -3481,7 +3482,6 @@ fn aggregateValueToString(arena: std.mem.Allocator, ip: *const InternPool, type_
 fn aggregateValueToStringInner(arena: std.mem.Allocator, ip: *const InternPool, type_index: InternPool.Index, agg: InternPool.Key.Aggregate, visited: *VisitedTypes) []const u8 {
     const loaded = ip.loadStructType(type_index);
     const field_types = loaded.field_types.get(ip);
-    const field_values = agg.storage.values();
     const type_id: u32 = @intFromEnum(type_index);
 
     if (field_types.len == 0) {
@@ -3499,10 +3499,11 @@ fn aggregateValueToStringInner(arena: std.mem.Allocator, ip: *const InternPool, 
         }
 
         // Check if this field's value is undefined
-        const is_field_undef = if (i < field_values.len) ip.isUndef(field_values[i]) else false;
+        const field_value = _aggregateElement(agg, i);
+        const is_field_undef = if (field_value) |value| ip.isUndef(value) else false;
 
-        const inner_type_str = if (i < field_values.len and !is_field_undef)
-            constantTypeString(arena, ip, field_type, field_values[i], visited)
+        const inner_type_str = if (field_value != null and !is_field_undef)
+            constantTypeString(arena, ip, field_type, field_value.?, visited)
         else
             typeToStringInner(null, null, arena, ip, field_type, visited);
         // If field is undefined, wrap it in .undefined

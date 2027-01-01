@@ -143,6 +143,19 @@ load test_helper
     [ "$status" -eq 0 ]
 }
 
+@test "no error if all fields of a constant are null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_null/struct_all_null.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects unwrapping a later field of a constant whose fields are all null" {
+    run compile_and_run "$TEST_CASES/null_safety/known_null/struct_all_null_unwrapped.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "optional unwrap of known null" ]]
+    [[ "$output" =~ "in struct_all_null_unwrapped.main" ]]
+    [[ "$output" =~ "struct_all_null_unwrapped.zig:6:" ]]
+}
+
 @test "detects double free of an element next to a null in an array literal" {
     run compile_and_run "$TEST_CASES/null_safety/known_null/array_literal_double_free.zig"
     [ "$status" -ne 0 ]

@@ -1868,3 +1868,14 @@ test "functions that only an exported function calls are kept" {
     try std.testing.expectEqual(3, reachable.count());
     try std.testing.expect(reachable.contains(3) and !reachable.contains(4));
 }
+
+test "fields of a constant that are all the same have the same value" {
+    const value: InternPool.Index = .bool_true;
+    const repeated: InternPool.Key.Aggregate = .{ .ty = .void_type, .storage = .{ .repeated_elem = value } };
+    try std.testing.expectEqual(value, codegen._aggregateElement(repeated, 0).?);
+    try std.testing.expectEqual(value, codegen._aggregateElement(repeated, 1).?);
+
+    const separate: InternPool.Key.Aggregate = .{ .ty = .void_type, .storage = .{ .elems = &.{ .bool_false, value } } };
+    try std.testing.expectEqual(value, codegen._aggregateElement(separate, 1).?);
+    try std.testing.expectEqual(null, codegen._aggregateElement(separate, 2));
+}

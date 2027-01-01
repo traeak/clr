@@ -4,6 +4,19 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Constants whose fields are all null
+
+**Date:** 2027-01-01
+
+- **After `var pair: Pair = .{};` with two optional fields that are null by default, CLR only knew that about the
+  first one.** The compiler keeps a constant whose fields are all the same as one repeated value, and codegen took
+  that for the value of the first field. So `pair.second.?` wasn't reported, and
+  `if (pair.second) |second| allocator.destroy(second)` was reported as a free of global memory. Freeing a tree
+  recursively stopped the analyzer.
+  (`test/cases/null_safety/known_null/struct_all_null*.zig`, `test/cases/recursion/accepts_tree.zig`)
+
+---
+
 ## Fix: Exported functions that took longer than 120 seconds
 
 **Date:** 2027-01-01
