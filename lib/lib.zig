@@ -49,6 +49,9 @@ pub const State = struct {
     /// Each State contains a heap-allocated Refinements clone for ownership transfer.
     /// Null in test contexts that don't test return handling.
     early_returns: ?*std.ArrayListUnmanaged(State) = null,
+    /// For an early return: how many entities its table shares with the table of the function. Later ones were made
+    /// in the branch that returned, and the function gave their GIDs to others since. See Inst.addEarlyReturns.
+    shared_len: Gid = std.math.maxInt(Gid),
     /// Set by `repeat` to signal that one loop iteration completed.
     /// Used by Inst.loop() to detect when to continue iterating.
     /// Null outside of loop contexts.

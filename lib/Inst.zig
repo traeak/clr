@@ -765,8 +765,8 @@ fn runCondBr(
 
     // Propagate early_returns to parent if tracking (ownership transfer)
     if (state.early_returns) |parent_early| {
-        try parent_early.appendSlice(ctx.allocator, true_early_returns.items);
-        try parent_early.appendSlice(ctx.allocator, false_early_returns.items);
+        try addEarlyReturns(parent_early, ctx.allocator, true_early_returns.items, branch_base_len);
+        try addEarlyReturns(parent_early, ctx.allocator, false_early_returns.items, branch_base_len);
     } else {
         // No parent tracking - free the Refinements
         for (true_early_returns.items) |s| {
@@ -1089,8 +1089,8 @@ pub fn remap_br(
 
     // Propagate early_returns to parent if tracking
     if (state.early_returns) |parent_early| {
-        try parent_early.appendSlice(ctx.allocator, true_early_returns.items);
-        try parent_early.appendSlice(ctx.allocator, false_early_returns.items);
+        try addEarlyReturns(parent_early, ctx.allocator, true_early_returns.items, branch_base_len);
+        try addEarlyReturns(parent_early, ctx.allocator, false_early_returns.items, branch_base_len);
     } else {
         for (true_early_returns.items) |s| {
             s.refinements.deinit();
@@ -1252,7 +1252,7 @@ fn runSwitchBr(
     // Propagate early_returns to parent if tracking (ownership transfer)
     if (state.early_returns) |parent_early| {
         inline for (0..num_cases) |i| {
-            try parent_early.appendSlice(ctx.allocator, branch_early_returns[i].items);
+            try addEarlyReturns(parent_early, ctx.allocator, branch_early_returns[i].items, branch_base_len);
         }
     } else {
         // No parent tracking - free the Refinements
@@ -1496,7 +1496,7 @@ pub fn loop_switch_br(
 
     // Propagate early_returns to parent
     if (state.early_returns) |parent_early| {
-        try parent_early.appendSlice(allocator, all_early_returns.items);
+        try addEarlyReturns(parent_early, allocator, all_early_returns.items, branch_base_len);
     } else {
         for (all_early_returns.items) |s| {
             s.refinements.deinit();
@@ -1846,7 +1846,7 @@ fn runLoop(
         if (!loop_completed or is_last_run) {
             // Propagate early_returns to parent
             if (state.early_returns) |parent_early| {
-                try parent_early.appendSlice(allocator, iter_early_returns.items);
+                try addEarlyReturns(parent_early, allocator, iter_early_returns.items, @intCast(state.refinements.list.items.len));
             } else {
                 for (iter_early_returns.items) |s| {
                     s.refinements.deinit();
@@ -1870,7 +1870,7 @@ fn runLoop(
             // Seen this state before - converged or cycle detected
             // Propagate early_returns and clean up
             if (state.early_returns) |parent_early| {
-                try parent_early.appendSlice(allocator, iter_early_returns.items);
+                try addEarlyReturns(parent_early, allocator, iter_early_returns.items, @intCast(state.refinements.list.items.len));
             } else {
                 for (iter_early_returns.items) |s| {
                     s.refinements.deinit();
@@ -1903,7 +1903,7 @@ fn runLoop(
         // The function can return in every iteration, and the last one may only take the exit.
         // Merging uses only what existed before the function, so GIDs from this iteration don't matter.
         if (state.early_returns) |parent_early| {
-            try parent_early.appendSlice(allocator, iter_early_returns.items);
+            try addEarlyReturns(parent_early, allocator, iter_early_returns.items, @intCast(state.refinements.list.items.len));
         } else for (iter_early_returns.items) |s| {
             s.refinements.deinit();
             allocator.destroy(s.refinements);
@@ -2000,6 +2000,16 @@ pub fn make_results_list(allocator: std.mem.Allocator, count: usize) error{OutOf
 
 pub fn clear_results_list(list: []Inst, allocator: std.mem.Allocator) void {
     allocator.free(list);
+}
+
+/// Hand over the early returns of a branch or loop body. `shared_len` is the length that the parent's table had when
+/// it was cloned for it.
+fn addEarlyReturns(parent: *std.ArrayListUnmanaged(State), allocator: std.mem.Allocator, nested: []const State, shared_len: Gid) !void {
+    for (nested) |early_return| {
+        var added = early_return;
+        added.shared_len = @min(early_return.shared_len, shared_len);
+        try parent.append(allocator, added);
+    }
 }
 
 /// Free all Refinements in the early_returns list and the list itself.
@@ -2885,4 +2895,26 @@ fn constantLoopBody(state: State) anyerror!void {
     try Inst.apply(state, 5, .{ .block = .{ .ty = .{ .void = {} } } });
     try Inst.counted_cond_br(state, 6, 1, 5, 1, sliceBodyRuns, sliceBodyExits);
     try Inst.apply(state, 7, .{ .repeat = .{ .loop_inst = 1 } });
+}
+
+test "an early return shares what existed before the outermost branch" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const early_return: State = .{ .ctx = &ctx, .results = &.{}, .refinements = &refinements, .return_gid = 0, .shared_len = 9 };
+    var inner: std.ArrayListUnmanaged(State) = .empty;
+    defer inner.deinit(allocator);
+    try addEarlyReturns(&inner, allocator, &.{early_return}, 7);
+    var outer: std.ArrayListUnmanaged(State) = .empty;
+    defer outer.deinit(allocator);
+    try addEarlyReturns(&outer, allocator, inner.items, 5);
+    try addEarlyReturns(&outer, allocator, &.{early_return}, 12); // the table was shorter when it returned
+
+    try std.testing.expectEqual(5, outer.items[0].shared_len);
+    try std.testing.expectEqual(9, outer.items[1].shared_len);
 }

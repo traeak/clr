@@ -462,8 +462,12 @@ pub const Refinement = union(enum) {
     /// Rebuilds the destination refinement in place using copyTo for nested children.
     /// This is intended for fixed slots like return_gid where the top-level GID must remain stable.
     pub fn copyToSlot(dst_gid: Gid, src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements) !void {
+        return copyToSlotSharing(dst_gid, src, src_list, dst_list, @intCast(dst_list.list.items.len));
+    }
+
+    /// copyToSlot for tables that don't share all entities of the destination, see copyValuePreservingPointerTargets.
+    pub fn copyToSlotSharing(dst_gid: Gid, src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements, shared_len: Gid) !void {
         const allocator = dst_list.list.allocator;
-        const shared_len: Gid = @intCast(dst_list.list.items.len);
         var copied_targets = std.AutoHashMap(Gid, Gid).init(allocator);
         defer copied_targets.deinit();
 
@@ -496,7 +500,7 @@ pub const Refinement = union(enum) {
                 } };
             },
             .pointer => |p| blk: {
-                const copied_to = if (p.info.to < dst_list.list.items.len)
+                const copied_to = if (p.info.to < shared_len)
                     p.info.to
                 else
                     try copyValuePreservingPointerTargetsMapped(p.info.to, src_list, dst_list, shared_len, &copied_targets);
@@ -2201,4 +2205,29 @@ test "struct global keeps the types of fields that no pointer refers to" {
     const fields = refinements.at(struct_gid).@"struct".fields;
     try std.testing.expect(refinements.at(fields[0]).* == .scalar);
     try std.testing.expect(refinements.at(fields[1]).* == .pointer);
+}
+
+test "copyToSlotSharing copies targets that only have the GID of another entity" {
+    const allocator = std.testing.allocator;
+    var function = Refinements.init(allocator);
+    defer function.deinit();
+    const old_gid = try function.appendEntity(.void);
+    const slot_gid = try function.appendEntity(.{ .pointer = .{ .info = .{ .to = old_gid } } });
+
+    // A branch makes a value and returns its address
+    var branch = try function.clone(allocator);
+    defer branch.deinit();
+    const shared_len: Gid = @intCast(function.list.items.len);
+    const value_gid = try branch.appendEntity(.{ .scalar = .{} });
+    const pointer_gid = try branch.appendEntity(.{ .pointer = .{ .info = .{ .to = value_gid } } });
+
+    // The function goes on, and gives the same GID to something else
+    try std.testing.expectEqual(value_gid, try function.appendEntity(.noreturn));
+
+    try Refinement.copyToSlotSharing(slot_gid, branch.at(pointer_gid).*, &branch, &function, shared_len);
+    try std.testing.expectEqual(.scalar, std.meta.activeTag(function.at(function.at(slot_gid).pointer.info.to).*));
+
+    // What existed before the branch stays the same entity
+    try Refinement.copyToSlotSharing(slot_gid, branch.at(slot_gid).*, &branch, &function, shared_len);
+    try std.testing.expectEqual(old_gid, function.at(slot_gid).pointer.info.to);
 }

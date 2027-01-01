@@ -4,6 +4,20 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Values made in a branch that returns them
+
+**Date:** 2027-01-01
+
+- **Errors were missed, or the analyzer stopped, if a branch made a value and returned a pointer to it** while the function
+  went on without that branch. Both gave the same numbers (GIDs) to different entities, and merging the returns took
+  them for the same ones.
+- Each early return now knows how many entities it shares with the function (`State.shared_len`, set by
+  `Inst.addEarlyReturns`). The merge copies what comes after that.
+- Tests: `lib/Inst.zig`, `lib/Refinements.zig` ("copyToSlotSharing ..."), `test/integration/undefined.bats` ("made in a
+  branch that returns it").
+
+---
+
 ## Fix: Checks of values that refer to each other
 
 **Date:** 2027-01-01

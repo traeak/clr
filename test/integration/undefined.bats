@@ -586,3 +586,17 @@ load test_helper
     [[ "$output" =~ "undefined value assigned" ]]
     [[ "$output" =~ "const_field_pointer.zig:5:" ]]
 }
+
+@test "no false positive for a value made in a branch that returns it" {
+    run compile_and_run "$TEST_CASES/undefined_safety/early_return/accepts_box_made_in_branch.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects an undefined value made in a branch that returns it" {
+    run compile_and_run "$TEST_CASES/undefined_safety/early_return/box_unset_in_branch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in box_unset_in_branch.main" ]]
+    [[ "$output" =~ "box_unset_in_branch.zig:29:22)" ]]
+    [[ "$output" =~ "undefined value assigned to 'value' in box_unset_in_branch.makeBox" ]]
+    [[ "$output" =~ "box_unset_in_branch.zig:13:38)" ]]
+}
