@@ -260,7 +260,7 @@ uses of the other elements are missed.
 
 If one branch frees something, using or freeing it later is reported. CLR doesn't connect conditions, so correct code
 like `if (c) destroy(p); if (!c) destroy(p);` is reported too. If a function frees an argument only on a path that returns early,
-its caller isn't told, and a later use or free is missed. Writing through a pointer to freed memory is never reported.
+its caller isn't told, and a later use or free is missed.
 Entries of a HashMap are left out, because CLR doesn't track which entry a loop is at.
 
 ### Known Values

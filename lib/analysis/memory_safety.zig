@@ -124,6 +124,7 @@ pub const MemorySafety = union(enum) {
         const results = state.results;
         const refinements = state.refinements;
         const ctx = state.ctx;
+        if (params.ptr == .inst) try checkPtrUseAfterFree(state, params.ptr);
         // Get ptr instruction index - skip for globals/constants (no memory safety tracking needed)
         const ptr = switch (params.ptr) {
             .inst => |idx| idx,

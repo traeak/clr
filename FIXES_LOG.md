@@ -4,6 +4,18 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Writes to freed memory
+
+**Date:** 2026-12-31
+
+- **Writing through a pointer to freed memory was never reported**, e.g. `p.* = 2;` after `destroy(p)`. Only reads were
+  checked. `store` in `memory_safety.zig` now makes the same check, also for memory that only one path freed.
+- Three programs in `test/cases/partly_freed/` wrote to the memory before they freed it again. The write is now reported
+  first, so it was removed there, and the tests still cover the double free.
+- Tests: `test/integration/write_after_free.bats`.
+
+---
+
 ## Fix: Memory that only some paths free
 
 **Date:** 2026-12-31

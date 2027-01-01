@@ -12,7 +12,6 @@ pub fn main() u8 {
     const p = a.create(u8) catch return 1;
     p.* = 1;
     maybe(a, p);
-    p.* = 2;
     a.destroy(p);
     return 0;
 }

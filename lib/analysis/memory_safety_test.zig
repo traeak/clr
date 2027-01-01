@@ -2484,7 +2484,8 @@ test "a pointer slot on the heap stays there when a pointer is stored" {
     const state = testState(&ctx, &results, &refinements);
 
     const stack: MemorySafety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
-    const heap: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = 0, .type_id = 1, .root_gid = null } };
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const heap: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = allocator_gid, .type_id = 1, .root_gid = null } };
     const old = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .placeholder = {} }, .undefined_safety = .{ .defined = {} } } } });
     const new = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = stack, .undefined_safety = .{ .defined = {} } } } });
     const slot = try refinements.appendEntity(.{ .pointer = .{ .analyte = .{ .memory_safety = heap, .undefined_safety = .{ .defined = {} } }, .info = .{ .to = old } } });
@@ -3418,4 +3419,25 @@ test "only a pointer that kept its value on the path that frees is dangling" {
     try std.testing.expect(!refinements.at(replaced).pointer.info.dangling);
     try std.testing.expect(refinements.at(old).scalar.analyte.memory_safety.?.allocated.freed == null);
     try std.testing.expect(refinements.at(old).scalar.analyte.memory_safety.?.allocated.partly_freed != null);
+}
+
+test "store reports a write to freed memory" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    var results: [2]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const target = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = allocator_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } });
+    results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+
+    const params: tag.Store = .{ .ptr = .{ .inst = 0 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .scalar = .{} } } } };
+    try MemorySafety.store(state, 1, params);
+    refinements.at(target).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
+    try std.testing.expectError(error.UseAfterFree, MemorySafety.store(state, 1, params));
 }

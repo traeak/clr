@@ -26,7 +26,7 @@ load test_helper
     run compile_and_run "$TEST_CASES/partly_freed/use_then_free.zig"
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double free in use_then_free.main" ]]
-    [[ "$output" =~ "use_then_free.zig:13:" ]]
+    [[ "$output" =~ "use_then_free.zig:12:" ]]
     [[ "$output" =~ "use_then_free.zig:9:" ]]
     [[ "$output" =~ "use_then_free.zig:11:" ]]
 }
@@ -35,7 +35,7 @@ load test_helper
     run compile_and_run "$TEST_CASES/partly_freed/in_callee.zig"
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double free in in_callee.main" ]]
-    [[ "$output" =~ "in_callee.zig:16:" ]]
+    [[ "$output" =~ "in_callee.zig:15:" ]]
     [[ "$output" =~ "in_callee.zig:12:" ]]
     [[ "$output" =~ "in_callee.zig:8:" ]]
 }
@@ -44,7 +44,7 @@ load test_helper
     run compile_and_run "$TEST_CASES/partly_freed/field.zig"
     [ "$status" -ne 0 ]
     [[ "$output" =~ "double free in field.main" ]]
-    [[ "$output" =~ "field.zig:14:" ]]
+    [[ "$output" =~ "field.zig:13:" ]]
     [[ "$output" =~ "field.zig:10:" ]]
     [[ "$output" =~ "field.zig:12:" ]]
 }

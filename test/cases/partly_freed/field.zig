@@ -10,7 +10,6 @@ pub fn main() u8 {
     const p = a.create(T) catch return 1;
     p.* = .{ .x = 1, .y = 2 };
     if (condition()) a.destroy(p);
-    p.x = 2;
     a.destroy(p);
     return 0;
 }
