@@ -17,6 +17,8 @@ refinement: ?Gid = null,
 /// The tag that created this instruction, stored for path building at error time.
 /// Used by Context.buildPathName to walk the instruction chain statelessly.
 inst_tag: ?tag.AnyTag = null,
+/// The optional that `remap` returned. Its branches copy what they take out of it, so nothing frees this one.
+is_remap_result: bool = false,
 
 /// Root variable name ID, set by dbg_var_ptr or load lookahead (name_id from dbg_var_val).
 /// Separate from inst_tag because dbg_var_ptr names a different instruction.
@@ -968,6 +970,8 @@ pub fn remap_br(
         .interned => |interned| state.refinements.getGlobal(interned.ip_idx).?,
         .fnptr => @panic("remap_br: old_slice cannot be fnptr"),
     };
+
+    results[params.call_idx].is_remap_result = true;
 
     // Clone results and refinements for each branch
     const true_results = try clone_results_list(results, ctx.allocator);

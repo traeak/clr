@@ -175,6 +175,8 @@ pub const NullSafety = union(enum) {
             // its own index, and has no branch to skip: optional_payload reports the known null.
             const excluded: std.meta.Tag(NullSafety) = if (is_non_null_branch) .null else .proven_non_null;
             if (index == 0 and ns.? == excluded) return error.BranchCannotRun;
+            // The value was only assumed to be there. Warnings about null go on with that.
+            if (index == 0 and !is_non_null_branch) opt_ref.optional.checked_null = true;
             try narrowStructFieldValOrigin(state, opt_inst, ns.?);
             return;
         }
@@ -829,6 +831,11 @@ pub const NullSafety = union(enum) {
         if (ref.* != .optional) return false;
         const null_safety = ref.optional.analyte.null_safety orelse return false;
         return null_safety == .null;
+    }
+
+    pub fn payload_present(refinements: *Refinements, gid: Gid) bool {
+        const null_safety = refinements.at(gid).optional.analyte.null_safety orelse return false; // not checked
+        return null_safety == .proven_non_null; // `.non_null` can be an assumption
     }
 
     /// Merge null_safety states for a single optional node.

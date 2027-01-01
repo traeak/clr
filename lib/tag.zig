@@ -4049,10 +4049,20 @@ fn splatPreserveEarlyReturnPayload(refinements: *Refinements, gid: Gid) bool {
 }
 
 /// Ask the analyses whether the wrapper at gid is known to hold no payload.
-fn splatPayloadAbsent(refinements: *Refinements, gid: Gid) bool {
+pub fn splatPayloadAbsent(refinements: *Refinements, gid: Gid) bool {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "payload_absent")) {
             if (Analysis.payload_absent(refinements, gid)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether an analysis knows that the optional has a value.
+pub fn splatPayloadPresent(refinements: *Refinements, gid: Gid) bool {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "payload_present")) {
+            if (Analysis.payload_present(refinements, gid)) return true;
         }
     }
     return false;

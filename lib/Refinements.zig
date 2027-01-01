@@ -84,6 +84,8 @@ pub const Refinement = union(enum) {
         to: Gid,
         // NOTE: this is the multiplicity of the indirect item, *not* the 'to' item.
         multiplicity: Multiplicity = .single,
+        /// Only for optionals: this path checked that it is null, although it was taken to hold a value.
+        checked_null: bool = false,
     };
 
     pub const PointerInfo = struct {
@@ -1902,7 +1904,10 @@ fn hashRefinement(ref: Refinement) u64 {
             hashAnalyte(p.analyte, &hasher);
             // Members are hashed by hashCandidateSet, which needs the whole table.
         },
-        .optional => |o| hashAnalyte(o.analyte, &hasher),
+        .optional => |o| {
+            hashAnalyte(o.analyte, &hasher);
+            hasher.update(&.{@intFromBool(o.checked_null)});
+        },
         .errorunion => |e| hashAnalyte(e.analyte, &hasher),
         .recursive => |r| hashAnalyte(r.analyte, &hasher),
         .@"struct" => |s| {

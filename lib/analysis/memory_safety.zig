@@ -851,7 +851,7 @@ pub const MemorySafety = union(enum) {
 
         // Iterate over local variables (results array) and check for unfreed allocations.
         // This ensures we only check reachable allocations, not ones inside null optionals.
-        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements);
+        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements, ctx.traceDepth());
         defer ctx.allocator.free(local_pointers);
         for (local_pointers) |gid| {
             const pointee_gid = refinements.at(gid).pointer.info.to;
@@ -1466,7 +1466,7 @@ pub const MemorySafety = union(enum) {
         var checked_pointees = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer checked_pointees.deinit();
 
-        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements);
+        const local_pointers = try collectLocalPointers(ctx.allocator, results, refinements, null);
         defer ctx.allocator.free(local_pointers);
         for (local_pointers) |idx| {
             if (locals_are_stale) break; // checked by ret_safe on every path
@@ -1526,14 +1526,16 @@ pub const MemorySafety = union(enum) {
 
     /// The pointers that a function has to check for leaks: its results, and what its arrays of
     /// pointers hold. If a loop or a branch filled an array, no result has these pointers.
-    fn collectLocalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements) ![]const Gid {
+    fn collectLocalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, max_depth: ?usize) ![]const Gid {
         var pointers: std.ArrayListUnmanaged(Gid) = .empty;
         errdefer pointers.deinit(allocator);
         for (results) |inst| {
             const gid = inst.refinement orelse continue; // an instruction without a result
             const ref = refinements.at(gid);
+            if (ref.* == .optional and !inst.is_remap_result) try appendOptionalPointers(allocator, results, refinements, max_depth, gid, &pointers);
             if (ref.* != .pointer) continue; // allocation state is on the pointee
             try pointers.append(allocator, gid);
+            if (inst.inst_tag != null and inst.inst_tag.? == .alloc) try appendOptionalPointers(allocator, results, refinements, max_depth, ref.pointer.info.to, &pointers);
 
             const array = refinements.at(ref.pointer.info.to);
             if (array.* != .@"struct" or !array.@"struct".hasSeparateElements()) continue;
@@ -1544,6 +1546,84 @@ pub const MemorySafety = union(enum) {
             try appendHeldPointers(allocator, refinements, ref.pointer.info.to, &pointers);
         }
         return pointers.toOwnedSlice(allocator);
+    }
+
+    /// The pointers in the optionals of a value. No instruction has them as its result if they were
+    /// put into the optional where they were made.
+    /// With `max_depth`, allocations that a called function made are left out. A return can be on the path where
+    /// that function failed, and then it didn't put them there.
+    fn appendOptionalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, max_depth: ?usize, gid: Gid, pointers: *std.ArrayListUnmanaged(Gid)) !void {
+        switch (refinements.at(gid).*) {
+            .optional => |o| {
+                if (tag.splatPayloadAbsent(refinements, gid)) return; // null here
+                const payload = refinements.at(o.to);
+                if (payload.* != .pointer) return appendOptionalPointers(allocator, results, refinements, max_depth, o.to, pointers);
+                if (max_depth) |depth| {
+                    const ms = getMemorySafety(refinements.at(payload.pointer.info.to)) orelse return; // isn't tracked
+                    if (ms != .allocated or ms.allocated.trace.len() > depth) return;
+                }
+                if (heldByNull(allocator, results, refinements, payload.pointer.info.to)) return;
+                try pointers.append(allocator, o.to);
+            },
+            .@"struct" => |s| if (!s.hasSeparateElements()) {
+                for (s.fields) |field_gid| try appendOptionalPointers(allocator, results, refinements, max_depth, field_gid, pointers);
+            },
+            else => {}, // holds no optional, or it isn't known which one
+        }
+    }
+
+    /// True if `gid` doesn't exist on this path: an optional that would hold it is null, and nothing else surely
+    /// holds it. A null check only marks the value it loaded, so the variable still counts as unknown.
+    fn heldByNull(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, gid: Gid) bool {
+        var visited = std.AutoHashMap(Gid, void).init(allocator);
+        defer visited.deinit();
+        const known_null = for (refinements.list.items, 0..) |ref, optional_gid| {
+            if (ref != .optional) continue;
+            if (!ref.optional.checked_null and !tag.splatPayloadAbsent(refinements, @intCast(optional_gid))) continue;
+            if (reachesGid(refinements, ref.optional.to, gid, &visited)) break true;
+        } else false;
+        if (!known_null) return false;
+
+        visited.clearRetainingCapacity();
+        for (results) |inst| {
+            const root = inst.refinement orelse continue; // an instruction without a result
+            if (surelyReachesGid(refinements, root, gid, &visited)) return false;
+        }
+        const cutoff = refinements.global_cutoff orelse return true; // no globals
+        for (0..cutoff) |root| {
+            if (surelyReachesGid(refinements, @intCast(root), gid, &visited)) return false;
+        }
+        return true;
+    }
+
+    /// Like `reachesGid`, but only through optionals that are known to have a value.
+    /// A dangling pointer doesn't count: it can be a copy from before a path that freed the memory and set the
+    /// optional to null.
+    fn surelyReachesGid(refinements: *Refinements, from: Gid, target: Gid, visited: *std.AutoHashMap(Gid, void)) bool {
+        if (from == target) return true;
+        const entry = visited.getOrPut(from) catch @panic("out of memory");
+        if (entry.found_existing) return false;
+        return switch (refinements.at(from).*) {
+            .pointer => |p| !(p.info.dangling and p.info.to == target) and surelyReachesGid(refinements, p.info.to, target, visited),
+            .pointer_union => |p| for (p.members) |member| {
+                if (member.dangling and member.to == target) continue;
+                if (surelyReachesGid(refinements, member.to, target, visited)) break true;
+            } else false,
+            .optional => |o| tag.splatPayloadPresent(refinements, from) and surelyReachesGid(refinements, o.to, target, visited),
+            .errorunion => false, // can be an error. Code that uses the payload has it as another result.
+            .@"struct" => |s| for (s.fields) |field_gid| {
+                if (surelyReachesGid(refinements, field_gid, target, visited)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |maybe_field| {
+                const field_gid = maybe_field orelse continue; // inactive variant
+                if (surelyReachesGid(refinements, field_gid, target, visited)) break true;
+            } else false,
+            .hashmap => |h| for (h.entries) |e| {
+                if (surelyReachesGid(refinements, e.key, target, visited) or
+                    surelyReachesGid(refinements, e.value, target, visited)) break true;
+            } else false,
+            .scalar, .allocator, .fnptr, .recursive, .void, .noreturn, .unimplemented => false,
+        };
     }
 
     /// The pointers in this memory itself, not those in the memory they point to.
@@ -2609,6 +2689,14 @@ pub const MemorySafety = union(enum) {
         };
     }
 
+    /// Where a branch freed an entity from before the branches, for merges that don't reach it there.
+    fn freedInBranch(ctx: *Context, branch: State, gid: Gid) ?Free {
+        const base_len = ctx.merge_base_len orelse return null; // only splatMerge knows which entities are shared
+        if (gid >= base_len) return null; // the branch can use this number for something else
+        const ms = getMemorySafety(branch.refinements.at(gid)) orelse return null; // isn't tracked
+        return if (ms == .allocated) ms.allocated.freed else null;
+    }
+
     /// If a branch freed what this pointer refers to there, remember it in the pointer. The state of the
     /// memory itself can't tell, because the merge takes it for allocated if one path didn't free it.
     fn markDangling(ctx: *Context, refinements: *Refinements, orig_gid: Gid, branches: []const ?State, branch_gids: []const ?Gid) void {
@@ -2720,7 +2808,11 @@ pub const MemorySafety = union(enum) {
                             // Null branch = unreachable path (e.g., unreach in cold branch)
                             const branch = branch_opt orelse continue;
                             // Entity may not exist in all branches during recursive merge traversal
-                            const branch_gid = branch_gid_opt orelse continue;
+                            const branch_gid = branch_gid_opt orelse {
+                                // The branch can have freed it and set the optional that held it to null
+                                if (first_freed == null) first_freed = freedInBranch(ctx, branch, orig_gid);
+                                continue;
+                            };
                             const branch_ref = branch.refinements.at(branch_gid);
                             const branch_analyte = switch (branch_ref.*) {
                                 .void, .noreturn, .unimplemented, .pointer_union => continue,
@@ -2740,7 +2832,9 @@ pub const MemorySafety = union(enum) {
                                 if (first_freed == null) {
                                     first_freed = freed;
                                 }
-                            } else if (!is_loop_merge or !heldBySkippedEntries(branch, branch_gid)) {
+                            } else if ((!is_loop_merge or !heldBySkippedEntries(branch, branch_gid)) and
+                                !heldByNull(branch.ctx.allocator, branch.results, branch.refinements, branch_gid))
+                            {
                                 all_freed = false;
                             }
                         }

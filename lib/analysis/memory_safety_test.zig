@@ -3441,3 +3441,34 @@ test "store reports a write to freed memory" {
     refinements.at(target).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
     try std.testing.expectError(error.UseAfterFree, MemorySafety.store(state, 1, params));
 }
+
+test "an allocation doesn't exist where the optional that holds it is null" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 1 } });
+    const target = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = allocator_gid,
+        .type_id = 1,
+        .root_gid = null,
+    } } } } });
+    const payload = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+    const loaded = try refinements.appendEntity(.{ .optional = .{ .to = payload, .analyte = .{ .null_safety = .{ .null = ctx.meta } } } });
+
+    var frees = try refinements.clone(std.testing.allocator);
+    defer frees.deinit();
+    frees.at(target).scalar.analyte.memory_safety.?.allocated.freed = .{ .trace = ctx.captureTrace() };
+    var is_null = try refinements.clone(std.testing.allocator);
+    defer is_null.deinit();
+
+    // A variable of its own holds the allocation too, so it does exist there
+    const other = try is_null.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+    var held = [_]Inst{ .{ .refinement = loaded }, .{ .refinement = other } };
+    var only_optional = [_]Inst{.{ .refinement = loaded }};
+    for ([_][]Inst{ &held, &only_optional }, [_]bool{ false, true }) |results, is_freed| {
+        const branches = [_]?State{ testState(&ctx, &only_optional, &frees), testState(&ctx, results, &is_null) };
+        try MemorySafety.merge(&ctx, .cond_br, &refinements, target, &branches, &.{ target, target });
+        try std.testing.expectEqual(is_freed, refinements.at(target).scalar.analyte.memory_safety.?.allocated.freed != null);
+    }
+}

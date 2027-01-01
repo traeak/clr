@@ -4,6 +4,23 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Leaks of allocations in optionals
+
+**Date:** 2026-12-31
+
+- **A leak was missed if only an optional held the allocation**, e.g. `var p: ?*u8 = try a.create(u8);` or an optional
+  field. The leak check looked at pointers that are the result of an instruction, and here there is none.
+  `collectLocalPointers` now also looks into optionals, and into structs with optional fields.
+- Code like `if (p) |x| destroy(x);` must not be reported. The path for null doesn't free anything, but there the
+  allocation doesn't exist (`heldByNull`), so a merge no longer counts that path as one that didn't free it.
+- A null check only marks the value it loaded, not the variable. `Indirected.checked_null` remembers that a path found
+  null where CLR had assumed a value.
+- The optional that `remap` returns is left out (`Inst.is_remap_result`), because its branches free a copy.
+- At an early return, allocations made by a called function are left out. See LIMITATIONS.md.
+- Tests: `test/integration/optional_leaks.bats`.
+
+---
+
 ## Fix: Writes to freed memory
 
 **Date:** 2026-12-31
