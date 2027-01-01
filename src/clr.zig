@@ -218,6 +218,7 @@ pub fn resetGlobals() void {
     nav_to_ip = .empty;
     nav_globals = .empty;
     ip_to_nav = .empty;
+    field_addresses = .empty;
     global_parts = .empty;
     global_part_roots = .empty;
     global_targets = .empty;
@@ -330,6 +331,15 @@ fn linkGlobalParts() void {
         const root = roots.get(entry.value_ptr.*) orelse continue; // skipped above
         if (entry.key_ptr.* == root or !global_registry.contains(entry.key_ptr.*)) continue;
         global_parts.put(allocator, entry.key_ptr.*, .{ .nav_idx = entry.value_ptr.*, .path = &.{} }) catch @panic("out of memory");
+    }
+
+    // The struct only knows one address of each field
+    for (field_addresses.keys(), field_addresses.values()) |ip_idx, address| {
+        const root = roots.get(address.nav_idx) orelse continue; // not a global of the program
+        const children = global_registry.get(root).?.children;
+        if (children == .struct_fields and children.struct_fields[address.field_index] == ip_idx) continue;
+        const path = allocator.dupe(PartStep, &.{.{ .field = address.field_index }}) catch @panic("out of memory");
+        global_parts.put(allocator, ip_idx, .{ .nav_idx = address.nav_idx, .path = path }) catch @panic("out of memory");
     }
 
     for (global_parts.keys(), global_parts.values()) |ip_idx, part| {
@@ -479,6 +489,11 @@ fn putNavAlias(ip_idx: u32, nav_idx: u32) void {
     ip_to_nav.put(clr_allocator.allocator(), ip_idx, nav_idx) catch @panic("out of memory");
 }
 
+/// The addresses of fields of globals. A field can have several, e.g. one with a const type.
+var field_addresses: std.AutoArrayHashMapUnmanaged(u32, FieldAddress) = .empty;
+
+const FieldAddress = struct { nav_idx: u32, field_index: usize };
+
 /// Register a struct field pointer and update the parent struct's struct_fields.
 /// nav_idx is the nav of the parent struct, field_index is which field, field_ip_idx is this field pointer's IP index.
 pub fn registerFieldPointer(nav_idx: u32, field_index: usize, num_fields: usize, field_ip_idx: u32, field_type_str: []const u8) void {
@@ -487,6 +502,7 @@ pub fn registerFieldPointer(nav_idx: u32, field_index: usize, num_fields: usize,
 
     // Register the field pointer itself (no type_id needed for field pointers)
     _ = registerGlobalLocked(field_ip_idx, field_type_str, null, .{ .scalar = {} });
+    field_addresses.put(clr_allocator.allocator(), field_ip_idx, .{ .nav_idx = nav_idx, .field_index = field_index }) catch @panic("out of memory");
 
     // Find the parent struct by nav_idx
     const parent_ip_idx = nav_to_ip.get(nav_idx) orelse return;

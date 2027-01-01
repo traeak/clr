@@ -572,3 +572,17 @@ load test_helper
     run compile_and_run "$TEST_CASES/undefined_safety/globals/early_return_store_valid.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no error if a const pointer reads a field of a global that another pointer filled" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/accepts_const_field_pointer.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects a const pointer to a field of a global that another pointer made undefined" {
+    run compile_and_run "$TEST_CASES/undefined_safety/globals/const_field_pointer.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "use of undefined value found in const_field_pointer.sum" ]]
+    [[ "$output" =~ "const_field_pointer.zig:9:" ]]
+    [[ "$output" =~ "undefined value assigned" ]]
+    [[ "$output" =~ "const_field_pointer.zig:5:" ]]
+}

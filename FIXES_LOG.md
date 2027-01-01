@@ -4,6 +4,17 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Const pointers to fields of globals
+
+**Date:** 2027-01-01
+
+- **A field of a global with both a `*T` and a `*const T` address was described twice.** What one pointer wrote wasn't
+  seen through the other, which led to false alarms and missed errors.
+- `src/clr.zig` now keeps one entity for each field (`field_addresses`), and links all addresses to it.
+- Tests: `test/integration/undefined.bats` ("a const pointer" to a field of a global).
+
+---
+
 ## Fix: Globals in imported files
 
 **Date:** 2027-01-01
