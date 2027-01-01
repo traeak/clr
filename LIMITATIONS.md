@@ -118,15 +118,13 @@ prove that a loop has one of these forms, the index stands for every element, so
 - If a function contains inline assembly, its loops can be recognized in one compilation and not in the
   next. The compiler leaves a few bytes unset after the text of the assembly, and they can look like a
   use of the loop counter.
-- In a `while` loop, a leak is missed if `continue` skips freeing the element. The same
-  happens when a labeled block is left early, with or without a loop.
 
 Nested counted loops multiply: three nested loops over 16 elements take about ten
 seconds in a debug build of the analyzer.
 
 An allocation that a local variable gets only in a branch or a loop isn't checked for
-leaks at the end of the function, unless it is an element of such an array and not
-optional. For example, `var p: ?*u8 = null; if (c) p = create();` isn't reported.
+leaks at the end of the function, unless the variable is an optional or an element of such
+an array. For example, `var p: *u8 = undefined; if (c) p = create();` isn't reported.
 
 Leaks on the error path of `try` are missed.
 
@@ -268,6 +266,10 @@ Entries of a HashMap are left out, because CLR doesn't track which entry a loop 
 A leak of an allocation that only an optional holds is reported. If a called function put it there and the code then
 returns early without freeing it, the leak is missed, because CLR can't tell if the function failed on that path.
 The end of the function is still checked.
+
+A false leak is reported if a loop sets the optional only for some value, like `if (i == 1) p = create() catch return 1;`,
+and returns early without freeing it. CLR doesn't connect the value with the optional, so it takes `p` to be possibly set by
+an earlier run. Freeing it with `defer` avoids the report.
 
 ### Known Values
 
