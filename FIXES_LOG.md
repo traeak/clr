@@ -4,6 +4,16 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Operands of vector comparisons
+
+**Date:** 2027-01-01
+
+- **`cmp_vector` read the result type and the position of its extra data as if they were the operands.** That compared the
+  wrong instructions and could crash the compiler. `payloadCmpVector` now reads the operands from the extra data.
+- Tests: `src/codegen_test.zig` ("cmp_vector reads its operands from the extra data"), `test/integration/vectors.bats`.
+
+---
+
 ## Fix: Crash when a function with early returns reads optionals
 
 **Date:** 2027-01-01

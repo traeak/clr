@@ -258,8 +258,8 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
         .assembly => ".{}",
         // Tag/error name
         .tag_name, .error_name => ".{}",
-        // Cmp vector (bin_op)
-        .cmp_vector, .cmp_vector_optimized => payloadBinOp(info, datum),
+        // Cmp vector (ty_pl with VectorCmp payload)
+        .cmp_vector, .cmp_vector_optimized => payloadCmpVector(info, datum),
         // Select (pl_op with Bin payload)
         .select => payloadSelect(info, datum),
         // Overflow ops (ty_pl with Bin payload)
@@ -274,6 +274,14 @@ fn payload(info: *const FnInfo, tag: Tag, datum: Data, arg_counter: ?*u32, inst_
 fn payloadBinOp(info: *const FnInfo, datum: Data) []const u8 {
     const lhs_str = srcString(info, datum.bin_op.lhs);
     const rhs_str = srcString(info, datum.bin_op.rhs);
+    return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = {s} }}", .{ lhs_str, rhs_str }, null);
+}
+
+/// Payload for cmp_vector. The extra data is a `VectorCmp`: both operands, then the operator, which doesn't matter.
+fn payloadCmpVector(info: *const FnInfo, datum: Data) []const u8 {
+    const payload_index = datum.ty_pl.payload;
+    const lhs_str = srcString(info, @enumFromInt(info.extra[payload_index]));
+    const rhs_str = srcString(info, @enumFromInt(info.extra[payload_index + 1]));
     return clr_allocator.allocPrint(info.arena, ".{{ .lhs = {s}, .rhs = {s} }}", .{ lhs_str, rhs_str }, null);
 }
 

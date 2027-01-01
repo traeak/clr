@@ -1285,6 +1285,14 @@ test "int_cast is emitted as intcast" {
     try expectInstLine(.int_cast_safe, datum, &.{}, "    try Inst.apply(state, 0, .{ .intcast_safe = .{ .src = .{ .inst = 7 } } });\n");
 }
 
+test "cmp_vector reads its operands from the extra data" {
+    const datum: Data = .{ .ty_pl = .{ .ty = no_type, .payload = 1 } };
+    const extra = [_]u32{ 99, @intFromEnum(instRef(1)), @intFromEnum(instRef(2)), 0 };
+    const expected = "    try Inst.apply(state, 0, .{ .cmp_vector = .{ .lhs = .{ .inst = 1 }, .rhs = .{ .inst = 2 } } });\n";
+    try expectInstLine(.cmp_vector, datum, &extra, expected);
+    try expectInstLine(.cmp_vector_optimized, datum, &extra, expected);
+}
+
 test "div_ceil is emitted as div" {
     const datum: Data = .{ .bin_op = .{ .lhs = instRef(1), .rhs = instRef(2) } };
     const expected = "    try Inst.apply(state, 0, .{ .div = .{ .lhs = .{ .inst = 1 }, .rhs = .{ .inst = 2 } } });\n";
