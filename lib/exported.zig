@@ -190,6 +190,23 @@ pub fn describeOpaque(state: State, pointer_gid: Gid, ty: *const Type) void {
     replace(state.refinements, target_gid, state.refinements.at(new_gid).pointer.info.to);
 }
 
+/// Memory from C code can hold structs of several types after each other, in a block that was allocated at once. The
+/// first cast says what the block is, see above. A pointer that is cast to a struct with other fields gets a target
+/// of its own, because the fields of the first one don't fit.
+pub fn describeOtherStruct(state: State, pointer_gid: Gid, ty: *const Type) void {
+    if (state.ctx.exported == null) return; // nothing comes from C code
+    const pointer = switch (state.refinements.at(pointer_gid).*) {
+        .pointer => |p| p,
+        else => return, // isn't a pointer, or it isn't known which one
+    };
+    const target = state.refinements.at(pointer.info.to).*;
+    if (ty.* != .@"struct" or target != .@"struct" or target.@"struct".is_array) return;
+    if (target.@"struct".type_id == ty.@"struct".type_id) return;
+    if (!tag.splatIsFromCaller(state.refinements, pointer.info.to) or tag.hasStructureOf(state.refinements, pointer.info.to, ty.*)) return;
+    const new_gid = createValue(state.refinements, state.ctx, &.{ .pointer = .{ .to = ty } });
+    state.refinements.at(pointer_gid).pointer.info.to = state.refinements.at(new_gid).pointer.info.to;
+}
+
 /// An exported function calls C code. That is like the caller: it can write to what the arguments point to, and what
 /// it returns is described like an argument. Returns false if the call isn't finished, because it returns nothing.
 pub fn externCall(state: State, index: usize, return_type: Type, args: []const Gid) !bool {

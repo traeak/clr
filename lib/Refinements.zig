@@ -413,49 +413,11 @@ pub const Refinement = union(enum) {
 
     /// Cross-table copy: copies refinement from src_list to dst_list.
     /// Uses noalias to assert tables are different.
-    /// Follows value-copy rules - pointers reference same pointee across tables.
+    /// What it points to is copied too. Pointers to the same entity still point to the same one afterwards.
     pub fn copyTo(src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements) !Gid {
-        return switch (src) {
-            .scalar => try dst_list.appendEntity(src),
-            .allocator => try dst_list.appendEntity(src),
-            .hashmap => |h| blk: {
-                const metadata_gid = try copyValuePreservingPointerTargets(h.metadata_gid, src_list, dst_list, @intCast(dst_list.list.items.len));
-                const entries = try copyHashMapEntries(h.entries, src_list, dst_list);
-                var copied = h;
-                copied.analyte = try h.analyte.copy(dst_list.list.allocator);
-                copied.metadata_gid = metadata_gid;
-                copied.entries = entries;
-                break :blk try dst_list.appendEntity(.{ .hashmap = copied });
-            },
-            .fnptr => |f| blk: {
-                // Deep copy choices array
-                const allocator = dst_list.list.allocator;
-                const new_choices = try allocator.alloc(@import("lib.zig").FnInterpreter, f.choices.len);
-                @memcpy(new_choices, f.choices);
-                const new_analyte = try f.analyte.copy(allocator);
-                break :blk try dst_list.appendEntity(.{ .fnptr = .{
-                    .analyte = new_analyte,
-                    .multiplicity = f.multiplicity,
-                    .choices = new_choices,
-                } });
-            },
-            .pointer => try src.copyToIndirected(src_list, dst_list, .pointer),
-            .pointer_union => try src.copyPointerUnionTo(src_list, dst_list),
-            .optional => try src.copyToIndirected(src_list, dst_list, .optional),
-            .errorunion => try src.copyToIndirected(src_list, dst_list, .errorunion),
-            // Without a target it only stands for a type that isn't described any further
-            .recursive => |r| if (r.to == 0) try dst_list.appendEntity(.{ .recursive = .{
-                .analyte = try r.analyte.copy(dst_list.list.allocator),
-                .multiplicity = r.multiplicity,
-                .to = 0,
-            } }) else try src.copyToIndirected(src_list, dst_list, .recursive),
-            .@"struct" => try src.copyToFields(src_list, dst_list, .@"struct"),
-            .@"union" => try src.copyToFields(src_list, dst_list, .@"union"),
-            // following types don't have any metadata associated with them.
-            .unimplemented => try dst_list.appendEntity(.{ .unimplemented = {} }),
-            .void => try dst_list.appendEntity(.{ .void = {} }),
-            .noreturn => try dst_list.appendEntity(.{ .noreturn = {} }),
-        };
+        var copied_targets = std.AutoHashMap(Gid, Gid).init(dst_list.list.allocator);
+        defer copied_targets.deinit();
+        return copyWithTargets(src, src_list, dst_list, 0, &copied_targets);
     }
 
     /// Cross-table copy into an existing destination slot.
@@ -574,13 +536,36 @@ pub const Refinement = union(enum) {
         return copyValuePreservingPointerTargetsMapped(src_gid, src_list, dst_list, shared_len, &copied_targets);
     }
 
-    fn copyValuePreservingPointerTargetsMapped(src_gid: Gid, noalias src_list: *Refinements, noalias dst_list: *Refinements, shared_len: Gid, copied_targets: *std.AutoHashMap(Gid, Gid)) !Gid {
-        if (copied_targets.get(src_gid)) |copied_gid| return copied_gid;
+    /// `copied_targets` gets the copy of every entity that is copied.
+    pub fn copyValuePreservingPointerTargetsMapped(src_gid: Gid, noalias src_list: *Refinements, noalias dst_list: *Refinements, shared_len: Gid, copied_targets: *std.AutoHashMap(Gid, Gid)) error{OutOfMemory}!Gid {
+        if (copied_targets.get(src_gid)) |copied_gid| {
+            if (copied_gid != INVALID_GID) return copied_gid;
+            // It is being copied and leads back to itself, so the copy has to, too. Its place is filled below.
+            const reserved_gid = try dst_list.appendEntity(.unimplemented);
+            try copied_targets.put(src_gid, reserved_gid);
+            return reserved_gid;
+        }
+        try copied_targets.put(src_gid, INVALID_GID);
 
-        const src = src_list.at(src_gid).*;
+        const copied_gid = try copyWithTargets(src_list.at(src_gid).*, src_list, dst_list, shared_len, copied_targets);
+        const reserved_gid = copied_targets.get(src_gid).?; // put above
+        if (reserved_gid == INVALID_GID) {
+            try copied_targets.put(src_gid, copied_gid);
+            return copied_gid;
+        }
+        var copied = dst_list.at(copied_gid).*;
+        switch (copied) {
+            .void, .noreturn, .unimplemented => unreachable, // they don't lead to anything
+            inline else => |*data| data.gid = reserved_gid,
+        }
+        dst_list.at(reserved_gid).* = copied;
+        dst_list.at(copied_gid).* = .void;
+        return reserved_gid;
+    }
+
+    fn copyWithTargets(src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements, shared_len: Gid, copied_targets: *std.AutoHashMap(Gid, Gid)) error{OutOfMemory}!Gid {
         const allocator = dst_list.list.allocator;
-
-        const copied_gid = switch (src) {
+        return switch (src) {
             .scalar => try dst_list.appendEntity(src),
             .allocator => try dst_list.appendEntity(src),
             .hashmap => |h| blk: {
@@ -628,7 +613,8 @@ pub const Refinement = union(enum) {
                 } });
             },
             inline .optional, .errorunion, .recursive => |data, ref_tag| blk: {
-                const copied_to = if (ref_tag == .recursive)
+                // A recursive type without a target only stands for what isn't described any further
+                const copied_to = if (ref_tag == .recursive and (data.to == 0 or data.to < shared_len))
                     data.to
                 else
                     try copyValuePreservingPointerTargetsMapped(data.to, src_list, dst_list, shared_len, copied_targets);
@@ -664,8 +650,6 @@ pub const Refinement = union(enum) {
             .void => try dst_list.appendEntity(.{ .void = {} }),
             .noreturn => try dst_list.appendEntity(.{ .noreturn = {} }),
         };
-        try copied_targets.put(src_gid, copied_gid);
-        return copied_gid;
     }
 
     /// `shared_len` is the length that both tables had when one was cloned from the other. A GID below
@@ -707,42 +691,6 @@ pub const Refinement = union(enum) {
             },
             .scalar, .allocator, .fnptr, .void, .noreturn, .unimplemented => true,
         };
-    }
-
-    fn copyToIndirected(src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements, comptime ref_tag: anytype) error{OutOfMemory}!Gid {
-        const src_data = @field(src, @tagName(ref_tag));
-        const src_to = if (ref_tag == .pointer) src_data.info.to else src_data.to;
-        const dst_inner_idx = try copyTo(src_list.at(src_to).*, src_list, dst_list);
-        const to_insert: Refinement = if (ref_tag == .pointer)
-            .{ .pointer = .{
-                .analyte = src_data.analyte,
-                .info = .{
-                    .to = dst_inner_idx,
-                    .multiplicity = src_data.info.multiplicity,
-                    .packed_field = src_data.info.packed_field,
-                    .raw_bytes = src_data.info.raw_bytes,
-                    .empty = src_data.info.empty,
-                    .len = src_data.info.len,
-                },
-            } }
-        else
-            @unionInit(Refinement, @tagName(ref_tag), .{
-                .to = dst_inner_idx,
-                .analyte = src_data.analyte,
-                .multiplicity = src_data.multiplicity,
-            });
-        return dst_list.appendEntity(to_insert);
-    }
-
-    fn copyPointerUnionTo(src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements) error{OutOfMemory}!Gid {
-        const allocator = dst_list.list.allocator;
-        var copied_targets = std.AutoHashMap(Gid, Gid).init(allocator);
-        defer copied_targets.deinit();
-        const members = try copyPointerUnionMembers(src.pointer_union.members, src_list, dst_list, @intCast(dst_list.list.items.len), &copied_targets);
-        return dst_list.appendEntity(.{ .pointer_union = .{
-            .analyte = try src.pointer_union.analyte.copy(allocator),
-            .members = members,
-        } });
     }
 
     fn copyPointerUnionMembers(
@@ -905,36 +853,31 @@ pub const Refinement = union(enum) {
         }
     }
 
-    fn copyToFields(src: Refinement, noalias src_list: *Refinements, noalias dst_list: *Refinements, comptime ref_tag: anytype) error{OutOfMemory}!Gid {
-        const allocator = dst_list.list.allocator;
-        const src_data = @field(src, @tagName(ref_tag));
-        const src_fields = src_data.fields;
-
-        // Allocate new fields array (same type as source)
-        const new_fields = try allocator.alloc(@TypeOf(src_fields[0]), src_fields.len);
-        for (src_fields, 0..) |src_field, i| {
-            // For unions, fields are optional; for structs, they're not
-            const src_field_idx = if (ref_tag == .@"union")
-                src_field orelse {
-                    new_fields[i] = null;
-                    continue;
-                }
-            else
-                src_field;
-            const new_idx = try copyTo(src_list.at(src_field_idx).*, src_list, dst_list);
-            new_fields[i] = if (ref_tag == .@"union") new_idx else new_idx;
-        }
-
-        // Deep copy analyte (handles variant_safety.active_metas slice duplication)
-        var copied = src_data;
-        copied.gid = INVALID_GID;
-        copied.analyte = try src_data.analyte.copy(allocator);
-        copied.fields = new_fields;
-        return dst_list.appendEntity(@unionInit(Refinement, @tagName(ref_tag), copied));
-    }
 };
 
 const Refinements = @This();
+
+/// Remembers where a function has been that goes through everything that a value leads to. Values can refer to each
+/// other, like the nodes of a ring, but only through pointers. So it is enough to remember their targets, and values
+/// without pointers cost nothing.
+pub const Followed = struct {
+    allocator: std.mem.Allocator,
+    targets: std.AutoHashMapUnmanaged([2]Gid, void) = .empty,
+
+    pub fn deinit(self: *Followed) void {
+        self.targets.deinit(self.allocator);
+    }
+
+    pub fn isFirst(self: *Followed, gid: Gid) bool {
+        return self.isFirstPair(gid, gid);
+    }
+
+    /// For functions that go through two values at the same time
+    pub fn isFirstPair(self: *Followed, a: Gid, b: Gid) bool {
+        const entry = self.targets.getOrPut(self.allocator, .{ a, b }) catch @panic("out of memory");
+        return !entry.found_existing;
+    }
+};
 
 /// Entity table that stores all Refinement values.
 /// Each entity is indexed by GID. Entities can reference other entities
@@ -2178,6 +2121,29 @@ test "struct global keeps the types of fields that no pointer refers to" {
     const fields = refinements.at(struct_gid).@"struct".fields;
     try std.testing.expect(refinements.at(fields[0]).* == .scalar);
     try std.testing.expect(refinements.at(fields[1]).* == .pointer);
+}
+
+test "a copy of a ring is a ring" {
+    const allocator = std.testing.allocator;
+    var src = Refinements.init(allocator);
+    defer src.deinit();
+    // Two nodes that point to each other
+    const first = try src.appendEntity(.{ .pointer = .{ .info = .{ .to = 1 } } });
+    const second = try src.appendEntity(.{ .pointer = .{ .info = .{ .to = first } } });
+    const outside = try src.appendEntity(.{ .pointer = .{ .info = .{ .to = second } } });
+
+    var dst = Refinements.init(allocator);
+    defer dst.deinit();
+    for ([_]Gid{
+        try src.at(outside).*.copyTo(&src, &dst),
+        try Refinement.copyValuePreservingPointerTargets(outside, &src, &dst, 0),
+    }) |copied_gid| {
+        const copied_second = dst.at(copied_gid).pointer.info.to;
+        const copied_first = dst.at(copied_second).pointer.info.to;
+        try std.testing.expect(copied_first != copied_second);
+        try std.testing.expectEqual(copied_second, dst.at(copied_first).pointer.info.to);
+        try std.testing.expectEqual(copied_second, dst.at(copied_second).pointer.gid);
+    }
 }
 
 test "copyToSlotSharing copies targets that only have the GID of another entity" {

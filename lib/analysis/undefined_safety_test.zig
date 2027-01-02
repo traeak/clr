@@ -1681,3 +1681,16 @@ test "the name of a pointer doesn't replace that of the variable it points to" {
         try std.testing.expectEqualStrings(name orelse "element", refinements.at(target).scalar.analyte.undefined_safety.?.undefined.name_when_set.?);
     }
 }
+
+test "states are set once for values that refer to each other" {
+    var refinements = Refinements.init(std.testing.allocator);
+    defer refinements.deinit();
+    const first = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = 1 } } });
+    const second = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = first } } });
+    refinements.at(second).pointer.analyte.undefined_safety = .{ .undefined = .{ .meta = .{ .function = "", .file = "", .line = 1 } } };
+
+    @import("undefined_safety.zig").UndefinedSafety.setDefinedRecursive(&refinements, first);
+    try std.testing.expect(refinements.at(first).pointer.analyte.undefined_safety.? == .defined);
+    @import("undefined_safety.zig").UndefinedSafety.setNameOnUndefined(&refinements, first, "ring");
+    try std.testing.expectEqualStrings("ring", refinements.at(second).pointer.analyte.undefined_safety.?.undefined.name_when_set.?);
+}

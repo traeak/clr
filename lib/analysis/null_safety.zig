@@ -785,6 +785,12 @@ pub const NullSafety = union(enum) {
 
     /// Recursively copy null_safety state from source GID to destination GID.
     fn copyNullSafetyStateRecursive(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        copyNullSafetyStateRecursiveOnce(refinements, dst_gid, src_gid, &followed);
+    }
+
+    fn copyNullSafetyStateRecursiveOnce(refinements: *Refinements, dst_gid: Gid, src_gid: Gid, followed: *Refinements.Followed) void {
         const src_ref = refinements.at(src_gid);
         const dst_ref = refinements.at(dst_gid);
 
@@ -798,19 +804,19 @@ pub const NullSafety = union(enum) {
                     else => .{ .unknown = {} },
                 };
                 if (src_ref.* == .optional) {
-                    copyNullSafetyStateRecursive(refinements, o.to, src_ref.optional.to);
+                    copyNullSafetyStateRecursiveOnce(refinements, o.to, src_ref.optional.to, followed);
                 }
             },
             .pointer => |p| {
                 // Pointers don't have null_safety, but recurse to pointee
                 if (src_ref.* == .pointer) {
-                    copyNullSafetyStateRecursive(refinements, p.info.to, src_ref.pointer.info.to);
+                    if (followed.isFirstPair(p.info.to, src_ref.pointer.info.to)) copyNullSafetyStateRecursiveOnce(refinements, p.info.to, src_ref.pointer.info.to, followed);
                 }
             },
             .pointer_union => {},
             .errorunion => |e| {
                 if (src_ref.* == .errorunion) {
-                    copyNullSafetyStateRecursive(refinements, e.to, src_ref.errorunion.to);
+                    copyNullSafetyStateRecursiveOnce(refinements, e.to, src_ref.errorunion.to, followed);
                 }
             },
             .@"struct" => |s| {
@@ -818,7 +824,7 @@ pub const NullSafety = union(enum) {
                     const src_s = src_ref.@"struct";
                     for (s.fields, 0..) |field_gid, i| {
                         if (i < src_s.fields.len) {
-                            copyNullSafetyStateRecursive(refinements, field_gid, src_s.fields[i]);
+                            copyNullSafetyStateRecursiveOnce(refinements, field_gid, src_s.fields[i], followed);
                         }
                     }
                 }
@@ -830,7 +836,7 @@ pub const NullSafety = union(enum) {
                         const field_gid = maybe_field orelse continue;
                         if (i < src_u.fields.len) {
                             if (src_u.fields[i]) |src_field| {
-                                copyNullSafetyStateRecursive(refinements, field_gid, src_field);
+                                copyNullSafetyStateRecursiveOnce(refinements, field_gid, src_field, followed);
                             }
                         }
                     }
@@ -1223,46 +1229,58 @@ pub const NullSafety = union(enum) {
     /// `init_global_optional` sets later. Those that already have a state can belong to a field or
     /// another global.
     fn initMissingOptionals(refinements: *Refinements, gid: Gid) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        initMissingOptionalsOnce(refinements, gid, &followed);
+    }
+
+    fn initMissingOptionalsOnce(refinements: *Refinements, gid: Gid, followed: *Refinements.Followed) void {
         const ref = refinements.at(gid);
         switch (ref.*) {
             .scalar, .allocator, .hashmap, .fnptr, .void, .noreturn, .unimplemented, .recursive => {},
             .optional => |o| {
                 if (ref.optional.analyte.null_safety == null) ref.optional.analyte.null_safety = .{ .unknown = {} };
-                initMissingOptionals(refinements, o.to);
+                initMissingOptionalsOnce(refinements, o.to, followed);
             },
-            .pointer => |p| initMissingOptionals(refinements, p.info.to),
-            .pointer_union => |p| for (p.members) |member| initMissingOptionals(refinements, member.to),
-            .errorunion => |e| initMissingOptionals(refinements, e.to),
-            .@"struct" => |s| for (s.fields) |field_gid| initMissingOptionals(refinements, field_gid),
+            .pointer => |p| if (followed.isFirst(p.info.to)) initMissingOptionalsOnce(refinements, p.info.to, followed),
+            .pointer_union => |p| for (p.members) |member| if (followed.isFirst(member.to)) initMissingOptionalsOnce(refinements, member.to, followed),
+            .errorunion => |e| initMissingOptionalsOnce(refinements, e.to, followed),
+            .@"struct" => |s| for (s.fields) |field_gid| initMissingOptionalsOnce(refinements, field_gid, followed),
             .@"union" => |u| for (u.fields) |maybe_field_gid| {
                 const field_gid = maybe_field_gid orelse continue; // not the active field
-                initMissingOptionals(refinements, field_gid);
+                initMissingOptionalsOnce(refinements, field_gid, followed);
             },
         }
     }
 
     fn initOptionalsUnknown(refinements: *Refinements, gid: Gid) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        initOptionalsUnknownOnce(refinements, gid, &followed);
+    }
+
+    fn initOptionalsUnknownOnce(refinements: *Refinements, gid: Gid, followed: *Refinements.Followed) void {
         const ref = refinements.at(gid);
         switch (ref.*) {
             .scalar, .allocator, .hashmap, .fnptr, .void, .noreturn, .unimplemented, .recursive => {},
             .optional => |o| {
                 ref.optional.analyte.null_safety = .{ .unknown = {} };
-                initOptionalsUnknown(refinements, o.to);
+                initOptionalsUnknownOnce(refinements, o.to, followed);
             },
-            .pointer => |p| initOptionalsUnknown(refinements, p.info.to),
+            .pointer => |p| if (followed.isFirst(p.info.to)) initOptionalsUnknownOnce(refinements, p.info.to, followed),
             .pointer_union => |p| {
-                for (p.members) |member| initOptionalsUnknown(refinements, member.to);
+                for (p.members) |member| if (followed.isFirst(member.to)) initOptionalsUnknownOnce(refinements, member.to, followed);
             },
-            .errorunion => |e| initOptionalsUnknown(refinements, e.to),
+            .errorunion => |e| initOptionalsUnknownOnce(refinements, e.to, followed),
             .@"struct" => |s| {
                 for (s.fields) |field_gid| {
-                    initOptionalsUnknown(refinements, field_gid);
+                    initOptionalsUnknownOnce(refinements, field_gid, followed);
                 }
             },
             .@"union" => |u| {
                 for (u.fields) |maybe_field_gid| {
                     if (maybe_field_gid) |field_gid| {
-                        initOptionalsUnknown(refinements, field_gid);
+                        initOptionalsUnknownOnce(refinements, field_gid, followed);
                     }
                 }
             },

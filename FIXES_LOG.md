@@ -4,6 +4,25 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Values that refer to each other
+
+**Date:** 2027-01-01
+
+- **A ring of pointers, like a doubly linked list with `next` and `prev`, could stop the analyzer, also in ordinary
+  programs.** `setNameOnUndefined`, `setDefinedRecursive` and seven others followed the pointers without an end. They
+  now remember where they have been (`Refinements.Followed`). `std.DoublyLinkedList` works too.
+- Copying a ring to another table didn't end either. `copyTo` now shares its code with
+  `copyValuePreservingPointerTargets`, and the copy of a ring is a ring.
+- **Merging branches copied a list again for each pointer to it**, so it grew with every merge until the stack was used
+  up. A merge now copies what a branch made only once (`Merged` in `tag.zig`), and an optional keeps pointing to what
+  the function already had. So two pointers to the same new value still lead to the same one afterwards.
+  A list whose nodes are moved in nested loops can still take longer than the time limit.
+- **Memory from C code that holds structs of several types stopped the analyzer.** The first cast decided what it holds.
+  A pointer that is cast to a struct with other fields now gets a target of its own (`exported.describeOtherStruct`).
+- Tests: `test/integration/rings.bats`, `test/cases/exported/accepts_{ring,linked_items,block_of_structs}.zig`
+
+---
+
 ## Feature: A limit for recursion
 
 **Date:** 2027-01-01

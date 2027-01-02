@@ -1368,16 +1368,22 @@ pub const MemorySafety = union(enum) {
     /// Recursively mark a payload subtree with .error_stub.
     /// `.error_stub` belongs on payload structure, not on errorunion wrappers.
     fn markPayloadErrorStub(refinements: *Refinements, gid: Gid) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        markPayloadErrorStubOnce(refinements, gid, &followed);
+    }
+
+    fn markPayloadErrorStubOnce(refinements: *Refinements, gid: Gid, followed: *Refinements.Followed) void {
         const ref = refinements.at(gid);
         switch (ref.*) {
             .pointer => |*p| {
                 p.analyte.memory_safety = .{ .error_stub = {} };
-                markPayloadErrorStub(refinements, p.info.to);
+                if (followed.isFirst(p.info.to)) markPayloadErrorStubOnce(refinements, p.info.to, followed);
             },
             .pointer_union => |*p| {
                 p.analyte.memory_safety = .{ .error_stub = {} };
                 for (p.members) |*member| {
-                    markPayloadErrorStub(refinements, member.to);
+                    if (followed.isFirst(member.to)) markPayloadErrorStubOnce(refinements, member.to, followed);
                 }
             },
             .scalar => |*s| s.analyte.memory_safety = .{ .error_stub = {} },
@@ -1385,29 +1391,29 @@ pub const MemorySafety = union(enum) {
             .@"struct" => |*st| {
                 st.analyte.memory_safety = .{ .error_stub = {} };
                 for (st.fields) |field_gid| {
-                    markPayloadErrorStub(refinements, field_gid);
+                    markPayloadErrorStubOnce(refinements, field_gid, followed);
                 }
             },
             .@"union" => |*u| {
                 u.analyte.memory_safety = .{ .error_stub = {} };
                 for (u.fields) |field_opt| {
                     if (field_opt) |field_gid| {
-                        markPayloadErrorStub(refinements, field_gid);
+                        markPayloadErrorStubOnce(refinements, field_gid, followed);
                     }
                 }
             },
             .optional => |*o| {
                 o.analyte.memory_safety = .{ .error_stub = {} };
-                markPayloadErrorStub(refinements, o.to);
+                markPayloadErrorStubOnce(refinements, o.to, followed);
             },
             .errorunion => |e| {
-                markPayloadErrorStub(refinements, e.to);
+                markPayloadErrorStubOnce(refinements, e.to, followed);
             },
             .allocator => |*a| a.analyte.memory_safety = .{ .error_stub = {} },
             .fnptr => |*f| f.analyte.memory_safety = .{ .error_stub = {} },
             .recursive => |*r| {
                 r.analyte.memory_safety = .{ .error_stub = {} };
-                if (r.to != 0) markPayloadErrorStub(refinements, r.to);
+                if (r.to != 0) markPayloadErrorStubOnce(refinements, r.to, followed);
             },
             .void, .noreturn, .unimplemented => {},
         }
@@ -1736,13 +1742,12 @@ pub const MemorySafety = union(enum) {
 
     /// Check if target_gid is reachable from source_gid by traversing refinement links.
     fn isReachableFrom(refinements: *Refinements, target_gid: Gid, source_gid: Gid) bool {
-        return isReachableFromInner(refinements, target_gid, source_gid, 0);
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        return isReachableFromInner(refinements, target_gid, source_gid, &followed);
     }
 
-    fn isReachableFromInner(refinements: *Refinements, target_gid: Gid, current_gid: Gid, depth: usize) bool {
-        // Prevent infinite recursion
-        if (depth > 100) return false;
-
+    fn isReachableFromInner(refinements: *Refinements, target_gid: Gid, current_gid: Gid, followed: *Refinements.Followed) bool {
         if (current_gid == target_gid) return true;
 
         const ref = refinements.at(current_gid);
@@ -1755,21 +1760,21 @@ pub const MemorySafety = union(enum) {
                         .interned, .error_stub, .placeholder => null,
                     };
                     if (root_gid) |root| {
-                        if (isReachableFromInner(refinements, target_gid, root, depth + 1)) {
+                        if (followed.isFirst(root) and isReachableFromInner(refinements, target_gid, root, followed)) {
                             break :blk true;
                         }
                     }
                 }
-                break :blk isReachableFromInner(refinements, target_gid, p.info.to, depth + 1);
+                break :blk followed.isFirst(p.info.to) and isReachableFromInner(refinements, target_gid, p.info.to, followed);
             },
             .pointer_union => |p| for (p.members) |member| {
-                if (isReachableFromInner(refinements, target_gid, member.to, depth + 1)) break true;
+                if (followed.isFirst(member.to) and isReachableFromInner(refinements, target_gid, member.to, followed)) break true;
             } else false,
-            .optional => |o| isReachableFromInner(refinements, target_gid, o.to, depth + 1),
-            .errorunion => |e| isReachableFromInner(refinements, target_gid, e.to, depth + 1),
+            .optional => |o| isReachableFromInner(refinements, target_gid, o.to, followed),
+            .errorunion => |e| isReachableFromInner(refinements, target_gid, e.to, followed),
             .@"struct" => |s| blk: {
                 for (s.fields) |field_gid| {
-                    if (isReachableFromInner(refinements, target_gid, field_gid, depth + 1)) {
+                    if (isReachableFromInner(refinements, target_gid, field_gid, followed)) {
                         break :blk true;
                     }
                 }
@@ -1778,7 +1783,7 @@ pub const MemorySafety = union(enum) {
             .@"union" => |u| blk: {
                 for (u.fields) |maybe_field_gid| {
                     if (maybe_field_gid) |field_gid| {
-                        if (isReachableFromInner(refinements, target_gid, field_gid, depth + 1)) {
+                        if (isReachableFromInner(refinements, target_gid, field_gid, followed)) {
                             break :blk true;
                         }
                     }
@@ -1786,10 +1791,10 @@ pub const MemorySafety = union(enum) {
                 break :blk false;
             },
             .hashmap => |h| blk: {
-                if (isReachableFromInner(refinements, target_gid, h.metadata_gid, depth + 1)) break :blk true;
+                if (isReachableFromInner(refinements, target_gid, h.metadata_gid, followed)) break :blk true;
                 for (h.entries) |entry| {
-                    if (isReachableFromInner(refinements, target_gid, entry.key, depth + 1) or
-                        isReachableFromInner(refinements, target_gid, entry.value, depth + 1)) break :blk true;
+                    if (isReachableFromInner(refinements, target_gid, entry.key, followed) or
+                        isReachableFromInner(refinements, target_gid, entry.value, followed)) break :blk true;
                 }
                 break :blk false;
             },
@@ -4380,6 +4385,12 @@ pub const MemorySafety = union(enum) {
     /// Used when storing a struct value to copy the source's field memory_safety to the destination.
     /// Unlike paintSpatialMemory which sets a uniform value, this copies from corresponding source fields.
     pub fn copyMemorySafetyRecursive(refinements: *Refinements, dest_gid: Gid, src_gid: Gid) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        copyMemorySafetyRecursiveOnce(refinements, dest_gid, src_gid, &followed);
+    }
+
+    fn copyMemorySafetyRecursiveOnce(refinements: *Refinements, dest_gid: Gid, src_gid: Gid, followed: *Refinements.Followed) void {
         const dest_ref = refinements.at(dest_gid);
         const src_ref = refinements.at(src_gid);
 
@@ -4397,7 +4408,7 @@ pub const MemorySafety = union(enum) {
                         dest_ref.pointer.analyte.memory_safety = ms;
                     }
                     // Also copy pointee state (added for struct stores)
-                    copyMemorySafetyRecursive(refinements, dest_ref.pointer.info.to, src_ref.pointer.info.to);
+                    if (followed.isFirstPair(dest_ref.pointer.info.to, src_ref.pointer.info.to)) copyMemorySafetyRecursiveOnce(refinements, dest_ref.pointer.info.to, src_ref.pointer.info.to, followed);
                 }
             },
             .pointer_union => {},
@@ -4407,7 +4418,7 @@ pub const MemorySafety = union(enum) {
                     if (src_o.analyte.memory_safety) |ms| {
                         dest_ref.optional.analyte.memory_safety = ms;
                     }
-                    copyMemorySafetyRecursive(refinements, dest_o.to, src_o.to);
+                    copyMemorySafetyRecursiveOnce(refinements, dest_o.to, src_o.to, followed);
                 }
             },
             .errorunion => |dest_e| {
@@ -4416,7 +4427,7 @@ pub const MemorySafety = union(enum) {
                     if (src_e.analyte.memory_safety) |ms| {
                         dest_ref.errorunion.analyte.memory_safety = ms;
                     }
-                    copyMemorySafetyRecursive(refinements, dest_e.to, src_e.to);
+                    copyMemorySafetyRecursiveOnce(refinements, dest_e.to, src_e.to, followed);
                 }
             },
             .@"struct" => |dest_s| {
@@ -4426,7 +4437,7 @@ pub const MemorySafety = union(enum) {
                         dest_ref.@"struct".analyte.memory_safety = ms;
                     }
                     for (dest_s.fields, src_s.fields) |dest_field_gid, src_field_gid| {
-                        copyMemorySafetyRecursive(refinements, dest_field_gid, src_field_gid);
+                        copyMemorySafetyRecursiveOnce(refinements, dest_field_gid, src_field_gid, followed);
                     }
                 }
             },
@@ -4439,7 +4450,7 @@ pub const MemorySafety = union(enum) {
                     for (dest_u.fields, src_u.fields) |maybe_dest_gid, maybe_src_gid| {
                         if (maybe_dest_gid) |dest_field_gid| {
                             if (maybe_src_gid) |src_field_gid| {
-                                copyMemorySafetyRecursive(refinements, dest_field_gid, src_field_gid);
+                                copyMemorySafetyRecursiveOnce(refinements, dest_field_gid, src_field_gid, followed);
                             }
                         }
                     }
@@ -4471,7 +4482,7 @@ pub const MemorySafety = union(enum) {
                         dest_ref.recursive.analyte.memory_safety = ms;
                     }
                     if (dest_r.to != 0 and src_r.to != 0) {
-                        copyMemorySafetyRecursive(refinements, dest_r.to, src_r.to);
+                        copyMemorySafetyRecursiveOnce(refinements, dest_r.to, src_r.to, followed);
                     }
                 }
             },

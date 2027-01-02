@@ -778,6 +778,12 @@ pub const UndefinedSafety = union(enum) {
 
     /// Recursively copy undefined_safety state from source GID to destination GID.
     fn copyUndefinedStateRecursive(refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        copyUndefinedStateRecursiveOnce(refinements, dst_gid, src_gid, &followed);
+    }
+
+    fn copyUndefinedStateRecursiveOnce(refinements: *Refinements, dst_gid: Gid, src_gid: Gid, followed: *Refinements.Followed) void {
         const src_ref = refinements.at(src_gid);
         const dst_ref = refinements.at(dst_gid);
 
@@ -794,18 +800,18 @@ pub const UndefinedSafety = union(enum) {
                 };
                 // Also copy pointee state
                 if (src_ref.* == .pointer) {
-                    copyUndefinedStateRecursive(refinements, p.info.to, src_ref.pointer.info.to);
+                    if (followed.isFirstPair(p.info.to, src_ref.pointer.info.to)) copyUndefinedStateRecursiveOnce(refinements, p.info.to, src_ref.pointer.info.to, followed);
                 }
             },
             .pointer_union => |*p| p.analyte.undefined_safety = .{ .defined = {} },
             .optional => |o| {
                 if (src_ref.* == .optional) {
-                    copyUndefinedStateRecursive(refinements, o.to, src_ref.optional.to);
+                    copyUndefinedStateRecursiveOnce(refinements, o.to, src_ref.optional.to, followed);
                 }
             },
             .errorunion => |e| {
                 if (src_ref.* == .errorunion) {
-                    copyUndefinedStateRecursive(refinements, e.to, src_ref.errorunion.to);
+                    copyUndefinedStateRecursiveOnce(refinements, e.to, src_ref.errorunion.to, followed);
                 }
             },
             .@"struct" => |s| {
@@ -813,7 +819,7 @@ pub const UndefinedSafety = union(enum) {
                     const src_s = src_ref.@"struct";
                     for (s.fields, 0..) |field_gid, i| {
                         if (i < src_s.fields.len) {
-                            copyUndefinedStateRecursive(refinements, field_gid, src_s.fields[i]);
+                            copyUndefinedStateRecursiveOnce(refinements, field_gid, src_s.fields[i], followed);
                         }
                     }
                 }
@@ -825,7 +831,7 @@ pub const UndefinedSafety = union(enum) {
                         const field_gid = maybe_field orelse continue;
                         if (i < src_u.fields.len) {
                             if (src_u.fields[i]) |src_field| {
-                                copyUndefinedStateRecursive(refinements, field_gid, src_field);
+                                copyUndefinedStateRecursiveOnce(refinements, field_gid, src_field, followed);
                             }
                         }
                     }
@@ -874,6 +880,12 @@ pub const UndefinedSafety = union(enum) {
     /// Preserves existing undefined states (only sets to defined if currently null).
     /// This allows per-field undefined tracking for structs like .{ .x = 42, .y = undefined }.
     pub fn setDefinedRecursive(refinements: *Refinements, idx: Gid) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        setDefinedRecursiveOnce(refinements, idx, &followed);
+    }
+
+    fn setDefinedRecursiveOnce(refinements: *Refinements, idx: Gid, followed: *Refinements.Followed) void {
         switch (refinements.at(idx).*) {
             .scalar => |*s| {
                 // Only set to defined if not already set (preserve existing undefined state)
@@ -886,16 +898,16 @@ pub const UndefinedSafety = union(enum) {
                 if (p.analyte.undefined_safety == null) {
                     p.analyte.undefined_safety = .{ .defined = {} };
                 }
-                setDefinedRecursive(refinements, p.info.to);
+                if (followed.isFirst(p.info.to)) setDefinedRecursiveOnce(refinements, p.info.to, followed);
             },
             .pointer_union => |p| {
-                for (p.members) |member| setDefinedRecursive(refinements, member.to);
+                for (p.members) |member| if (followed.isFirst(member.to)) setDefinedRecursiveOnce(refinements, member.to, followed);
             },
-            .optional => |o| setDefinedRecursive(refinements, o.to),
-            .errorunion => |e| setDefinedRecursive(refinements, e.to),
+            .optional => |o| setDefinedRecursiveOnce(refinements, o.to, followed),
+            .errorunion => |e| setDefinedRecursiveOnce(refinements, e.to, followed),
             .@"struct" => |s| {
                 for (s.fields) |field_idx| {
-                    setDefinedRecursive(refinements, field_idx);
+                    setDefinedRecursiveOnce(refinements, field_idx, followed);
                 }
             },
             .@"union" => |u| {
@@ -903,7 +915,7 @@ pub const UndefinedSafety = union(enum) {
                 // active payload fields carry undefined_safety.
                 for (u.fields) |field_idx_opt| {
                     if (field_idx_opt) |field_idx| {
-                        setDefinedRecursive(refinements, field_idx);
+                        setDefinedRecursiveOnce(refinements, field_idx, followed);
                     }
                 }
             },
@@ -920,7 +932,7 @@ pub const UndefinedSafety = union(enum) {
             },
             .void, .unimplemented, .noreturn => {},
             // Without a target it only stands for a type that isn't described any further
-            .recursive => |r| if (r.to != 0) setDefinedRecursive(refinements, r.to),
+            .recursive => |r| if (r.to != 0) setDefinedRecursiveOnce(refinements, r.to, followed),
             .fnptr => |*f| {
                 // Only set to defined if not already set (preserve existing undefined state)
                 if (f.analyte.undefined_safety == null) {
@@ -934,6 +946,12 @@ pub const UndefinedSafety = union(enum) {
     /// Called by DbgVarPtr to retroactively name undefined states that were created
     /// before the variable name was known (since dbg_var_ptr comes AFTER stores in AIR).
     pub fn setNameOnUndefined(refinements: *Refinements, idx: Gid, name: ?[]const u8) void {
+        var followed: Refinements.Followed = .{ .allocator = refinements.list.allocator };
+        defer followed.deinit();
+        setNameOnUndefinedOnce(refinements, idx, name, &followed);
+    }
+
+    fn setNameOnUndefinedOnce(refinements: *Refinements, idx: Gid, name: ?[]const u8, followed: *Refinements.Followed) void {
         switch (refinements.at(idx).*) {
             .scalar => |*s| {
                 if (s.analyte.undefined_safety) |*undef| {
@@ -948,13 +966,13 @@ pub const UndefinedSafety = union(enum) {
                         undef.undefined.name_when_set = name;
                     }
                 }
-                setNameOnUndefined(refinements, p.info.to, name);
+                if (followed.isFirst(p.info.to)) setNameOnUndefinedOnce(refinements, p.info.to, name, followed);
             },
-            .optional => |o| setNameOnUndefined(refinements, o.to, name),
-            .errorunion => |e| setNameOnUndefined(refinements, e.to, name),
+            .optional => |o| setNameOnUndefinedOnce(refinements, o.to, name, followed),
+            .errorunion => |e| setNameOnUndefinedOnce(refinements, e.to, name, followed),
             .@"struct" => |s| {
                 for (s.fields) |field_idx| {
-                    setNameOnUndefined(refinements, field_idx, name);
+                    setNameOnUndefinedOnce(refinements, field_idx, name, followed);
                 }
             },
             else => {},

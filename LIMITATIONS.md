@@ -423,11 +423,23 @@ The `.recursive` type placeholder is not fully implemented. It bounds generated
 type descriptions, but codegen emits it both for genuine recursive back-edges and
 for already-expanded sibling aggregates, and operations that need the full field
 shape of a `.recursive`-collapsed type can fail analysis. For example, these cause a panic:
-`node.next.?.next.?.value` if the nodes are constants, `node.next.?` if `next` is null, and
-`std.DoublyLinkedList.append`.
+`node.next.?.next.?.value` if the nodes are constants, and `node.next.?` if `next` is null.
 
-Values that refer to each other, like the nodes of a ring or a doubly linked list, can stop the
-analyzer too: some analyses follow pointers without an end.
+An array literal made of structs that lead back to their own type, like `[2]Node{ a.*, b.* }`, describes what the
+structs point to again. If that is allocated, a leak is reported even though it is freed.
+
+If C memory is cast to another struct than before, the new pointer gets a target of its own. So CLR doesn't see that
+freeing or writing through one of these pointers also affects the other.
+
+A pointer that is read from an array with an unknown index can lead to several targets. What is written through it is
+only possibly in each of them, also when it is read back through the same pointer. So `.?` is reported in
+`const state = states[i] orelse return; state.config = load() orelse return; use(state.config.?);`.
+
+Values that refer to each other, like the nodes of a ring, no longer stop the analyzer in any tested program. But some
+analyses still follow pointers without remembering where they have been, so an untested case may.
+
+A list that comes from C code is described node by node. In nested loops that go through lists and move nodes between
+them, the description grows with each merge, so the function can take longer than the limit of 120 seconds.
 
 ### Indirect Function Calls
 

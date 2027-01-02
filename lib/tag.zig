@@ -337,6 +337,7 @@ pub const Bitcast = struct {
                 } else {
                     const copy_gid = try state.refinements.valueCopy(src_gid);
                     state.results[index].refinement = copy_gid;
+                    if (self.ty == .pointer) exported.describeOtherStruct(state, copy_gid, self.ty.pointer.to);
                     if (self.ty == .pointer) for (pointerInfos(state.refinements, copy_gid)) |*info| {
                         switch (self.ty.pointer.to.*) {
                             .array => |array_type| info.len = partLength(state.refinements, info.*, array_type.len),
@@ -1798,7 +1799,7 @@ fn isUnassignedTarget(refinements: *Refinements, gid: Gid) bool {
 
 /// Whether the entity has all the levels of `ty`. Where a type refers to itself, it ends in a
 /// placeholder, and that of a constant can end further down than that of the memory it is stored to.
-fn hasStructureOf(refinements: *Refinements, gid: Gid, ty: Type) bool {
+pub fn hasStructureOf(refinements: *Refinements, gid: Gid, ty: Type) bool {
     const ref = refinements.at(gid);
     return switch (ty) {
         .undefined => |inner| hasStructureOf(refinements, gid, inner.to.*),
@@ -3756,7 +3757,7 @@ pub fn splatMergeEarlyReturns(
         }
 
         // Use a separate merged set for return value
-        var merged = std.AutoHashMap(Gid, void).init(allocator);
+        var merged: Merged = .init(allocator);
         defer merged.deinit();
 
         // Early returns don't need copy tracking (no orphan detection)
@@ -3781,6 +3782,12 @@ pub fn splatMergeEarlyReturns(
 /// Recursively copy analytes from src to dst refinements, following both structures in parallel.
 /// dst_gid and src_gid are corresponding entities in the two tables (same position in type structure).
 fn copyAnalytesRecursive(dst_refinements: *Refinements, src_refinements: *Refinements, dst_gid: Gid, src_gid: Gid) void {
+    var followed: Refinements.Followed = .{ .allocator = dst_refinements.list.allocator };
+    defer followed.deinit();
+    copyAnalytesRecursiveOnce(dst_refinements, src_refinements, dst_gid, src_gid, &followed);
+}
+
+fn copyAnalytesRecursiveOnce(dst_refinements: *Refinements, src_refinements: *Refinements, dst_gid: Gid, src_gid: Gid, followed: *Refinements.Followed) void {
     const src_ref = src_refinements.at(src_gid);
     const dst_ref = dst_refinements.at(dst_gid);
 
@@ -3791,23 +3798,23 @@ fn copyAnalytesRecursive(dst_refinements: *Refinements, src_refinements: *Refine
         .pointer => |p| {
             dst_ref.pointer.analyte = p.analyte;
             // Recurse to pointee
-            copyAnalytesRecursive(dst_refinements, src_refinements, dst_ref.pointer.info.to, p.info.to);
+            if (followed.isFirstPair(dst_ref.pointer.info.to, p.info.to)) copyAnalytesRecursiveOnce(dst_refinements, src_refinements, dst_ref.pointer.info.to, p.info.to, followed);
         },
         .optional => |o| {
             dst_ref.optional.analyte = o.analyte;
             // Recurse to inner value
-            copyAnalytesRecursive(dst_refinements, src_refinements, dst_ref.optional.to, o.to);
+            copyAnalytesRecursiveOnce(dst_refinements, src_refinements, dst_ref.optional.to, o.to, followed);
         },
         .errorunion => |e| {
             dst_ref.errorunion.analyte = e.analyte;
             // Recurse to payload
-            copyAnalytesRecursive(dst_refinements, src_refinements, dst_ref.errorunion.to, e.to);
+            copyAnalytesRecursiveOnce(dst_refinements, src_refinements, dst_ref.errorunion.to, e.to, followed);
         },
         .@"struct" => |s| {
             dst_ref.@"struct".analyte = s.analyte;
             // Recurse to each field
             for (dst_ref.@"struct".fields, s.fields) |dst_field, src_field| {
-                copyAnalytesRecursive(dst_refinements, src_refinements, dst_field, src_field);
+                copyAnalytesRecursiveOnce(dst_refinements, src_refinements, dst_field, src_field, followed);
             }
         },
         .@"union" => |u| {
@@ -3816,7 +3823,7 @@ fn copyAnalytesRecursive(dst_refinements: *Refinements, src_refinements: *Refine
             for (dst_ref.@"union".fields, u.fields) |dst_field_opt, src_field_opt| {
                 const dst_field = dst_field_opt orelse continue;
                 const src_field = src_field_opt orelse continue;
-                copyAnalytesRecursive(dst_refinements, src_refinements, dst_field, src_field);
+                copyAnalytesRecursiveOnce(dst_refinements, src_refinements, dst_field, src_field, followed);
             }
         },
         .void, .unimplemented, .noreturn => {},
@@ -3932,7 +3939,7 @@ pub fn splatMerge(
     }
 
     // Track merged GIDs to avoid re-merging the same entity
-    var merged = std.AutoHashMap(Gid, void).init(allocator);
+    var merged: Merged = .init(allocator);
     defer merged.deinit();
 
     // Track branch GIDs that were "consumed" by copying to parent
@@ -4121,7 +4128,7 @@ pub fn splatMerge(
                     if (pcg.contains(gid)) continue;
                 }
                 // If not in merged set, it's orphaned (unreachable from results)
-                if (!merged.contains(gid)) {
+                if (!merged.entities.contains(gid)) {
                     try splatOrphaned(ctx, refinements, branch.refinements, gid, &copied_from_branch, orphan_ctx);
                 }
             }
@@ -4245,7 +4252,7 @@ pub fn splatMergeByGid(
     }
 
     // Merge recursively
-    var merged = std.AutoHashMap(Gid, void).init(allocator);
+    var merged: Merged = .init(allocator);
     defer merged.deinit();
 
     // splatMergeByGid doesn't do orphan detection, so use dummy
@@ -4456,10 +4463,11 @@ fn mergePointerCandidates(
     orig_gid: Gid,
     branches: []const ?State,
     branch_gids: []const ?Gid,
+    merged: *Merged,
     copied_from_branch: *std.AutoHashMap(Gid, void),
     base_len: Gid,
 ) !void {
-    return mergeCandidates(false, allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+    return mergeCandidates(false, allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
 }
 
 /// mergePointerCandidates limited to targets worth carrying out of an early return.
@@ -4470,10 +4478,11 @@ fn mergePreservedCandidates(
     orig_gid: Gid,
     branches: []const ?State,
     branch_gids: []const ?Gid,
+    merged: *Merged,
     copied_from_branch: *std.AutoHashMap(Gid, void),
     base_len: Gid,
 ) !void {
-    return mergeCandidates(true, allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+    return mergeCandidates(true, allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
 }
 
 fn mergeCandidates(
@@ -4483,6 +4492,7 @@ fn mergeCandidates(
     orig_gid: Gid,
     branches: []const ?State,
     branch_gids: []const ?Gid,
+    merged: *Merged,
     copied_from_branch: *std.AutoHashMap(Gid, void),
     base_len: Gid,
 ) !void {
@@ -4501,7 +4511,7 @@ fn mergeCandidates(
             if (candidate.to >= base_len) {
                 // Created inside the branch, so it needs a counterpart here.
                 const shared_len = if (only_preserved) sharedWithReturn(refinements, branch) else base_len;
-                member.to = try Refinement.copyValuePreservingPointerTargets(candidate.to, branch.refinements, refinements, shared_len);
+                member.to = try merged.copy(candidate.to, branch.refinements, refinements, shared_len);
             }
             // Targets that predate the branches can be candidates of several of them.
             try addCandidate(allocator, &members, member);
@@ -4554,6 +4564,39 @@ fn collapseIfAnyBranchDid(refinements: *Refinements, orig_gid: Gid, branches: []
     }
 }
 
+/// What a merge did so far
+const Merged = struct {
+    entities: std.AutoHashMap(Gid, void),
+    /// The entities of the merged table that were copied from a branch. The merge goes on in the copy, where everything
+    /// has another GID than in the branches. It must not be copied again because of that: in a ring, that would never end.
+    copies: std.AutoHashMap(Gid, void),
+    /// What was copied from each branch. Several pointers can lead to the same entity, and have to do that afterwards.
+    /// If each got a copy, a list would grow with every merge.
+    sources: std.AutoHashMap(*const Refinements, std.AutoHashMap(Gid, Gid)),
+
+    fn init(allocator: std.mem.Allocator) Merged {
+        return .{ .entities = .init(allocator), .copies = .init(allocator), .sources = .init(allocator) };
+    }
+
+    fn deinit(self: *Merged) void {
+        var sources = self.sources.valueIterator();
+        while (sources.next()) |copied| copied.deinit();
+        self.sources.deinit();
+        self.entities.deinit();
+        self.copies.deinit();
+    }
+
+    /// Like `Refinement.copyValuePreservingPointerTargets`, but copies an entity only once
+    fn copy(self: *Merged, gid: Gid, noalias branch: *Refinements, noalias refinements: *Refinements, shared_len: Gid) !Gid {
+        const entry = try self.sources.getOrPut(branch);
+        if (!entry.found_existing) entry.value_ptr.* = .init(self.sources.allocator);
+        const first_new: Gid = @intCast(refinements.list.items.len);
+        const copied_gid = try Refinement.copyValuePreservingPointerTargetsMapped(gid, branch, refinements, shared_len, entry.value_ptr);
+        for (first_new..refinements.list.items.len) |new_gid| try self.copies.put(@intCast(new_gid), {});
+        return copied_gid;
+    }
+};
+
 fn mergeRefinementRecursive(
     comptime merge_tag: anytype,
     allocator: std.mem.Allocator,
@@ -4562,13 +4605,13 @@ fn mergeRefinementRecursive(
     orig_gid: Gid,
     branches: []const ?State,
     branch_gids: []?Gid,
-    merged: *std.AutoHashMap(Gid, void),
+    merged: *Merged,
     copied_from_branch: *std.AutoHashMap(Gid, void),
     base_len: Gid,
 ) !void {
     // Skip if we've already merged this entity
-    if (merged.contains(orig_gid)) return;
-    try merged.put(orig_gid, {});
+    if (merged.entities.contains(orig_gid)) return;
+    try merged.entities.put(orig_gid, {});
 
     // Call each analyzer's merge for this node
     inline for (Analyte.analyses) |Analysis| {
@@ -4597,13 +4640,13 @@ fn mergeRefinementRecursive(
                 const branch_ref = branch.refinements.at(gid).*;
                 if (branch_ref != .pointer_union) continue;
                 if (merge_tag != .early_return) {
-                    return mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                    return mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
                 }
                 // Early returns mix real payloads with error-path placeholders, which
                 // are not candidates. Keep what each path really holds; if no path holds
                 // a tracked allocation, keep the first union.
                 if (anyPreservedCandidate(refinements, branches, branch_gids, base_len)) {
-                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
                 }
                 try copied_from_branch.put(gid, {});
                 try Refinement.collectReachableGids(branch_ref, branch.refinements, copied_from_branch);
@@ -4662,7 +4705,7 @@ fn mergeRefinementRecursive(
                     try copied_from_branch.put(target, {});
                     try Refinement.collectReachableGids(source, first_branch.refinements, copied_from_branch);
                     const shared_len = if (merge_tag == .early_return) sharedWithReturn(refinements, first_branch) else base_len;
-                    break :blk try Refinement.copyValuePreservingPointerTargets(target, first_branch.refinements, refinements, shared_len);
+                    break :blk try merged.copy(target, first_branch.refinements, refinements, shared_len);
                 };
                 refinements.at(orig_gid).pointer.info.to = copied_target;
                 return;
@@ -4675,7 +4718,7 @@ fn mergeRefinementRecursive(
             if (merge_tag == .early_return) {
                 // Paths that hand back different allocations are a real selection.
                 if (anyPreservedCandidate(refinements, branches, branch_gids, base_len)) {
-                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
                 }
                 for (branches, branch_gids) |branch_opt, gid_opt| {
                     const branch = branch_opt orelse continue;
@@ -4688,7 +4731,7 @@ fn mergeRefinementRecursive(
                 return;
             }
 
-            try mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+            try mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
         },
         .pointer_union => |p| {
             var changed = false;
@@ -4700,9 +4743,9 @@ fn mergeRefinementRecursive(
             if (changed) {
                 // See the .pointer case for early returns.
                 if (merge_tag == .early_return and anyPreservedCandidate(refinements, branches, branch_gids, base_len)) {
-                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                    return mergePreservedCandidates(allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
                 }
-                return mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, copied_from_branch, base_len);
+                return mergePointerCandidates(allocator, refinements, orig_gid, branches, branch_gids, merged, copied_from_branch, base_len);
             }
 
             // The pointer value is unchanged, but branches may have written through it.
@@ -4752,17 +4795,18 @@ fn mergeRefinementRecursive(
             // If all branches point to a different inner, copy to parent if needed and update.
             // If branches disagree, recurse into the parent's existing child so the
             // disagreement is merged structurally instead of selecting a winner branch.
-            const inner_to_merge = if (all_same and consistent_inner != null and consistent_inner.? != data.to) blk: {
+            const inner_to_merge = if (merged.copies.contains(data.to))
+                data.to
+            else if (all_same and consistent_inner != null and consistent_inner.? != data.to) blk: {
                 const branch_inner = consistent_inner.?;
                 const branch_ref = first_branch.?.refinements;
                 const src_ref = branch_ref.at(branch_inner).*;
                 // Track source entities as copied before copyTo
                 try copied_from_branch.put(branch_inner, {});
                 try Refinement.collectReachableGids(src_ref, branch_ref, copied_from_branch);
-                const copied_gid = if (merge_tag == .early_return)
-                    try Refinement.copyValuePreservingPointerTargets(branch_inner, branch_ref, refinements, sharedWithReturn(refinements, first_branch.?))
-                else
-                    try Refinement.copyTo(src_ref, branch_ref, refinements);
+                // What the value points to stays the same if both tables have it
+                const shared_len = if (merge_tag == .early_return) sharedWithReturn(refinements, first_branch.?) else base_len;
+                const copied_gid = try merged.copy(branch_inner, branch_ref, refinements, shared_len);
                 // Re-fetch the refinement after copyTo (may have reallocated)
                 switch (refinements.at(orig_gid).*) {
                     .optional => |*o| o.to = copied_gid,
@@ -4786,7 +4830,7 @@ fn mergeRefinementRecursive(
                 const src_ref = chosen.refinements.at(chosen.gid).*;
                 try copied_from_branch.put(chosen.gid, {});
                 try Refinement.collectReachableGids(src_ref, chosen.refinements, copied_from_branch);
-                const copied_gid = try Refinement.copyValuePreservingPointerTargets(chosen.gid, chosen.refinements, refinements, chosen.shared_len);
+                const copied_gid = try merged.copy(chosen.gid, chosen.refinements, refinements, chosen.shared_len);
                 switch (refinements.at(orig_gid).*) {
                     .optional => |*o| o.to = copied_gid,
                     .errorunion => |*e| e.to = copied_gid,
@@ -7060,6 +7104,43 @@ test "early_return merge applies an assignment to a slot that already held a uni
     };
     try splatMerge(.early_return, &results, &ctx, &refinements, &branches, null, null, null);
     try expectUnionTargets(&refinements, slot_gid, targets[0..3]);
+}
+
+test "pointers to an entity that a branch made lead to one entity after the merge" {
+    const allocator = std.testing.allocator;
+
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    const old_target = try refinements.appendEntity(.{ .scalar = .{} });
+    const first_slot = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_target } } });
+    const second_slot = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old_target } } });
+
+    var a_refinements = try refinements.clone(allocator);
+    defer a_refinements.deinit();
+    var b_refinements = try refinements.clone(allocator);
+    defer b_refinements.deinit();
+    const new_target = try a_refinements.appendEntity(.{ .scalar = .{} });
+    a_refinements.at(first_slot).pointer.info.to = new_target;
+    a_refinements.at(second_slot).pointer.info.to = new_target;
+
+    var results = [_]Inst{ .{ .refinement = first_slot }, .{ .refinement = second_slot } };
+    var a_results = results;
+    var b_results = results;
+    const branches = [_]State{
+        testState(&ctx, &a_results, &a_refinements),
+        testState(&ctx, &b_results, &b_refinements),
+    };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, null, null);
+
+    const first = pointerCandidates(&refinements, first_slot);
+    const second = pointerCandidates(&refinements, second_slot);
+    try std.testing.expectEqual(@as(usize, 2), first.len);
+    for (first, second) |a, b| try std.testing.expectEqual(a.to, b.to);
 }
 
 test "early_return merge keeps allocations from every path when one holds a union" {

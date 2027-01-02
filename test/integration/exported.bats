@@ -273,3 +273,21 @@ load test_helper
     [[ "$output" =~ "recursion.zig:15:" ]]
     [[ "$output" =~ "2 exported functions: 0 without errors, 2 with an error" ]]
 }
+
+@test "no error if globals refer to each other in a ring" {
+    run compile_library_and_run "$TEST_CASES/exported/accepts_ring.zig"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "2 exported functions: 2 without errors" ]]
+}
+
+@test "no error if memory from C code holds structs of several types" {
+    run compile_library_and_run "$TEST_CASES/exported/accepts_block_of_structs.zig"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1 exported function: 1 without errors" ]]
+}
+
+@test "no error if items move between linked lists" {
+    run compile_library_and_run "$TEST_CASES/exported/accepts_linked_items.zig"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1 exported function: 1 without errors" ]]
+}
