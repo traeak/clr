@@ -279,10 +279,18 @@ like `if (c) destroy(p); if (!c) destroy(p);` is reported too. If a function fre
 its caller isn't told, and a later use or free is missed.
 Entries of a HashMap are left out, because CLR doesn't track which entry a loop is at.
 
-### Memory that a Pointer May Hold
+### Memory that Only a Variable Holds
 
-If a pointer can be one of several values, e.g. an allocation or an empty slice, memory that is never freed isn't reported
-as a leak. So the leak of a `std.ArrayList` without `deinit` is missed.
+If a called function allocated the memory of a variable, like `list.append()` does for a list, CLR only checks at the normal end
+of the function that it is freed. A leak by an early return is missed, because CLR can't tell if the call failed on that path.
+
+A list in an arena that the function got from its caller isn't reported. For memory that the function allocates from it
+directly, an arena leak is still reported, although it is freed with the arena.
+
+If the code ends with `std.process.exit`, memory that isn't freed before is reported as a leak.
+
+`list.toOwnedSlice()` in a function with `defer list.deinit()` or `errdefer list.deinit()`, and freeing a list that is an
+item of another list, are reported as a double free although they are correct.
 
 ### Allocations in Optionals
 

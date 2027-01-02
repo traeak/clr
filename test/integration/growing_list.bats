@@ -54,3 +54,12 @@ CASES=allocator/growing_list
     [[ "$output" =~ "'memory' previously freed in freed_twice.main" ]]
     [[ "$output" =~ "freed_twice.zig:10:12)" ]]
 }
+
+@test "detects a double free of memory that grows with remap or a new allocation" {
+    run compile_and_run "$TEST_CASES/$CASES/own_remap_twice.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "double free in own_remap_twice.main" ]]
+    [[ "$output" =~ "own_remap_twice.zig:24:" ]]
+    [[ "$output" =~ "previously freed in own_remap_twice.main" ]]
+    [[ "$output" =~ "own_remap_twice.zig:23:" ]]
+}

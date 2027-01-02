@@ -873,8 +873,8 @@ pub const MemorySafety = union(enum) {
             }
         }
 
-        for (local_pointers) |gid| {
-            const pointee_gid = refinements.at(gid).pointer.info.to;
+        for (local_pointers) |local| {
+            const pointee_gid = local.to;
 
             // Skip if pointee is reachable from return value (will be marked as returned)
             if (returned_reachable.contains(pointee_gid)) continue;
@@ -884,6 +884,7 @@ pub const MemorySafety = union(enum) {
 
             // Skip if pointee is reachable from globals (stored in global, not a local leak)
             if (global_reachable.contains(pointee_gid)) continue;
+            if (local.in_variable and isFromOuterArena(refinements, pointee_gid, &.{ &arg_reachable, &global_reachable })) continue;
 
             // Check pointee for unfreed allocation
             const pointee = refinements.at(pointee_gid);
@@ -915,9 +916,9 @@ pub const MemorySafety = union(enum) {
     }
 
     /// Whether one of the pointers refers to memory that has to be freed still. `orphaned` reports nothing for others.
-    fn anyCanLeak(refinements: *Refinements, pointers: []const Gid) bool {
-        for (pointers) |gid| {
-            const ms = getMemorySafety(refinements.at(refinements.at(gid).pointer.info.to)) orelse continue; // not tracked
+    fn anyCanLeak(refinements: *Refinements, pointers: []const LocalPointer) bool {
+        for (pointers) |pointer| {
+            const ms = getMemorySafety(refinements.at(pointer.to)) orelse continue; // not tracked
             if (ms != .allocated or ms.allocated.freed != null or ms.allocated.from_caller) continue;
             if (refinements.at(ms.allocated.allocator_gid).allocator.deinit == null) return true;
         }
@@ -1523,12 +1524,9 @@ pub const MemorySafety = union(enum) {
         var checked_pointees = std.AutoHashMap(Gid, void).init(ctx.allocator);
         defer checked_pointees.deinit();
 
-        for (local_pointers) |idx| {
+        for (local_pointers) |local| {
             if (locals_are_stale) break; // checked by ret_safe on every path
-            const refinement = refinements.at(idx);
-
-            // Get the pointee entity via ptr.info.to
-            const pointee_idx = refinement.pointer.info.to;
+            const pointee_idx = local.to;
 
             // Skip if we've already checked this pointee
             if (checked_pointees.contains(pointee_idx)) continue;
@@ -1563,9 +1561,14 @@ pub const MemorySafety = union(enum) {
             // Skip if pointee is global-reachable (unless in main)
             // In main, even global-reachable allocations must be freed before program exit
             if (!in_main and global_reachable.contains(pointee_idx)) continue;
+            if (local.in_variable and isFromOuterArena(refinements, pointee_idx, &.{ &arg_reachable, &global_reachable })) continue;
 
             // splatOrphaned will check allocation state and report leaks
-            try tag.splatOrphaned(ctx, refinements, refinements, idx, null, orphan_ctx);
+            if (refinements.at(local.gid).* == .pointer_union) {
+                try orphanedTarget(ctx, refinements, refinements, pointee_idx, null, orphan_ctx);
+            } else {
+                try tag.splatOrphaned(ctx, refinements, refinements, local.gid, null, orphan_ctx);
+            }
         }
 
         // In main, also check allocations stored directly in global entities
@@ -1579,18 +1582,29 @@ pub const MemorySafety = union(enum) {
         }
     }
 
-    /// The pointers that a function has to check for leaks: its results, and what its arrays of
-    /// pointers hold. If a loop or a branch filled an array, no result has these pointers.
-    fn collectLocalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, max_depth: ?usize) ![]const Gid {
-        var pointers: std.ArrayListUnmanaged(Gid) = .empty;
+    /// A pointer of a function, and what it points to. A pointer union has one of these for each value.
+    const LocalPointer = struct {
+        gid: Gid,
+        to: Gid,
+        /// Only known from the variable that holds it, see `appendVariablePointers`
+        in_variable: bool = false,
+    };
+
+    /// The pointers that a function has to check for leaks: its results, and what its variables hold. If a loop, a branch
+    /// or a called function set a variable, no result has these pointers.
+    fn collectLocalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, max_depth: ?usize) ![]const LocalPointer {
+        var pointers: std.ArrayListUnmanaged(LocalPointer) = .empty;
         errdefer pointers.deinit(allocator);
         for (results) |inst| {
             const gid = inst.refinement orelse continue; // an instruction without a result
             const ref = refinements.at(gid);
             if (ref.* == .optional and !inst.is_remap_result) try appendOptionalPointers(allocator, results, refinements, max_depth, gid, &pointers);
             if (ref.* != .pointer) continue; // allocation state is on the pointee
-            try pointers.append(allocator, gid);
-            if (inst.inst_tag != null and inst.inst_tag.? == .alloc) try appendOptionalPointers(allocator, results, refinements, max_depth, ref.pointer.info.to, &pointers);
+            try pointers.append(allocator, .{ .gid = gid, .to = ref.pointer.info.to });
+            if (inst.inst_tag != null and inst.inst_tag.? == .alloc) {
+                try appendOptionalPointers(allocator, results, refinements, max_depth, ref.pointer.info.to, &pointers);
+                try appendVariablePointers(allocator, results, refinements, max_depth, ref.pointer.info.to, &pointers);
+            }
 
             const array = refinements.at(ref.pointer.info.to);
             if (array.* != .@"struct" or !array.@"struct".hasSeparateElements()) continue;
@@ -1603,11 +1617,46 @@ pub const MemorySafety = union(enum) {
         return pointers.toOwnedSlice(allocator);
     }
 
+    /// The allocations that a variable holds, e.g. the memory of a list. `max_depth` is like for `appendOptionalPointers`:
+    /// after a failed call, the variable has the same state as after one that didn't fail.
+    fn appendVariablePointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, max_depth: ?usize, gid: Gid, pointers: *std.ArrayListUnmanaged(LocalPointer)) !void {
+        const members = switch (refinements.at(gid).*) {
+            .pointer => |*p| (&p.info)[0..1],
+            .pointer_union => |p| p.members,
+            .@"struct" => |s| {
+                if (s.is_array) return; // see appendHeldPointers
+                for (s.fields) |field_gid| try appendVariablePointers(allocator, results, refinements, max_depth, field_gid, pointers);
+                return;
+            },
+            else => return, // holds no pointer, or it isn't known which one
+        };
+        for (members) |member| {
+            if (member.dangling) continue;
+            const ms = getMemorySafety(refinements.at(member.to)) orelse continue; // isn't tracked
+            if (ms != .allocated or ms.allocated.freed != null) continue;
+            if (ms.allocated.root_gid != null) continue; // a part of an allocation, which something else holds
+            if (max_depth) |depth| if (ms.allocated.trace.len() > depth) continue;
+            if (heldByNull(allocator, results, refinements, member.to, null)) continue;
+            try pointers.append(allocator, .{ .gid = gid, .to = member.to, .in_variable = true });
+        }
+    }
+
+    /// Whether an allocation is from an arena that the function got from its caller or a global. Such memory is freed with
+    /// the arena, so a list in it doesn't need a `deinit`.
+    fn isFromOuterArena(refinements: *Refinements, gid: Gid, outer: []const *const std.AutoHashMap(Gid, void)) bool {
+        const ms = getMemorySafety(refinements.at(gid)) orelse return false; // not tracked
+        if (ms != .allocated) return false;
+        const arena_gid = refinements.at(ms.allocated.allocator_gid).allocator.arena_gid orelse return false; // not an arena
+        return for (outer) |reachable| {
+            if (reachable.contains(ms.allocated.allocator_gid) or reachable.contains(arena_gid)) break true;
+        } else false;
+    }
+
     /// The pointers in the optionals of a value. No instruction has them as its result if they were
     /// put into the optional where they were made.
     /// With `max_depth`, allocations that a called function made are left out. A return can be on the path where
     /// that function failed, and then it didn't put them there.
-    fn appendOptionalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, max_depth: ?usize, gid: Gid, pointers: *std.ArrayListUnmanaged(Gid)) !void {
+    fn appendOptionalPointers(allocator: std.mem.Allocator, results: []const Inst, refinements: *Refinements, max_depth: ?usize, gid: Gid, pointers: *std.ArrayListUnmanaged(LocalPointer)) !void {
         switch (refinements.at(gid).*) {
             .optional => |o| {
                 if (tag.splatPayloadAbsent(refinements, gid)) return; // null here
@@ -1618,7 +1667,7 @@ pub const MemorySafety = union(enum) {
                     if (ms != .allocated or ms.allocated.trace.len() > depth) return;
                 }
                 if (heldByNull(allocator, results, refinements, payload.pointer.info.to, null)) return;
-                try pointers.append(allocator, o.to);
+                try pointers.append(allocator, .{ .gid = o.to, .to = payload.pointer.info.to });
             },
             .@"struct" => |s| if (!s.hasSeparateElements()) {
                 for (s.fields) |field_gid| try appendOptionalPointers(allocator, results, refinements, max_depth, field_gid, pointers);
@@ -1692,9 +1741,9 @@ pub const MemorySafety = union(enum) {
     }
 
     /// The pointers in this memory itself, not those in the memory they point to.
-    fn appendHeldPointers(allocator: std.mem.Allocator, refinements: *Refinements, gid: Gid, pointers: *std.ArrayListUnmanaged(Gid)) !void {
+    fn appendHeldPointers(allocator: std.mem.Allocator, refinements: *Refinements, gid: Gid, pointers: *std.ArrayListUnmanaged(LocalPointer)) !void {
         switch (refinements.at(gid).*) {
-            .pointer => try pointers.append(allocator, gid),
+            .pointer => |p| try pointers.append(allocator, .{ .gid = gid, .to = p.info.to }),
             .@"struct" => |s| for (s.fields) |field_gid| try appendHeldPointers(allocator, refinements, field_gid, pointers),
             // An optional can be null on the path that didn't free it, and it isn't known which
             // pointer a pointer union holds. The others aren't in tracked arrays.
@@ -2984,9 +3033,18 @@ pub const MemorySafety = union(enum) {
         // Only check pointers - allocation state is on the pointee
         if (ref.* != .pointer) return;
 
-        // Get the pointee entity via ptr.info.to
-        const pointee_idx = ref.pointer.info.to;
+        return orphanedTarget(ctx, refinements, orphan_refinements, ref.pointer.info.to, copied_from_branch, orphan_ctx);
+    }
 
+    /// Like `orphaned`, for what the pointer points to
+    fn orphanedTarget(
+        ctx: *Context,
+        refinements: *Refinements,
+        orphan_refinements: *Refinements,
+        pointee_idx: Gid,
+        copied_from_branch: ?*const std.AutoHashMap(Gid, void),
+        orphan_ctx: core.OrphanContext,
+    ) !void {
         // For branch_merge: If the pointee was copied to the parent table, the allocation is not truly orphaned.
         // This happens when we store an allocation into a struct field - the field's .to gets
         // updated to point to the allocation, and during merge we copy the allocation (pointee)
@@ -6152,6 +6210,7 @@ pub const MemorySafety = union(enum) {
             } else false;
             for (members) |member| {
                 if (isInternedMember(refinements, member) and (has_allocated or member.empty)) continue;
+                if (has_allocated and isImpossibleMember(refinements, member)) continue;
                 try validateFreePointerMember(refinements, ctx, member, alloc_id, allow_interned_noop);
             }
             const slice_inst: ?usize = switch (slice_src) {
@@ -6260,6 +6319,12 @@ pub const MemorySafety = union(enum) {
     fn isInternedMember(refinements: *Refinements, member: Refinements.Refinement.PointerInfo) bool {
         const ms = getAnalytePtr(refinements.at(member.to)).memory_safety orelse return false;
         return ms == .interned;
+    }
+
+    /// Whether a pointer can't have this value, e.g. the result of a remap that always fails because the slice was empty
+    fn isImpossibleMember(refinements: *Refinements, member: Refinements.Refinement.PointerInfo) bool {
+        const ms = getAnalytePtr(refinements.at(member.to)).memory_safety orelse return false; // not tracked
+        return ms == .error_stub;
     }
 
     fn validateFreePointerMember(

@@ -3568,3 +3568,51 @@ test "a field has the same origin as its struct" {
     const trace = refinements.at(field_gid).scalar.analyte.memory_safety.?.stack.trace;
     try std.testing.expectEqualStrings(Context.traceLeaf(origin).?.function, Context.traceLeaf(trace).?.function);
 }
+
+test "a list that is never freed is found in its variable" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const stack: MemorySafety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 7 } });
+    const allocated: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = allocator_gid, .type_id = 7, .root_gid = null } };
+    var freed = allocated;
+    freed.allocated.freed = .{ .trace = ctx.captureTrace(), .name_at_free = null };
+
+    // Empty, or allocated by a branch or a called function
+    for ([_]MemorySafety{ allocated, freed }, [_]bool{ true, false }) |state, is_leak| {
+        var regions: [2]Gid = undefined;
+        const items_gid = try appendRegionUnion(&refinements, &regions, .{ .{ .interned = ctx.meta }, state });
+        refinements.at(items_gid).pointer_union.analyte.memory_safety = stack;
+        const fields = try std.testing.allocator.dupe(Gid, &.{items_gid});
+        const list_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 100, .analyte = .{ .memory_safety = stack } } });
+        const variable_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = list_gid }, .analyte = .{ .memory_safety = stack } } });
+        const return_gid = try refinements.appendEntity(.void);
+
+        var results: [1]Inst = .{.{ .refinement = variable_gid, .inst_tag = .{ .alloc = .{ .ty = .{ .scalar = .{} } } } }};
+        const result = MemorySafety.onFinish(&results, &ctx, &refinements, return_gid, false);
+        if (is_leak) try std.testing.expectError(error.MemoryLeak, result) else try result;
+    }
+}
+
+test "a value that can't occur doesn't keep the others from being freed" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 7 } });
+    // Like a slice after a remap of an empty one, which only works in theory, or an allocation
+    var regions: [2]Gid = undefined;
+    const slice_gid = try appendRegionUnion(&refinements, &regions, .{ .{ .error_stub = {} }, .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = allocator_gid,
+        .type_id = 7,
+        .root_gid = null,
+    } } });
+    var results: [3]Inst = @splat(.{});
+    results[0].refinement = allocator_gid;
+    results[1].refinement = slice_gid;
+    const state = testState(&ctx, &results, &refinements);
+    _ = try MemorySafety.call(state, 2, .{ .void = {} }, &.{ .{ .inst = 0 }, .{ .inst = 1 } }, "mem.Allocator.free");
+    try std.testing.expect(refinements.at(regions[1]).scalar.analyte.memory_safety.?.allocated.freed != null);
+    try std.testing.expect(refinements.at(regions[0]).scalar.analyte.memory_safety.? == .error_stub);
+}

@@ -4,6 +4,31 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: A free that was ignored because of a value that can't occur
+
+**Date:** 2027-01-01
+
+- A slice can be one of several values, and one of them can be impossible: the result of a `remap` that always fails,
+  because the slice was empty. Freeing such a slice did nothing, so a double free was missed. Impossible values are now
+  skipped if there also is an allocation. (`isImpossibleMember`)
+- Tests: `test/integration/growing_list.bats`, "a value that can't occur doesn't keep the others from being freed"
+
+---
+
+## Fix: Missed leaks of memory that only a variable holds
+
+**Date:** 2027-01-01
+
+- **A `std.ArrayList` without `deinit` wasn't reported.** The check at the end of a function only looked at pointers that
+  are the result of an instruction. What a branch, a loop or a called function put in a variable is only in the variable,
+  often as one of several possible pointers. These are checked now too. (`appendVariablePointers`)
+- After a failed call, the state of the variable is the same as after one that succeeded. So memory that a called function
+  allocated is only checked at the normal end of the function, like that in optionals.
+- Lists in an arena that comes from the caller or a global aren't reported, as they are freed with the arena.
+- Tests: `test/integration/never_freed.bats`, "a list that is never freed is found in its variable"
+
+---
+
 ## Fix: False leak for a list that grows in a branch or loop
 
 **Date:** 2027-01-01
