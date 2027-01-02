@@ -967,6 +967,7 @@ pub fn initWithGlobals(allocator: Allocator, ctx: *@import("Context.zig"), compt
 
     // Recursively create all globals - order doesn't matter due to recursion
     // createGlobalEntity uses global_map to track already-created globals
+    @setEvalBranchQuota(1000 + 2 * global_defs.len);
     inline for (global_defs) |def| {
         _ = createGlobalEntity(&self, def, global_defs, ctx, null);
     }
@@ -987,6 +988,14 @@ fn createGlobalEntity(
     ctx: *@import("Context.zig"),
     comptime field_info: ?tag.GlobalFieldInfo,
 ) Gid {
+    // Every global that this one refers to is looked up in all of them
+    const lookups = switch (def.children) {
+        .indirect => 1,
+        .struct_fields => |fields| fields.len,
+        .scalar, .null, .union_field => 0,
+    };
+    @setEvalBranchQuota(1000 + 2 * (lookups + 1) * (all_globals.len + 1));
+
     // Check if already created (via global_map)
     if (self.global_map.get(def.ip_idx)) |existing_gid| {
         // If we have field_info, we need to apply it even if the global was already created.
@@ -2145,6 +2154,37 @@ test "struct global keeps the types of fields that no pointer refers to" {
     const fields = refinements.at(struct_gid).@"struct".fields;
     try std.testing.expect(refinements.at(fields[0]).* == .scalar);
     try std.testing.expect(refinements.at(fields[1]).* == .pointer);
+}
+
+test "a program can have more globals than a loop at compile time may have runs by default" {
+    var buf: [4096]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = @import("Context.zig").init(std.testing.allocator, &discarding.writer);
+    defer ctx.deinit();
+
+    const count = 1500;
+    const global_defs = comptime blk: {
+        @setEvalBranchQuota(count * 2);
+        var defs: [count]GlobalDef = undefined;
+        for (&defs, 0..) |*def, i| {
+            def.* = .{ .ip_idx = i, .ty = .{ .scalar = .{} }, .loc = .{}, .children = .{ .scalar = {} } };
+        }
+        // The fields are the last globals, so finding them takes longest
+        defs[0] = .{
+            .ip_idx = 0,
+            .ty = .{ .@"struct" = &.{ .type_id = 9, .fields = &.{ .{ .scalar = .{} }, .{ .scalar = .{} } } } },
+            .type_id = 9,
+            .loc = .{},
+            .children = .{ .struct_fields = &.{ count - 2, count - 1 } },
+        };
+        break :blk defs;
+    };
+    var refinements = Refinements.initWithGlobals(std.testing.allocator, &ctx, &global_defs);
+    defer refinements.deinit();
+
+    const struct_gid = refinements.at(refinements.getGlobal(0).?).pointer.info.to;
+    const last_gid = refinements.at(refinements.getGlobal(count - 1).?).pointer.info.to;
+    try std.testing.expectEqual(last_gid, refinements.at(struct_gid).@"struct".fields[1]);
 }
 
 test "a copy of a ring is a ring" {

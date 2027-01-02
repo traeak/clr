@@ -4,6 +4,18 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Programs with many globals couldn't be checked
+
+**Date:** 2027-01-01
+
+- **The analyzer of a program with more than about 1000 globals didn't compile**, with "evaluation exceeded 1000 backwards
+  branches". The globals are created in a loop at compile time, and each one that refers to others looks them up in all of
+  them. Both loops now get a limit that fits the number of globals. (`initWithGlobals`, `createGlobalEntity`)
+- Tests: `test/integration/many_globals.bats`, "a program can have more globals than a loop at compile time may have runs
+  by default"
+
+---
+
 ## Fix: False double free after `toOwnedSlice` and `clearAndFree`
 
 **Date:** 2027-01-01
