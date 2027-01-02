@@ -2764,6 +2764,13 @@ pub const ElementIndex = union(enum) {
     }
 };
 
+/// Which of the values of a slice an element can come from: not from an empty one, unless all of them are.
+fn firstWithElements(members: []const Refinement.PointerInfo) usize {
+    return for (members, 0..) |member, i| {
+        if (!member.empty) break i;
+    } else 0;
+}
+
 /// Entity operation: TRANSFER (from region's uniform element)
 /// ArrayElemVal extracts a value from an array/region at a given index.
 /// With uniform regions, all indices share the same element entity.
@@ -2824,7 +2831,7 @@ pub const ArrayElemVal = struct {
         const array_gid: ?Gid = switch (base_refinement) {
             .@"struct" => |s| if (s.is_array) effective_base_ref else null,
             .pointer => |p| if (base_refinement.getMultiplicity() == .region) null else pointedToArray(state.refinements, p.info),
-            .pointer_union => |p| if (p.members.len == 0) null else pointedToArray(state.refinements, p.members[0]),
+            .pointer_union => |p| if (p.members.len == 0) null else pointedToArray(state.refinements, p.members[firstWithElements(p.members)]),
             else => null,
         };
         if (array_gid) |gid| {
@@ -2837,7 +2844,8 @@ pub const ArrayElemVal = struct {
                 for (fields[1..]) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
             }
             // The base can be one of several arrays
-            if (base_refinement == .pointer_union) for (base_refinement.pointer_union.members[1..]) |member| {
+            if (base_refinement == .pointer_union) for (base_refinement.pointer_union.members) |member| {
+                if (member.empty or member.to == gid) continue; // has no elements, or is used already
                 const member_gid = pointedToArray(state.refinements, member) orelse {
                     // All elements of this memory are the entity itself
                     absorbValue(state.refinements, new_gid, member.to);
@@ -2866,8 +2874,15 @@ pub const ArrayElemVal = struct {
             .pointer_union => |p| {
                 if (!base_refinement.hasRegionAccess(state.refinements)) @panic("ArrayElemVal: expected pointer union to regions");
                 if (p.members.len == 0) @panic("ArrayElemVal: empty pointer union");
-                const new_gid = try state.refinements.valueCopy(p.members[0].to);
+                const first = firstWithElements(p.members);
+                const new_gid = try state.refinements.valueCopy(p.members[first].to);
                 state.refinements.at(new_gid).setMultiplicity(.single);
+                for (p.members[first + 1 ..]) |member| {
+                    if (member.empty) continue; // has no elements
+                    if (pointedToArray(state.refinements, member)) |gid| {
+                        for (state.refinements.at(gid).@"struct".fields) |field_gid| absorbValue(state.refinements, new_gid, field_gid);
+                    } else absorbValue(state.refinements, new_gid, member.to);
+                }
                 state.results[index].refinement = new_gid;
             },
             else => {
@@ -3441,6 +3456,13 @@ pub fn splatAfterApply(state: State, index: usize, any_tag: AnyTag) !void {
 fn splatMergedPaths(comptime merge_tag: anytype, results: []const Inst, refinements: *Refinements, branches: []const ?State, base_len: Gid) void {
     inline for (Analyte.analyses) |Analysis| {
         if (@hasDecl(Analysis, "merged_paths")) Analysis.merged_paths(merge_tag, results, refinements, branches, base_len);
+    }
+}
+
+/// Called before another run of a loop that uses every element of a slice once. `before` is the state before the loop.
+pub fn splatNextElement(before: *Refinements, refinements: *Refinements, slice_gid: Gid) !void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "next_element")) try Analysis.next_element(before, refinements, slice_gid);
     }
 }
 

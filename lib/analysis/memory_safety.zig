@@ -4178,6 +4178,62 @@ pub const MemorySafety = union(enum) {
     // These set memory_safety on refinements created by typeToRefinement
     // =========================================================================
 
+    /// The elements of a slice share one state if CLR can't tell them apart. A loop that uses each of them once frees
+    /// the memory of another one in every run, so what belongs to an element is allocated again when the next run
+    /// starts. It stays freed after the last run. Memory that the elements don't lead to isn't changed.
+    pub fn next_element(before: *Refinements, refinements: *Refinements, slice_gid: Gid) !void {
+        const allocator = refinements.list.allocator;
+        var elements: std.ArrayListUnmanaged(Gid) = .empty; // and the parts of them
+        defer elements.deinit(allocator);
+        for (pointerInfos(before, slice_gid)) |info| {
+            const target = before.at(info.to).*;
+            if (target == .@"struct" and target.@"struct".is_array) return; // an array whose elements have their own state
+            if (isFreedSince(before, refinements, info.to)) return; // the slice itself, so there is no other element
+            try appendSpatial(before, info.to, &elements, allocator);
+        }
+
+        var freed: std.ArrayListUnmanaged(Gid) = .empty;
+        defer freed.deinit(allocator);
+        var visited = std.AutoHashMap(Gid, void).init(allocator);
+        defer visited.deinit();
+        var open: std.ArrayListUnmanaged(Gid) = .empty;
+        defer open.deinit(allocator);
+        try open.appendSlice(allocator, elements.items);
+        while (open.pop()) |gid| {
+            if ((try visited.getOrPut(gid)).found_existing) continue;
+            for (pointerInfos(before, gid)) |info| {
+                const first = open.items.len;
+                try appendSpatial(before, info.to, &open, allocator);
+                if (isFreedSince(before, refinements, info.to)) try freed.appendSlice(allocator, open.items[first..]);
+            }
+        }
+        if (freed.items.len == 0) return;
+        for ([_][]const Gid{ elements.items, freed.items }) |gids| {
+            for (gids) |gid| try refinements.restoreEntity(before, gid);
+        }
+    }
+
+    fn isFreedSince(before: *Refinements, refinements: *Refinements, gid: Gid) bool {
+        const old = getMemorySafety(before.at(gid)) orelse return false; // isn't tracked
+        const new = getMemorySafety(refinements.at(gid)) orelse return false; // isn't tracked
+        return old == .allocated and old.allocated.freed == null and new == .allocated and new.allocated.freed != null;
+    }
+
+    /// Add a value and everything in it, but not what it points to.
+    fn appendSpatial(refinements: *Refinements, gid: Gid, list: *std.ArrayListUnmanaged(Gid), allocator: std.mem.Allocator) !void {
+        try list.append(allocator, gid);
+        switch (refinements.at(gid).*) {
+            .@"struct" => |s| for (s.fields) |field| try appendSpatial(refinements, field, list, allocator),
+            .@"union" => |u| for (u.fields) |field| {
+                try appendSpatial(refinements, field orelse continue, list, allocator); // isn't active
+            },
+            .optional => |o| try appendSpatial(refinements, o.to, list, allocator),
+            .errorunion => |e| try appendSpatial(refinements, e.to, list, allocator),
+            // A hash map manages its entries itself
+            .scalar, .pointer, .pointer_union, .hashmap, .allocator, .fnptr, .recursive, .void, .noreturn, .unimplemented => {},
+        }
+    }
+
     /// If the memory of a slice was freed and its length is then set to 0, like `ArrayList.clearAndFree` does, it
     /// doesn't hold the memory anymore. It becomes an empty constant slice, which can be freed again and grown.
     fn releaseEmptiedSlice(state: State, ptr: usize, src: tag.Src) !void {

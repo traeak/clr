@@ -3643,3 +3643,66 @@ test "a slice doesn't hold freed memory anymore after its length is set to 0" {
         try std.testing.expect((refinements.at(region_gid).scalar.analyte.memory_safety.?.allocated.freed != null) == (memory.allocated.freed != null));
     }
 }
+
+test "the next run of a loop over a slice uses another element" {
+    var ctx, var before = initTest();
+    defer ctx.deinit();
+    defer before.deinit();
+    const allocator_gid = try before.appendEntity(.{ .allocator = .{ .type_id = 7 } });
+    const live: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = allocator_gid, .type_id = 7, .root_gid = null } };
+    var freed = live;
+    freed.allocated.freed = .{ .trace = ctx.captureTrace(), .name_at_free = null };
+
+    // A slice of pointers, and memory that isn't in it
+    const item_gid = try before.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = live } } });
+    const other_gid = try before.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = live } } });
+    const element_gid = try before.appendEntity(.{ .pointer = .{ .info = .{ .to = item_gid, .multiplicity = .region }, .analyte = .{ .memory_safety = live } } });
+    const slice_gid = try before.appendEntity(.{ .pointer = .{ .info = .{ .to = element_gid } } });
+
+    var after = try before.clone(std.testing.allocator);
+    defer after.deinit();
+    after.at(item_gid).scalar.analyte.memory_safety = freed;
+    after.at(other_gid).scalar.analyte.memory_safety = freed;
+    try MemorySafety.next_element(&before, &after, slice_gid);
+    try std.testing.expect(after.at(item_gid).scalar.analyte.memory_safety.?.allocated.freed == null);
+    try std.testing.expect(after.at(other_gid).scalar.analyte.memory_safety.?.allocated.freed != null);
+
+    // If the loop freed the slice itself, there is no other element
+    after.at(item_gid).scalar.analyte.memory_safety = freed;
+    after.at(element_gid).pointer.analyte.memory_safety = freed;
+    try MemorySafety.next_element(&before, &after, slice_gid);
+    try std.testing.expect(after.at(item_gid).scalar.analyte.memory_safety.?.allocated.freed != null);
+}
+
+test "an element of a slice that can be empty comes from the other slices it can be" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 7 } });
+    const interned: MemorySafety = .{ .interned = ctx.meta };
+    const live: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = allocator_gid, .type_id = 7, .root_gid = null } };
+
+    // An empty constant, and two allocations that hold pointers to different memory
+    var items: [3]Gid = undefined;
+    var slices: [3]Refinements.Refinement.PointerInfo = undefined;
+    for (&items, &slices, [_]MemorySafety{ interned, live, live }, 0..) |*item, *slice, memory, i| {
+        item.* = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = memory, .undefined_safety = .{ .defined = {} } } } });
+        const element_gid = try refinements.appendEntity(.{ .pointer = .{
+            .info = .{ .to = item.*, .multiplicity = .region },
+            .analyte = .{ .memory_safety = memory, .undefined_safety = .{ .defined = {} } },
+        } });
+        slice.* = .{ .to = element_gid, .multiplicity = .region, .empty = i == 0 };
+    }
+    const members = try std.testing.allocator.dupe(Refinements.Refinement.PointerInfo, &slices);
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = try refinements.appendEntity(.{ .pointer_union = .{
+        .members = members,
+        .analyte = .{ .memory_safety = live, .undefined_safety = .{ .defined = {} } },
+    } });
+    const state = testState(&ctx, &results, &refinements);
+    try Inst.apply(state, 1, .{ .slice_elem_val = .{ .base = .{ .inst = 0 } } });
+    const value = refinements.at(results[1].refinement.?).pointer_union.members;
+    try std.testing.expectEqual(2, value.len);
+    try std.testing.expectEqual(items[1], value[0].to);
+    try std.testing.expectEqual(items[2], value[1].to);
+}

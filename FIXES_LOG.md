@@ -4,6 +4,22 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Freeing the items of a list was reported as a double free
+
+**Date:** 2027-01-01
+
+- **A loop that frees what each item of a list owns was reported as a double free**, e.g. `for (lists.items) |*list|
+  list.deinit(gpa);`. CLR can't tell the items apart, so the second run freed the same memory again. What belongs to an item
+  now counts as allocated again when another run of a `for` over a slice starts, because that run uses another item. It is
+  freed after the loop. Memory that the items don't lead to isn't changed. (`slice_cond_br`, `next_element`)
+- **An element of a slice was taken from the first value that the slice can have.** For a list that started empty, that was the
+  constant `&.{}`, so freeing an item was reported as a free of constant memory, and errors with the other values were
+  missed. An element can now come from every value of the slice that isn't empty. (`ArrayElemVal`)
+- Tests: `test/integration/nested_lists.bats`, "the next run of a loop over a slice uses another element", "an element of a
+  slice that can be empty comes from the other slices it can be"
+
+---
+
 ## Fix: Programs with many globals couldn't be checked
 
 **Date:** 2027-01-01

@@ -1522,24 +1522,7 @@ pub fn clone(self: *Refinements, allocator: Allocator) !Refinements {
     var new = Refinements.init(allocator);
     try new.list.appendSlice(self.list.items);
     // Entities that own memory get their own copy of it
-    for (new.list.items) |*item| {
-        switch (item.*) {
-            inline .@"struct", .@"union" => |*data| {
-                data.gid = INVALID_GID;
-                data.fields = try allocator.dupe(@TypeOf(data.fields[0]), data.fields);
-            },
-            .fnptr => |*data| data.choices = try allocator.dupe(@import("lib.zig").FnInterpreter, data.choices),
-            .hashmap => |*data| data.entries = try allocator.dupe(Refinement.HashMapRef.Entry, data.entries),
-            .pointer_union => |*data| data.members = try allocator.dupe(Refinement.PointerInfo, data.members),
-            .scalar, .pointer, .optional, .errorunion, .recursive, .allocator, .noreturn, .void, .unimplemented => {},
-        }
-        switch (item.*) {
-            .noreturn, .void, .unimplemented => {}, // have no analyte
-            inline else => |*data| if (data.analyte.ownsMemory()) {
-                data.analyte = try data.analyte.copy(allocator);
-            },
-        }
-    }
+    for (new.list.items) |*item| item.* = try ownedCopy(item.*, allocator);
     // GIDs are stable, so the entries stay the same
     new.global_map.deinit();
     new.global_map = try self.global_map.cloneWithAllocator(allocator);
@@ -1550,6 +1533,36 @@ pub fn clone(self: *Refinements, allocator: Allocator) !Refinements {
     new.ended_block = self.ended_block;
     try new.counted_runs.appendSlice(allocator, self.counted_runs.items);
     return new;
+}
+
+/// A copy of an entity for a clone of its table. Everything keeps its GID there.
+fn ownedCopy(entity: Refinement, allocator: Allocator) !Refinement {
+    var item = entity;
+    switch (item) {
+        inline .@"struct", .@"union" => |*data| {
+            data.gid = INVALID_GID;
+            data.fields = try allocator.dupe(@TypeOf(data.fields[0]), data.fields);
+        },
+        .fnptr => |*data| data.choices = try allocator.dupe(@import("lib.zig").FnInterpreter, data.choices),
+        .hashmap => |*data| data.entries = try allocator.dupe(Refinement.HashMapRef.Entry, data.entries),
+        .pointer_union => |*data| data.members = try allocator.dupe(Refinement.PointerInfo, data.members),
+        .scalar, .pointer, .optional, .errorunion, .recursive, .allocator, .noreturn, .void, .unimplemented => {},
+    }
+    switch (item) {
+        .noreturn, .void, .unimplemented => {}, // have no analyte
+        inline else => |*data| if (data.analyte.ownsMemory()) {
+            data.analyte = try data.analyte.copy(allocator);
+        },
+    }
+    return item;
+}
+
+/// Give an entity the state that it had in `earlier`, which this table was cloned from.
+pub fn restoreEntity(self: *Refinements, earlier: *const Refinements, gid: Gid) !void {
+    const allocator = self.list.allocator;
+    const old = try ownedCopy(earlier.list.items[gid], allocator);
+    freeEntity(allocator, self.list.items[gid]);
+    self.list.items[gid] = old;
 }
 
 /// Free resources owned by a single Refinement value.

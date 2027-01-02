@@ -289,7 +289,10 @@ directly, an arena leak is still reported, although it is freed with the arena.
 
 If the code ends with `std.process.exit`, memory that isn't freed before is reported as a leak.
 
-Freeing the lists that are items of another list is reported as a double free although it is correct.
+Freeing what the items of a list own is reported as a double free although it is correct, if the loop isn't a `for` over
+the slice: `while (list.pop()) |item|` and `for (0..list.items.len) |i|`. The same goes for an item that is freed because
+it couldn't be added, like in `list.append(gpa, item) catch { gpa.free(item); return; }`: CLR doesn't follow the error path
+of the `try` in `append`, so it takes the item for added.
 
 Freeing memory twice is fine if the slice is empty the second time. CLR knows this if the code sets the `len` of a slice to 0 after
 freeing it, like `list.clearAndFree()` does. It doesn't if the length is kept in another variable, like in `ptr[0..n]`.

@@ -664,8 +664,23 @@ pub fn slice_cond_br(
     comptime true_fn: fn (State) anyerror!void,
     comptime false_fn: fn (State) anyerror!void,
 ) !void {
-    const runs = if (state.refinements.isCounted(loop_index)) runsOver(state, slice).? else 0; // isn't used then
-    return counted_cond_br(state, index, loop_index, block_index, runs, true_fn, false_fn);
+    if (state.refinements.isCounted(loop_index)) {
+        return counted_cond_br(state, index, loop_index, block_index, runsOver(state, slice).?, true_fn, false_fn);
+    }
+    const Run = struct {
+        /// All elements share a state, but every run uses another one
+        fn start(run_state: State) anyerror!void {
+            const frames = run_state.ctx.loop_stack.items;
+            var i = frames.len;
+            const before = while (i > 0) {
+                i -= 1;
+                if (frames[i].block_idx == loop_index - 1) break frames[i].pre_loop_refinements.?; // runLoop sets both
+            } else unreachable; // this is a condition of the loop
+            try tag.splatNextElement(before, run_state.refinements, run_state.results[slice].refinement.?);
+            return true_fn(run_state);
+        }
+    };
+    return counted_cond_br(state, index, loop_index, block_index, 0, Run.start, false_fn); // the runs aren't used
 }
 
 /// The `cond_br` that decides whether a counted loop does another run. Unlike for other conditions,
