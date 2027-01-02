@@ -289,8 +289,11 @@ directly, an arena leak is still reported, although it is freed with the arena.
 
 If the code ends with `std.process.exit`, memory that isn't freed before is reported as a leak.
 
-`list.toOwnedSlice()` in a function with `defer list.deinit()` or `errdefer list.deinit()`, and freeing a list that is an
-item of another list, are reported as a double free although they are correct.
+Freeing the lists that are items of another list is reported as a double free although it is correct.
+
+Freeing memory twice is fine if the slice is empty the second time. CLR knows this if the code sets the `len` of a slice to 0 after
+freeing it, like `list.clearAndFree()` does. It doesn't if the length is kept in another variable, like in `ptr[0..n]`.
+A use of the old memory through the `ptr` of such an emptied slice is missed.
 
 ### Allocations in Optionals
 

@@ -4,6 +4,20 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: False double free after `toOwnedSlice` and `clearAndFree`
+
+**Date:** 2027-01-01
+
+- **`ArrayList.clearAndFree` frees the memory and sets the length to 0, but keeps the pointer.** `toOwnedSlice` uses it. A
+  `deinit` afterwards frees an empty slice, which was reported as a double free, and using the list again as a use after
+  free. If the memory of a slice was freed and its length is then set to 0, the slice is now taken for an empty one.
+  (`releaseEmptiedSlice`)
+- Other pointers to the memory are still reported, and so are errors that the false report hid before, like a leak of
+  the owned slice.
+- Tests: `test/integration/emptied_list.bats`, "a slice doesn't hold freed memory anymore after its length is set to 0"
+
+---
+
 ## Fix: A free that was ignored because of a value that can't occur
 
 **Date:** 2027-01-01

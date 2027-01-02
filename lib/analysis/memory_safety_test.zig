@@ -3616,3 +3616,30 @@ test "a value that can't occur doesn't keep the others from being freed" {
     try std.testing.expect(refinements.at(regions[1]).scalar.analyte.memory_safety.?.allocated.freed != null);
     try std.testing.expect(refinements.at(regions[0]).scalar.analyte.memory_safety.? == .error_stub);
 }
+
+test "a slice doesn't hold freed memory anymore after its length is set to 0" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const stack: MemorySafety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 7 } });
+    const live: MemorySafety = .{ .allocated = .{ .trace = ctx.captureTrace(), .allocator_gid = allocator_gid, .type_id = 7, .root_gid = null } };
+    var freed = live;
+    freed.allocated.freed = .{ .trace = ctx.captureTrace(), .name_at_free = null };
+    const scalar: tag.Type = .{ .scalar = .{} };
+
+    for ([_]MemorySafety{ freed, freed, live }, [_]i64{ 0, 2, 0 }, [_]bool{ true, false, false }) |memory, length, is_released| {
+        const region_gid = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = memory } } });
+        const slice_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = region_gid }, .analyte = .{ .memory_safety = stack } } });
+        var results: [3]Inst = @splat(.{});
+        results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = slice_gid }, .analyte = .{ .memory_safety = stack } } });
+        const state = testState(&ctx, &results, &refinements);
+        try Inst.apply(state, 1, .{ .ptr_slice_len_ptr = .{ .src = .{ .inst = 0 }, .ty = .{ .pointer = .{ .to = &scalar } } } });
+        try Inst.apply(state, 2, .{ .store = .{ .ptr = .{ .inst = 1 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = scalar, .value = length } } } });
+        const info = refinements.at(slice_gid).pointer.info;
+        try std.testing.expectEqual(is_released, info.empty);
+        try std.testing.expectEqual(is_released, info.to != region_gid);
+        // Other pointers to the memory still find out that it was freed
+        try std.testing.expect((refinements.at(region_gid).scalar.analyte.memory_safety.?.allocated.freed != null) == (memory.allocated.freed != null));
+    }
+}

@@ -134,6 +134,7 @@ pub const MemorySafety = union(enum) {
             .inst => |idx| idx,
             .interned, .fnptr => return, // globals/constants - no memory safety tracking
         };
+        try releaseEmptiedSlice(state, ptr, params.src);
 
         const src = switch (params.src) {
             .inst => |idx| idx,
@@ -4176,6 +4177,52 @@ pub const MemorySafety = union(enum) {
     // typeToRefinement initialization handlers
     // These set memory_safety on refinements created by typeToRefinement
     // =========================================================================
+
+    /// If the memory of a slice was freed and its length is then set to 0, like `ArrayList.clearAndFree` does, it
+    /// doesn't hold the memory anymore. It becomes an empty constant slice, which can be freed again and grown.
+    fn releaseEmptiedSlice(state: State, ptr: usize, src: tag.Src) !void {
+        const refinements = state.refinements;
+        const length = switch (src) {
+            .inst => |inst| tag.splatKnownValue(refinements, state.results[inst].refinement orelse return), // has no value
+            .interned => |interned| interned.value,
+            .fnptr => null,
+        };
+        if (length != 0) return; // or it isn't known
+
+        const ptr_tag = state.results[ptr].inst_tag orelse return; // not made by an instruction that is tracked
+        if (ptr_tag != .ptr_slice_len_ptr or ptr_tag.ptr_slice_len_ptr.src != .inst) return; // another variable
+        const pointer = refinements.at(state.results[ptr_tag.ptr_slice_len_ptr.src.inst].refinement.?);
+        if (pointer.* != .pointer) return; // it isn't known which slice is emptied
+        const slice_gid = pointer.pointer.info.to;
+
+        var freed_gid: ?Gid = null;
+        for (pointerInfos(refinements, slice_gid)) |info| {
+            const ms = getMemorySafety(refinements.at(info.to)) orelse return; // not tracked
+            switch (ms) {
+                .allocated => |allocation| {
+                    if (allocation.freed == null) return; // still has to be freed
+                    freed_gid = info.to;
+                },
+                .interned, .error_stub => {}, // wasn't allocated on some path
+                .stack, .placeholder => return,
+            }
+        }
+        const old_gid = freed_gid orelse return; // nothing was freed
+
+        // The elements keep their other states
+        const empty_gid = try refinements.valueCopy(old_gid);
+        paintSpatialMemory(refinements, empty_gid, .{ .interned = state.ctx.meta });
+        const slot = refinements.at(slice_gid);
+        const analyte = switch (slot.*) {
+            .pointer => |p| p.analyte,
+            .pointer_union => |p| blk: {
+                refinements.list.allocator.free(p.members);
+                break :blk p.analyte;
+            },
+            else => unreachable, // pointerInfos had none
+        };
+        slot.* = .{ .pointer = .{ .gid = slice_gid, .analyte = analyte, .info = .{ .to = empty_gid, .empty = true } } };
+    }
 
     /// Set memory_safety on a refinement and its spatial children.
     /// Does NOT traverse pointer.to - pointees are separate memory locations.
