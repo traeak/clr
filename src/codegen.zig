@@ -708,7 +708,6 @@ const FillingLoops = struct {
             i = 0;
         }
         for (self.loops.items) |*counted| {
-            args.clearRetainingCapacity();
             if (!self.fillsArrays(counted.*)) unreachable; // checked above
             counted.args = self.argNumbers();
         }
@@ -774,8 +773,11 @@ const FillingLoops = struct {
         return if (@intFromEnum(info.data[last].br.block_inst) + 1 == counted.loop) last else null;
     }
 
+    /// Afterwards, `args` are the arguments that have to point to a whole variable.
     fn fillsArrays(self: *const FillingLoops, counted: counted_loops.CountedLoop) bool {
         const info = self.info;
+        self.args.clearRetainingCapacity();
+        var can_fail = false;
         const body = extractBlockBody(counted.loop, info.data, info.extra) orelse return false;
         if (skipsCode(info, body, &.{}) or isSkipped(info, info.extra[info.extra[0] + 1 ..][0..info.extra[info.extra[0]]], counted.loop, &.{})) return false;
         const inside: NullChecks = .init(info, body);
@@ -799,10 +801,30 @@ const FillingLoops = struct {
                 .memset, .memset_safe, .memcpy, .memmove, .assembly, .legalize_vec_store_elem => return false,
                 .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release, .atomic_store_seq_cst => return false,
                 .atomic_rmw, .cmpxchg_weak, .cmpxchg_strong => return false,
-                .@"try", .try_cold, .try_ptr, .try_ptr_cold => return false, // their bodies aren't in `all`
+                // Nothing in this function uses its variables after it returned an error
+                .@"try", .try_cold => if (self.returnsError(datum)) {
+                    can_fail = true;
+                } else return false,
+                .try_ptr, .try_ptr_cold => return false, // not looked into
                 else => {}, // writes no array
             }
         }
+        // The caller can go on with an array that is only partly set
+        return !can_fail or self.args.count() == 0;
+    }
+
+    /// Whether the function returns if this `try` gets an error. In an inline function, it jumps instead.
+    fn returnsError(self: *const FillingLoops, datum: Data) bool {
+        const info = self.info;
+        const start = datum.pl_op.payload;
+        const body = info.extra[start + 1 ..][0..info.extra[start]];
+        const inside: NullChecks = .init(info, body);
+        var it = inside.all.keyIterator();
+        while (it.next()) |idx| switch (info.tags[idx.*]) {
+            .br => if (!inside.all.contains(@intFromEnum(info.data[idx.*].br.block_inst))) return false,
+            .repeat, .switch_dispatch, .@"try", .try_cold, .try_ptr, .try_ptr_cold => return false, // not looked into
+            else => {}, // stays in the body, or ends the function
+        };
         return true;
     }
 
@@ -984,12 +1006,40 @@ const FillingLoops = struct {
     /// Whether a function can't write a part of an array through this argument.
     fn isKept(self: *const FillingLoops, arg: Ref) bool {
         const info = self.info;
-        const ty = if (arg.toInterned()) |value| info.ip.typeOf(value) else operandType(info, @intFromEnum(arg.toIndex().?)) orelse return false; // not known
+        const ty = valueType(info, arg) orelse return false; // not known
         if (isPlain(info, ty)) return true;
         const key = info.ip.indexToKey(ty);
         if (key != .ptr_type) return false; // can hold a pointer
         if (key.ptr_type.flags.is_const) return elementContent(info.ip, key.ptr_type.child, 0) != .pointers;
-        return key.ptr_type.flags.size == .one and isPlain(info, key.ptr_type.child) and self.isWhole(arg);
+        return key.ptr_type.flags.size == .one and hasOnlyPlainFields(info, key.ptr_type.child, 0) and self.isWhole(arg);
+    }
+
+    fn valueType(info: *const FnInfo, value: Ref) ?InternPool.Index {
+        if (value.toInterned()) |constant| return info.ip.typeOf(constant);
+        const inst: u32 = @intFromEnum(value.toIndex().?); // no constant
+        return switch (info.tags[inst]) {
+            // Has the type of its operands
+            .div_trunc, .div_floor, .div_ceil, .div_exact, .rem, .mod => valueType(info, info.data[inst].bin_op.lhs),
+            else => operandType(info, inst),
+        };
+    }
+
+    /// Whether this is a number, or a struct of numbers and pointers to constants without pointers in them. No
+    /// array can be written through a pointer to it.
+    fn hasOnlyPlainFields(info: *const FnInfo, ty: InternPool.Index, depth: u8) bool {
+        if (depth > 8) return false; // nested too deeply
+        if (ty == .slice_const_u8_type or ty == .slice_const_u8_sentinel_0_type or isPlain(info, ty)) return true;
+        return switch (info.ip.indexToKey(ty)) {
+            .ptr_type => |ptr| depth > 0 and ptr.flags.is_const and elementContent(info.ip, ptr.child, 0) == .plain,
+            .struct_type => blk: {
+                if (elementContent(info.ip, ty, 0) == .unsupported) break :blk false;
+                for (info.ip.loadStructType(ty).field_types.get(info.ip)) |field| {
+                    if (!hasOnlyPlainFields(info, field, depth + 1)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false, // can hold an array
+        };
     }
 
     fn isPlain(info: *const FnInfo, ty: InternPool.Index) bool {

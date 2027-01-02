@@ -98,6 +98,32 @@ test "a for loop over an array is counted" {
     try std.testing.expectEqual(null, result.counters.get(14));
 }
 
+test "a loop in a case of a switch is counted" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const program: ForLoop = .{};
+    const tags = program.tags ++ [_]Tag{ .switch_br, .unreach };
+    const data = program.data ++ [_]Data{
+        .{ .pl_op = .{ .operand = .none, .payload = 28 } }, // 15
+        .{ .no_op = {} }, // 16
+    };
+    const other_case = [_]u32{ 1, 0, 1, @intFromEnum(one), 16 };
+    var extra = program.extra ++ [_]u32{
+        4, 0, 1, 15, 14, // main body
+        10, 1, 0, 0, // 15: ten cases, so two words of branch hints
+    } ++ @as([9 * other_case.len]u32, undefined) ++ [_]u32{
+        1, 1, 1, @intFromEnum(one), @intFromEnum(zero), @intFromEnum(three), 2, // a value and a range
+        16, // else
+    };
+    extra[0] = 23;
+    for (0..9) |i| @memcpy(extra[32 + i * other_case.len ..][0..other_case.len], &other_case);
+    const result = counted_loops.find(arena.allocator(), Constants{}, &tags, &data, &extra);
+    try std.testing.expectEqual(1, result.loops.items.len);
+    try std.testing.expectEqual(3, result.loops.items[0].loop);
+    try std.testing.expectEqual(counted_loops.Counter{ .run_of = 3 }, result.counters.get(4).?);
+    try std.testing.expectEqual(null, result.counters.get(14));
+}
+
 test "a loop is counted by the length of a slice that is taken before it" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -4,6 +4,20 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: More loops that fill an array are recognized
+
+**Date:** 2027-01-01
+
+- **A loop can use `try`.** Only if an error returns from the function and the array is its own variable, because a
+  caller can go on with an array that is partly set.
+- A loop can call a method of a struct that only holds numbers and pointers to constants, like a reader of bytes.
+- A loop can pass the result of a division to a function. Codegen didn't know the type of such a value.
+- **Loops in a `switch` are looked at like those in an `if`** (`bodiesOf` in `counted_loops.zig`). This also applies
+  to short loops that are run exactly. A `switch` with a labeled `continue` is still left out.
+- Tests: `test/integration/filled_arrays.bats`
+
+---
+
 ## Fix: Values that refer to each other
 
 **Date:** 2027-01-01

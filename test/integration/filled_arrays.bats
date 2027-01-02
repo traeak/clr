@@ -329,3 +329,72 @@ load test_helper
     [[ "$output" =~ "row_slice_argument.zig:7:" ]]
     [[ "$output" =~ "row_slice_argument.zig:5:4)" ]]
 }
+
+@test "no error after a loop that fills an array with clamped quotients" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/fill_clamped.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error after a loop that fills a local array with values from try" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/fill_with_try.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects use of undefined memory after a function that fails while it fills an array" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/try_argument.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in try_argument.main" ]]
+    [[ "$output" =~ "try_argument.zig:11:" ]]
+    [[ "$output" =~ "try_argument.zig:9:4)" ]]
+}
+
+@test "detects use of undefined memory after an inline function that fails while it fills an array" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/try_inline.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in try_inline.main" ]]
+    [[ "$output" =~ "try_inline.zig:11:" ]]
+    [[ "$output" =~ "try_inline.zig:9:4)" ]]
+}
+
+@test "detects use of undefined memory of a struct after a loop that calls a method that fills a part of it" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/struct_with_array_argument.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in struct_with_array_argument.main" ]]
+    [[ "$output" =~ "struct_with_array_argument.zig:15:" ]]
+    [[ "$output" =~ "struct_with_array_argument.zig:11:4)" ]]
+}
+
+@test "no error after a loop in a switch that fills an array" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/fill_in_switch.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects use of undefined memory after a loop with a switch that skips some elements" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/switch_skips.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in switch_skips.fill" ]]
+    [[ "$output" =~ "switch_skips.zig:10:" ]]
+    [[ "$output" =~ "switch_skips.zig:2:4)" ]]
+}
+
+@test "detects use of undefined memory after a loop in a switch that fills a part of an array" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/part_in_switch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in part_in_switch.read" ]]
+    [[ "$output" =~ "part_in_switch.zig:9:" ]]
+    [[ "$output" =~ "part_in_switch.zig:2:4)" ]]
+}
+
+@test "detects use of undefined memory after a switch that only fills an array in one case" {
+    run compile_and_run "$TEST_CASES/undefined/filled_arrays/only_one_case.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "undefined" ]]
+    [[ "$output" =~ "in only_one_case.read" ]]
+    [[ "$output" =~ "only_one_case.zig:9:" ]]
+    [[ "$output" =~ "only_one_case.zig:2:4)" ]]
+}

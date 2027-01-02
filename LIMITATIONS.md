@@ -241,10 +241,11 @@ reported as a use of undefined memory otherwise, also if the code is correct. Th
   `for (0..array.len) |i|`. Loops over a slice whose length isn't a constant aren't proven.
 - Every write in the loop goes to a variable that isn't an array, or to an array element with the counter as
   its index, where the array has as many elements as there are runs. `@memset`, `@memcpy`, atomic
-  operations and assembly in the loop rule it out, and so does `try`.
+  operations and assembly in the loop rule it out. `try` is only allowed if an error returns from the function and
+  the array is a variable of that function.
 - Nothing ends the loop early or skips a part of a run: no `break`, `continue` or `return`.
 - Functions called in the loop only get numbers, pointers to constants without pointers in them, and pointers to
-  single numbers that the loop sets as a whole.
+  single numbers that the loop sets as a whole, or to structs that only consist of these.
 - If the array comes from an argument, the caller passes a pointer to a whole variable. An array in memory on
   the heap, in a global, or behind a pointer that the caller keeps in a variable isn't proven.
 

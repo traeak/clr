@@ -94,6 +94,8 @@ fn Finder(comptime Constants: type) type {
         data: []const Data,
         extra: []const u32,
         frames: std.ArrayListUnmanaged(Frame) = .empty,
+        /// What `bodiesOf` returned
+        bodies: std.AutoHashMapUnmanaged(u32, []const []const u32) = .empty,
         result: Result = .{},
 
         const Self = @This();
@@ -111,23 +113,39 @@ fn Finder(comptime Constants: type) type {
             _ = self.frames.pop();
         }
 
-        /// The bodies inside an instruction. Those of `try` and `switch` are left out, so nothing is
-        /// proven about what is in them.
-        fn bodiesOf(self: *Self, inst: u32) [2][]const u32 {
-            const payload = switch (self.tags[inst]) {
-                .block, .loop, .dbg_inline_block => self.data[inst].ty_pl.payload,
-                .cond_br => self.data[inst].pl_op.payload,
-                else => return .{ &.{}, &.{} },
-            };
+        /// The bodies inside an instruction. Those of `try` and of a `switch` that can run again are left
+        /// out, so nothing is proven about what is in them. A `cond_br` has two, a block or loop has one.
+        fn bodiesOf(self: *Self, inst: u32) []const []const u32 {
+            if (self.bodies.get(inst)) |known| return known;
+            var found: std.ArrayListUnmanaged([]const u32) = .empty;
             switch (self.tags[inst]) {
-                .block, .loop => return .{ self.extra[payload + 1 ..][0..self.extra[payload]], &.{} },
-                .dbg_inline_block => return .{ self.extra[payload + 2 ..][0..self.extra[payload + 1]], &.{} },
-                else => { // cond_br: two lengths and the branch hints, then the bodies
-                    const then_len = self.extra[payload];
-                    const else_len = self.extra[payload + 1];
-                    return .{ self.extra[payload + 3 ..][0..then_len], self.extra[payload + 3 + then_len ..][0..else_len] };
+                .block, .loop => self.addBody(&found, self.data[inst].ty_pl.payload + 1, self.extra[self.data[inst].ty_pl.payload]),
+                .dbg_inline_block => self.addBody(&found, self.data[inst].ty_pl.payload + 2, self.extra[self.data[inst].ty_pl.payload + 1]),
+                .cond_br => { // two lengths and the branch hints, then the bodies
+                    const payload = self.data[inst].pl_op.payload;
+                    self.addBody(&found, payload + 3, self.extra[payload]);
+                    self.addBody(&found, payload + 3 + self.extra[payload], self.extra[payload + 1]);
                 },
+                .switch_br => { // the number of cases, the length of the else body, and ten branch hints per word
+                    const payload = self.data[inst].pl_op.payload;
+                    const cases_len = self.extra[payload];
+                    var at = payload + 2 + (cases_len + 1 + 9) / 10;
+                    for (0..cases_len) |_| { // three lengths, the values, and the two ends of each range
+                        const values_len = self.extra[at] + 2 * self.extra[at + 1];
+                        const body_len = self.extra[at + 2];
+                        self.addBody(&found, at + 3 + values_len, body_len);
+                        at += 3 + values_len + body_len;
+                    }
+                    self.addBody(&found, at, self.extra[payload + 1]);
+                },
+                else => {}, // has none, or they aren't looked into
             }
+            self.bodies.put(self.arena, inst, found.items) catch @panic("out of memory");
+            return found.items;
+        }
+
+        fn addBody(self: *Self, list: *std.ArrayListUnmanaged([]const u32), start: u32, len: u32) void {
+            list.append(self.arena, self.extra[start..][0..len]) catch @panic("out of memory");
         }
 
         /// A variable that is set once, right in the body that creates it, and used in a loop. This is
