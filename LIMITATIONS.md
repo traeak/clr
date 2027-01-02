@@ -279,6 +279,11 @@ like `if (c) destroy(p); if (!c) destroy(p);` is reported too. If a function fre
 its caller isn't told, and a later use or free is missed.
 Entries of a HashMap are left out, because CLR doesn't track which entry a loop is at.
 
+### Memory that a Pointer May Hold
+
+If a pointer can be one of several values, e.g. an allocation or an empty slice, memory that is never freed isn't reported
+as a leak. So the leak of a `std.ArrayList` without `deinit` is missed.
+
 ### Allocations in Optionals
 
 A leak of an allocation that only an optional holds is reported. If a called function put it there and the code then

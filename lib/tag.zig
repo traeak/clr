@@ -4571,6 +4571,18 @@ fn mergeCandidates(
     var members: std.ArrayListUnmanaged(Refinement.PointerInfo) = .empty;
     defer members.deinit(allocator);
 
+    // On a path that leaves the block, its result still is the pointer that nothing was assigned to. Only the path knows
+    // that: what it did assign, like the result of a remap, can still be unassigned in the merged table.
+    const any_assigned = for (branches, branch_gids) |branch_opt, gid_opt| {
+        const branch = branch_opt orelse continue; // unreachable branch
+        const gid = gid_opt orelse continue; // not present in this branch
+        const is_assigned = for (pointerCandidates(branch.refinements, gid)) |candidate| {
+            if (only_preserved and !isPreservedCandidate(refinements, branch, candidate, base_len)) continue;
+            if (!isUnassignedTarget(branch.refinements, candidate.to)) break true;
+        } else false;
+        if (is_assigned) break true;
+    } else false;
+
     for (branches, branch_gids) |branch_opt, gid_opt| {
         const branch = branch_opt orelse continue; // unreachable branch
         const gid = gid_opt orelse continue; // not present in this branch
@@ -4579,6 +4591,7 @@ fn mergeCandidates(
 
         for (pointerCandidates(branch.refinements, gid)) |candidate| {
             if (only_preserved and !isPreservedCandidate(refinements, branch, candidate, base_len)) continue;
+            if (any_assigned and isUnassignedTarget(branch.refinements, candidate.to)) continue;
             var member = candidate;
             inline for (Analyte.analyses) |Analysis| {
                 if (@hasDecl(Analysis, "target_filled")) member.filled = member.filled or Analysis.target_filled(branch.refinements, candidate.to);
@@ -4592,15 +4605,6 @@ fn mergeCandidates(
             try addCandidate(allocator, &members, member);
         }
     }
-
-    // On a path that leaves the block, its result still is the pointer that nothing was assigned to
-    var assigned: usize = 0;
-    for (members.items) |member| {
-        if (isUnassignedTarget(refinements, member.to)) continue;
-        members.items[assigned] = member;
-        assigned += 1;
-    }
-    if (assigned > 0) members.shrinkRetainingCapacity(assigned);
 
     // Reacquire: the copies above may have reallocated the table.
     const slot = refinements.at(orig_gid);
@@ -8240,4 +8244,45 @@ test "early_return merge keeps that a struct is seen as several numbers" {
     main_state.return_gid = return_gid;
     try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{ early_state, main_state }, base_gid);
     try std.testing.expectEqual(Refinement.RawBytes.cast, refinements.at(slot_gid).pointer.info.raw_bytes.?);
+}
+
+test "pointer merge keeps a target that only one path assigned" {
+    const allocator = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const allocator_gid = try refinements.appendEntity(.{ .allocator = .{ .type_id = 7 } });
+    const heap: Refinement = .{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .allocated = .{
+        .trace = ctx.captureTrace(),
+        .allocator_gid = allocator_gid,
+        .type_id = 7,
+        .root_gid = null,
+    } } } } };
+    // Like the result of a remap: every path has the entity, but only where it succeeded is it an allocation
+    const remapped = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region, .analyte = .{ .memory_safety = .{ .placeholder = {} } } } });
+    const old = try refinements.appendEntity(heap);
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = old } } });
+    const base_len: Gid = @intCast(refinements.list.items.len);
+
+    var success = try refinements.clone(allocator);
+    defer success.deinit();
+    success.at(remapped).scalar.analyte = heap.scalar.analyte;
+    success.at(slot_gid).pointer.info.to = remapped;
+    var failure = try refinements.clone(allocator);
+    defer failure.deinit();
+    const grown = try failure.appendEntity(heap);
+    failure.at(slot_gid).pointer.info.to = grown;
+
+    // The slot is merged before the result of the remap
+    var results = [_]Inst{ .{ .refinement = slot_gid }, .{ .refinement = remapped } };
+    const branches = [_]State{ testState(&ctx, &results, &success), testState(&ctx, &results, &failure) };
+    try splatMerge(.cond_br, &results, &ctx, &refinements, &branches, null, base_len, null);
+
+    const candidates = pointerCandidates(&refinements, slot_gid);
+    try std.testing.expectEqual(@as(usize, 2), candidates.len);
+    try std.testing.expectEqual(remapped, candidates[0].to);
 }

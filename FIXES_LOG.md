@@ -4,6 +4,20 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: False leak for a list that grows in a branch or loop
+
+**Date:** 2027-01-01
+
+- **`std.ArrayList` and similar code grow memory with `remap`, or with a new allocation if that fails.** Afterwards the
+  pointer can be either. The result of the `remap` exists on both paths, but is only an allocation on one. The merge of
+  the pointer asked the merged state, which didn't have that result yet, and took it for one that nothing was assigned to.
+  The next branch or loop merge then reported the allocation as leaked. Now each path is asked about its own pointer.
+  (`mergeCandidates`)
+- Because of the lost allocation, later errors with such memory could be missed or reported as a leak.
+- Tests: `test/integration/growing_list.bats`, "pointer merge keeps a target that only one path assigned"
+
+---
+
 ## Fix: Code after the first error that CLR couldn't check
 
 **Date:** 2027-01-01
