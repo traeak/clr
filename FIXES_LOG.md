@@ -4,6 +4,34 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Buffers that a function only fills if it succeeds
+
+**Date:** 2027-01-01
+
+- **After `if (!read(&buffer)) return;` the buffer counts as set**, if `read` set it on every path that can return
+  true. A merge of the returning paths now notes for which result a number array is set (`set_if` in
+  `undefined_safety.zig`), and the branch that checks the result uses it. This also works for blocks, so for
+  `if (!read(&buffer) or buffer[0] != 1) return;`.
+- **`if (buffer.len == 0) return true;` in `read` is no path that leaves something unset**, because there is nothing to
+  set. This only counts for slices that certainly are a whole variable or allocation (`PointerInfo.whole`).
+- **A pointer to either a filled buffer or other data can be read.** For a function that returns one of two slices, each
+  candidate notes whether it was set where the paths came together (`PointerInfo.filled`). Storing something undefined
+  forgets this again.
+- Tests: `test/integration/filled_buffers.bats`
+
+---
+
+## Fix: False leak of the caller's memory
+
+**Date:** 2027-01-01
+
+- **A `return` in a loop or `switch` could report memory of the caller as leaked**, if it was passed as the first
+  argument. Loops and cases of a `switch` didn't pass on `base_gid`, which says what belongs to the caller. Real leaks
+  were reported with the caller's variable then. Ordinary programs were affected too.
+- Tests: `test/integration/allocator_control_flow.bats`
+
+---
+
 ## Fix: More loops that fill an array are recognized
 
 **Date:** 2027-01-01

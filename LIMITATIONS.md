@@ -255,6 +255,18 @@ used after the loop, also if the loop certainly runs, like `while (i < 10)` from
 Setting a single element outside of a loop, like `array[0] = 1;`, makes the whole array count as defined, so later
 uses of the other elements are missed.
 
+### Buffers Filled by a Function
+
+If a function only fills a buffer when it succeeds, CLR has to see that the caller checks this. It does for a result
+of `true` or `false` that is checked by the next condition, like `if (!read(&buffer)) return;` or
+`if (!read(&buffer) or buffer[0] != 1) return;`. These are reported although they are correct:
+
+- a check that comes after other branches, or behind another condition: `if (other or !read(&buffer)) return;`
+- a function that says how much it filled, e.g. by returning a length or the filled part
+- a flag that another part of the program sets when the buffer is filled
+
+`@memset(buffer, undefined)` counts as setting the buffer, so a later use of it is usually missed.
+
 ### Memory that Only Some Paths Free
 
 If one branch frees something, using or freeing it later is reported. CLR doesn't connect conditions, so correct code

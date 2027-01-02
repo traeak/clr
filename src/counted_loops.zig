@@ -445,7 +445,7 @@ fn operandWords(tag: Tag) usize {
 }
 
 /// The instruction that produces a value, without casts that keep it the same.
-fn strip(tags: []const Tag, data: []const Data, ref: Ref) ?u32 {
+pub fn strip(tags: []const Tag, data: []const Data, ref: Ref) ?u32 {
     var inst: u32 = @intFromEnum(ref.toIndex() orelse return null);
     while (true) switch (tags[inst]) {
         // A cast to a smaller type isn't checked in every mode, but a counter is small

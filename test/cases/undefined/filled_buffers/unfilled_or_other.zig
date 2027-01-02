@@ -1,0 +1,10 @@
+fn take(data: []const u8, n: usize, pad: []u8) []const u8 {
+    if (n <= data.len) return data[0..n];
+    return pad[0..n];
+}
+
+export fn load(data: [*]const u8, len: usize) u8 {
+    var pad: [16]u8 = undefined;
+    const taken = take(data[0..len], 16, &pad);
+    return taken[3];
+}

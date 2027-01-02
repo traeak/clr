@@ -108,6 +108,11 @@ pub const Refinement = union(enum) {
         len: ?usize = null,
         /// On some path, `to` was freed while this pointer referred to it. Set by memory_safety.
         dangling: bool = false,
+        /// One of several values of a pointer. `to` was set on every path that chose it, even if other paths left
+        /// it undefined. Set by undefined_safety.
+        filled: bool = false,
+        /// A slice that certainly has all elements of `to`. Copies of the pointer keep this, parts of it don't.
+        whole: bool = false,
     };
 
     pub const Pointer = struct {
@@ -352,6 +357,7 @@ pub const Refinement = union(enum) {
             dst_data.info.raw_bytes = src_data.info.raw_bytes;
             dst_data.info.empty = src_data.info.empty;
             dst_data.info.len = src_data.info.len;
+            dst_data.info.whole = src_data.info.whole;
         }
         const dst_to = if (ref_tag == .pointer) dst_data.info.to else dst_data.to;
         const src_to = if (ref_tag == .pointer) src_data.info.to else src_data.to;
@@ -602,6 +608,7 @@ pub const Refinement = union(enum) {
                         .raw_bytes = p.info.raw_bytes,
                         .empty = p.info.empty,
                         .len = p.info.len,
+                        .whole = p.info.whole,
                     },
                 } });
             },
@@ -900,6 +907,18 @@ has_c_pointers: bool = false,
 /// The innermost one is last. Every run of the loop body has its own copy of the table, so
 /// an entry is only ever added for the run it belongs to.
 counted_runs: std.ArrayListUnmanaged(CountedRun) = .empty,
+
+/// Whether the function returned true or false on this path, if that is a constant. Only used to merge the paths.
+returned: ?bool = null,
+
+/// The block whose end this path jumped to. Only used to merge the paths.
+ended_block: ?EndedBlock = null,
+
+pub const EndedBlock = struct {
+    block: usize,
+    /// Whether the result of the block is true, if it is a constant
+    result: ?bool,
+};
 
 pub const CountedRun = struct {
     /// Index of the loop instruction in the function that is running it
@@ -1321,6 +1340,7 @@ fn addMembers(self: *Refinements, members: *std.ArrayListUnmanaged(Refinement.Po
         for (members.items) |*member| {
             if (member.to != info.to) continue;
             if (member.len != info.len) member.len = null; // slices of different lengths
+            if (!info.whole) member.whole = false;
             continue :next;
         }
         members.append(self.list.allocator, info) catch @panic("out of memory");
@@ -1515,6 +1535,8 @@ pub fn clone(self: *Refinements, allocator: Allocator) !Refinements {
     // Copy global_cutoff
     new.global_cutoff = self.global_cutoff;
     new.has_c_pointers = self.has_c_pointers;
+    new.returned = self.returned;
+    new.ended_block = self.ended_block;
     try new.counted_runs.appendSlice(allocator, self.counted_runs.items);
     return new;
 }
@@ -1778,7 +1800,7 @@ fn hashCandidate(self: *Refinements, member: Refinement.PointerInfo) u64 {
     hasher.update(std.mem.asBytes(&hashRefinement(self.at(member.to).*)));
     hasher.update(&.{@intFromEnum(member.multiplicity)});
     if (member.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
-    hasher.update(&.{@intFromBool(member.empty)});
+    hasher.update(&.{ @intFromBool(member.empty), @intFromBool(member.filled) });
     hashLength(member.len, &hasher);
     return hasher.final();
 }
@@ -1817,7 +1839,7 @@ fn hashRefinement(ref: Refinement) u64 {
         .pointer => |p| {
             hashAnalyte(p.analyte, &hasher);
             if (p.info.raw_bytes) |raw_bytes| hasher.update(&.{@intFromEnum(raw_bytes)});
-            hasher.update(&.{ @intFromBool(p.info.empty), @intFromBool(p.info.dangling) });
+            hasher.update(&.{ @intFromBool(p.info.empty), @intFromBool(p.info.dangling), @intFromBool(p.info.whole) });
             hashLength(p.info.len, &hasher);
         },
         .pointer_union => |p| {

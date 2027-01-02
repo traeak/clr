@@ -309,7 +309,8 @@ fn payloadCmpErrorsLen(info: *const FnInfo, datum: Data) []const u8 {
 fn payloadMemset(info: *const FnInfo, datum: Data) []const u8 {
     const dest_str = srcString(info, datum.bin_op.lhs);
     const value_str = srcString(info, datum.bin_op.rhs);
-    return clr_allocator.allocPrint(info.arena, ".{{ .dest = {s}, .value = {s} }}", .{ dest_str, value_str }, null);
+    const undef_str = if (isUndefRef(info.ip, datum.bin_op.rhs)) ", .is_undef = true" else "";
+    return clr_allocator.allocPrint(info.arena, ".{{ .dest = {s}, .value = {s}{s} }}", .{ dest_str, value_str, undef_str }, null);
 }
 
 /// Payload for memcpy (bin_op: dest slice, src pointer) - noalias: src and dest cannot overlap
@@ -1197,7 +1198,9 @@ fn payloadArrayToSlice(info: *const FnInfo, datum: Data) []const u8 {
     const operand_raw: u32 = raw_ptr[1];
     const operand_ref: Ref = @enumFromInt(operand_raw);
     const source_str = srcString(info, operand_ref);
-    return clr_allocator.allocPrint(info.arena, ".{{ .source = {s} }}", .{source_str}, null);
+    // A pointer to a part, like `array[0..4]`, is a cast of the address
+    const is_variable = if (operand_ref.toIndex()) |idx| @intFromEnum(idx) < info.tags.len and info.tags[@intFromEnum(idx)] == .alloc else false;
+    return clr_allocator.allocPrint(info.arena, ".{{ .source = {s}{s} }}", .{ source_str, if (is_variable) ", .is_whole = true" else "" }, null);
 }
 
 /// Payload for ptr_add/ptr_sub - pointer arithmetic.
@@ -1874,6 +1877,77 @@ fn sliceLengthLine(info: *const FnInfo, tag: Tag, datum: Data, inst_index: usize
         },
         else => return null,
     }
+}
+
+const CheckedResult = struct { inst: u32, returned: bool };
+
+/// The call or block whose result decides whether this branch runs, and what that is.
+fn checkedResult(info: *const FnInfo, condition: Ref, is_true_branch: bool) ?CheckedResult {
+    var inst: u32 = @intFromEnum(condition.toIndex() orelse return null); // a constant
+    var returned = is_true_branch;
+    while (inst < info.tags.len) switch (info.tags[inst]) {
+        .not => {
+            inst = @intFromEnum(info.data[inst].ty_op.operand.toIndex() orelse return null); // a constant
+            returned = !returned;
+        },
+        .call, .call_always_tail, .call_never_tail, .call_never_inline, .block, .dbg_inline_block => return .{ .inst = inst, .returned = returned },
+        else => return null, // another condition
+    };
+    return null; // unit tests can leave instructions out
+}
+
+/// The slice that has no elements in this branch, or the variable with it, e.g. for `if (slice.len == 0)`.
+fn emptySlice(info: *const FnInfo, condition: Ref, is_true_branch: bool) ?u32 {
+    if (info.zcu == null) return null; // unit tests have no types
+    const inst: u32 = @intFromEnum(condition.toIndex() orelse return null); // a constant
+    if (inst >= info.tags.len) return null;
+    const is_empty_if_true = switch (info.tags[inst]) {
+        .cmp_eq => true,
+        .cmp_neq, .cmp_lt, .cmp_gt => false,
+        else => return null, // checks something else
+    };
+    if (is_empty_if_true != is_true_branch) return null;
+    const compared = info.data[inst].bin_op;
+    const length = if (info.tags[inst] == .cmp_lt) compared.rhs else compared.lhs; // `0 < slice.len`
+    const other = if (info.tags[inst] == .cmp_lt) compared.lhs else compared.rhs;
+    if (constantIndex(info, other) != 0) return null;
+    const length_inst = counted_loops.strip(info.tags, info.data, length) orelse return null; // a constant
+    switch (info.tags[length_inst]) {
+        .slice_len => return @intFromEnum(info.data[length_inst].ty_op.operand.toIndex() orelse return null), // a constant
+        .load => {
+            const pointer: u32 = @intFromEnum(info.data[length_inst].ty_op.operand.toIndex() orelse return null); // a constant
+            if (info.tags[pointer] != .ptr_slice_len_ptr) return null;
+            var variable: u32 = @intFromEnum(info.data[pointer].ty_op.operand.toIndex() orelse return null); // a constant
+            if (info.tags[variable] == .ptr_cast) variable = @intFromEnum(info.data[variable].ty_op.operand.toIndex() orelse return null); // a constant
+            return if (info.tags[variable] == .alloc and isSetOnce(info, variable)) variable else null;
+        },
+        else => return null, // another number
+    }
+}
+
+/// Whether a variable keeps the first value that is stored in it. `ptr_cast` to a pointer to const is how Zig uses the
+/// copy of an argument.
+fn isSetOnce(info: *const FnInfo, variable: u32) bool {
+    const ref = @as(Air.Inst.Index, @enumFromInt(variable)).toRef();
+    if (counted_loops.isUsedInExtra(info.tags, info.data, info.extra, ref)) return false;
+    var stores: u32 = 0;
+    for (info.tags, info.data, 0..) |tag, *datum, i| {
+        if (!counted_loops.isUsedInData(tag, datum, ref)) continue;
+        switch (tag) {
+            .load, .dbg_var_ptr => {},
+            .ptr_slice_len_ptr, .ptr_slice_ptr_ptr => if (!isOnlyLoaded(info, i)) return false,
+            .store, .store_safe => {
+                if (datum.bin_op.lhs != ref) return false; // its address is stored
+                stores += 1;
+            },
+            .ptr_cast => {
+                const key = info.ip.indexToKey(datum.ty_op.ty.toIntern());
+                if (key != .ptr_type or !key.ptr_type.flags.is_const) return false;
+            },
+            else => return false, // can change it
+        }
+    }
+    return stores == 1;
 }
 
 /// Whether nothing can be written through this pointer, because it is used for loads only.
@@ -6363,7 +6437,7 @@ fn generateOneFunction(
                 else
                     null;
 
-                const cond_br_line = generateCondBrTagLine(info.arena, is_true_branch, condition_idx, union_tag);
+                const cond_br_line = generateCondBrTagLine(info.arena, is_true_branch, condition_idx, union_tag, emptySlice(info, condition_ref, is_true_branch), checkedResult(info, condition_ref, is_true_branch));
                 lines.append(info.arena, cond_br_line) catch @panic("out of memory");
                 total_len += cond_br_line.len;
             },
@@ -6830,13 +6904,23 @@ fn generateNoopLine(arena: std.mem.Allocator, idx: u32) []const u8 {
 }
 
 /// Generate CondBr tag line at the start of branch functions for null_safety refinement
-fn generateCondBrTagLine(arena: std.mem.Allocator, is_true_branch: bool, condition_idx: ?usize, union_tag: ?UnionTagCheck) []const u8 {
+fn generateCondBrTagLine(arena: std.mem.Allocator, is_true_branch: bool, condition_idx: ?usize, union_tag: ?UnionTagCheck, empty_slice: ?u32, checked_result: ?CheckedResult) []const u8 {
     // Only emit union_tag if it's set (defaults to null in tag.zig)
     if (union_tag) |ut| {
         return clr_allocator.allocPrint(arena,
             \\    try Inst.apply(state, 0, .{{ .cond_br = .{{ .branch = {}, .condition_idx = {?d}, .union_tag = .{{ .union_inst = {d}, .field_index = {d}, .field_type = {s} }} }} }});
             \\
         , .{ is_true_branch, condition_idx, ut.union_inst, ut.field_index, ut.field_type }, null);
+    } else if (empty_slice) |slice| {
+        return clr_allocator.allocPrint(arena,
+            \\    try Inst.apply(state, 0, .{{ .cond_br = .{{ .branch = {}, .condition_idx = {?d}, .empty_slice = {d} }} }});
+            \\
+        , .{ is_true_branch, condition_idx, slice }, null);
+    } else if (checked_result) |call| {
+        return clr_allocator.allocPrint(arena,
+            \\    try Inst.apply(state, 0, .{{ .cond_br = .{{ .branch = {}, .condition_idx = {?d}, .checked_result = .{{ .inst = {d}, .returned = {} }} }} }});
+            \\
+        , .{ is_true_branch, condition_idx, call.inst, call.returned }, null);
     } else {
         return clr_allocator.allocPrint(arena,
             \\    try Inst.apply(state, 0, .{{ .cond_br = .{{ .branch = {}, .condition_idx = {?d} }} }});

@@ -249,3 +249,31 @@ load test_helper
     run compile_and_run "$TEST_CASES/allocator_safety/known_error/catch_exit.zig"
     [ "$status" -eq 0 ]
 }
+
+@test "no leak of the caller's memory in a function that returns from a loop" {
+    run compile_and_run "$TEST_CASES/allocator_safety/caller_memory/return_in_loop.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no leak of the caller's memory in a function that returns from a switch" {
+    run compile_and_run "$TEST_CASES/allocator_safety/caller_memory/return_in_switch.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "detects leak of a function's own memory if it returns from a loop" {
+    run compile_and_run "$TEST_CASES/allocator_safety/caller_memory/leak_in_loop.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak_in_loop.find" ]]
+    [[ "$output" =~ "leak_in_loop.zig:15:" ]]
+    [[ "$output" =~ "allocated in leak_in_loop.find" ]]
+    [[ "$output" =~ "leak_in_loop.zig:11:" ]]
+}
+
+@test "detects leak of a function's own memory if it returns from a switch" {
+    run compile_and_run "$TEST_CASES/allocator_safety/caller_memory/leak_in_switch.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "memory leak in leak_in_switch.find" ]]
+    [[ "$output" =~ "leak_in_switch.zig:14:" ]]
+    [[ "$output" =~ "allocated in leak_in_switch.find" ]]
+    [[ "$output" =~ "leak_in_switch.zig:11:" ]]
+}

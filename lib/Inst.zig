@@ -1278,6 +1278,7 @@ fn runSwitchBr(
             .results = branch_results[i],
             .refinements = &branch_refinements[i],
             .return_gid = return_gid,
+            .base_gid = state.base_gid,
             .created_gids = &branch_created[i],
             .modified_gids = &branch_modified[i],
             .branch_returns = &branch_returns[i],
@@ -1825,8 +1826,8 @@ pub fn forgetSliceLength(state: State, pointer: tag.Src) void {
         .fnptr => return, // not a slice
     };
     switch (state.refinements.at(pointer_gid).*) {
-        .pointer => |p| tag.setLength(state.refinements, p.info.to, null),
-        .pointer_union => |p| for (p.members) |member| tag.setLength(state.refinements, member.to, null),
+        .pointer => |p| tag.forgetLength(state.refinements, p.info.to),
+        .pointer_union => |p| for (p.members) |member| tag.forgetLength(state.refinements, member.to),
         else => {}, // e.g. an integer cast to a pointer, which refers to nothing
     }
 }
@@ -1910,6 +1911,7 @@ fn runLoop(
             .results = iter_results,
             .refinements = iter_refinements_ptr,
             .return_gid = return_gid,
+            .base_gid = state.base_gid,
             .created_gids = &iter_created,
             .modified_gids = &iter_modified,
             .branch_returns = &iter_returns,
@@ -2741,6 +2743,70 @@ test "a loop only counts as filling an argument that is a whole variable" {
     ctx.whole_args = ctx.passed_whole;
     try std.testing.expect(areWhole(state, &.{1}));
     try std.testing.expect(!areWhole(state, &.{ 1, 2 }));
+}
+
+fn checkBaseInLoop(state: State) anyerror!void {
+    try std.testing.expectEqual(1, state.base_gid);
+    try Inst.apply(state, 3, .{ .br = .{ .block = 0, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .void = {} } } } } });
+}
+
+fn checkBaseInCase(state: State) anyerror!void {
+    try std.testing.expectEqual(1, state.base_gid);
+}
+
+test "loops and switches know which entities belong to the caller" {
+    const allocator = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+    _ = try refinements.appendEntity(.{ .void = {} });
+    const results = try make_results_list(allocator, 4);
+    defer clear_results_list(results, allocator);
+    var state = testState(&ctx, results, &refinements);
+    state.base_gid = 1;
+
+    try Inst.apply(state, 0, .{ .block = .{ .ty = .{ .void = {} } } });
+    try Inst.loop(state, 1, checkBaseInLoop);
+    try Inst.switch_br(state, 2, .{ checkBaseInCase, checkBaseInCase });
+}
+
+fn endsWithTrue(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = true, .condition_idx = null } });
+    try Inst.apply(state, 4, .{ .br = .{ .block = 1, .src = .{ .interned = .{ .ip_idx = 0, .ty = .{ .scalar = .{} }, .value = 1 } } } });
+}
+
+fn setsAndEnds(state: State) anyerror!void {
+    try Inst.apply(state, 0, .{ .cond_br = .{ .branch = false, .condition_idx = null } });
+    try Inst.apply(state, 5, .{ .store = .{ .ptr = .{ .inst = 2 }, .src = .{ .interned = .{ .ip_idx = 1, .ty = .{ .scalar = .{} } } } } });
+    // The value isn't known, so it can be true as well
+    try Inst.apply(state, 6, .{ .br = .{ .block = 1, .src = .{ .interned = .{ .ip_idx = 2, .ty = .{ .scalar = .{} } } } } });
+}
+
+test "the result of a block tells whether a path that sets a value ran" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ true, false }) |result| {
+        var buf: [1024]u8 = undefined;
+        var discarding = std.Io.Writer.Discarding.init(&buf);
+        var ctx = Context.init(allocator, &discarding.writer);
+        defer ctx.deinit();
+        var refinements = Refinements.init(allocator);
+        defer refinements.deinit();
+        const results = try make_results_list(allocator, 9);
+        defer clear_results_list(results, allocator);
+        const state = testState(&ctx, results, &refinements);
+
+        try Inst.apply(state, 2, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+        try Inst.apply(state, 3, .{ .store = .{ .ptr = .{ .inst = 2 }, .src = .{ .interned = .{ .ip_idx = 3, .ty = .{ .undefined = .{ .to = &.{ .scalar = .{} } } } } } } });
+        try Inst.apply(state, 1, .{ .block = .{ .ty = .{ .scalar = .{} } } });
+        try Inst.cond_br(state, 7, endsWithTrue, setsAndEnds);
+
+        try Inst.apply(state, 0, .{ .cond_br = .{ .branch = result, .condition_idx = null, .checked_result = .{ .inst = 1, .returned = result } } });
+        const loaded = Inst.apply(state, 8, .{ .load = .{ .ptr = .{ .inst = 2 } } });
+        if (result) try std.testing.expectError(error.InconsistentBranches, loaded) else try loaded;
+    }
 }
 
 fn jumpsEarly(state: State) anyerror!void {

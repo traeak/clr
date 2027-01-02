@@ -471,6 +471,11 @@ pub const Br = struct {
             },
         }
 
+        state.refinements.ended_block = .{ .block = self.block, .result = switch (self.src) {
+            .interned => |interned| if (interned.value) |value| value != 0 else null,
+            .inst, .fnptr => null, // not known
+        } };
+
         // Check if this br targets a loop's exit block - if so, capture state
         // Walk loop_stack to find which loop (if any) owns the target block
         const ctx = state.ctx;
@@ -1148,6 +1153,10 @@ pub const RetSafe = struct {
         // Clone the current refinements table for early_returns
         const cloned = try allocator.create(Refinements);
         cloned.* = try state.refinements.clone(allocator);
+        cloned.returned = switch (self.src) {
+            .interned => |interned| if (interned.value) |value| value != 0 else null,
+            .inst, .fnptr => null, // not known
+        };
 
         // Set the return value in the cloned table by overwriting the existing
         // return slot structure from the source table. clone() is the full-copy
@@ -1370,6 +1379,7 @@ fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid)
                 p.info.to = src_ref.pointer.info.to;
                 p.info.empty = src_ref.pointer.info.empty;
                 p.info.len = src_ref.pointer.info.len;
+                p.info.whole = src_ref.pointer.info.whole;
             } else if (src_ref.* == .pointer_union) {
                 retargetPointerSlot(refinements, dest_gid, src_gid);
             }
@@ -1730,6 +1740,7 @@ pub const Store = struct {
                         p.info.packed_field = src.pointer.info.packed_field;
                         p.info.empty = src.pointer.info.empty;
                         p.info.len = src.pointer.info.len;
+                        p.info.whole = src.pointer.info.whole;
                     } else if (src.* == .pointer_union) {
                         retargetPointerSlot(state.refinements, pointee_gid, src_ref);
                     }
@@ -2168,6 +2179,8 @@ pub const Memcpy = struct {
 pub const Memset = struct {
     dest: Src,
     value: Src,
+    /// `@memset(buffer, undefined)`
+    is_undef: bool = false,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
         // Only a part of the elements can be set
@@ -2308,11 +2321,22 @@ pub const CondBr = struct {
     /// If the condition is a union tag comparison, this contains the union and variant info.
     /// Used by variant_safety to know which variant is active in the true branch.
     union_tag: ?UnionTagCheck = null,
+    /// The slice, or the variable with it, that has no elements in this branch: `if (slice.len == 0)`.
+    empty_slice: ?usize = null,
+    /// The condition is the result of this call or block, or its opposite.
+    checked_result: ?CheckedResult = null,
+
+    pub const CheckedResult = struct {
+        inst: usize,
+        /// What the result is if this branch runs
+        returned: bool,
+    };
 
     /// `index` is 0 at the start of a branch function. The safety check of `.?` has no
     /// branch functions and applies this at its own index.
     pub fn apply(self: @This(), state: State, index: usize) !void {
         const ctx = state.ctx;
+        if (index == 0) state.refinements.ended_block = null; // that was before this branch
         const is_chosen = ctx.branch_is_chosen;
         ctx.branch_is_chosen = false;
         const known_before = ctx.known_branches;
@@ -2334,6 +2358,7 @@ pub const SwitchBr = struct {
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
         _ = index;
+        state.refinements.ended_block = null; // that was before this case
         try splat(.switch_br, state, 0, self);
     }
 };
@@ -2541,7 +2566,10 @@ pub const Slice = struct {
                     const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
                     errdefer state.refinements.list.allocator.free(members);
                     @memcpy(members, pointer_union.members);
-                    for (members) |*member| member.len = null; // the result has another length
+                    for (members) |*member| {
+                        member.len = null; // the result has another length
+                        member.whole = false;
+                    }
                     _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer_union = .{
                         .analyte = try pointer_union.analyte.copy(state.refinements.list.allocator),
                         .members = members,
@@ -2876,7 +2904,10 @@ pub fn PtrArith(comptime instr: anytype) type {
                         const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
                         errdefer state.refinements.list.allocator.free(members);
                         @memcpy(members, pointer_union.members);
-                        for (members) |*member| member.len = null; // the result has another length
+                        for (members) |*member| {
+                            member.len = null; // the result has another length
+                            member.whole = false;
+                        }
                         break :blk try state.refinements.appendEntity(.{ .pointer_union = .{
                             .analyte = try pointer_union.analyte.copy(state.refinements.list.allocator),
                             .members = members,
@@ -2899,6 +2930,8 @@ pub const PtrSub = PtrArith(.ptr_sub);
 pub const ArrayToSlice = struct {
     /// Source (array or many-pointer)
     source: Src,
+    /// The source is the address of a variable, not of a part of it.
+    is_whole: bool = false,
 
     pub fn apply(self: @This(), state: State, index: usize) !void {
         const base_gid: ?Gid = switch (self.source) {
@@ -2912,6 +2945,7 @@ pub const ArrayToSlice = struct {
                     .to = p.info.to,
                     .raw_bytes = p.info.raw_bytes,
                     .empty = p.info.empty,
+                    .whole = self.is_whole,
                 } } },
                 .pointer_union => |p| .{ .pointer_union = .{
                     .members = try state.refinements.list.allocator.dupe(Refinement.PointerInfo, p.members),
@@ -2962,7 +2996,10 @@ pub const SlicePtr = struct {
                 const members = try state.refinements.list.allocator.alloc(Refinements.Refinement.PointerInfo, pointer_union.members.len);
                 errdefer state.refinements.list.allocator.free(members);
                 @memcpy(members, pointer_union.members);
-                for (members) |*member| member.len = null; // the result has another length
+                for (members) |*member| {
+                    member.len = null; // the result has another length
+                    member.whole = false;
+                }
                 _ = try Inst.clobberInst(state.refinements, state.results, index, .{ .pointer_union = .{
                     .analyte = try pointer_union.analyte.copy(state.refinements.list.allocator),
                     .members = members,
@@ -3387,6 +3424,13 @@ pub fn splatAfterApply(state: State, index: usize, any_tag: AnyTag) !void {
     }
 }
 
+/// Called after paths were merged. Entities from `base_len` on were copied from one of them.
+fn splatMergedPaths(comptime merge_tag: anytype, results: []const Inst, refinements: *Refinements, branches: []const ?State, base_len: Gid) void {
+    inline for (Analyte.analyses) |Analysis| {
+        if (@hasDecl(Analysis, "merged_paths")) Analysis.merged_paths(merge_tag, results, refinements, branches, base_len);
+    }
+}
+
 /// The value of an integer or boolean, if an analysis knows it.
 pub fn splatKnownValue(refinements: *Refinements, gid: Gid) ?i64 {
     inline for (Analyte.analyses) |Analysis| {
@@ -3700,6 +3744,7 @@ pub fn splatMergeEarlyReturns(
     // the result. Merging would copy the global and the returned pointer to an allocation apart.
     if (early_returns.len == 1 and !hasFinalReturn(results)) {
         std.mem.swap(Refinements, refinements, early_returns[0].refinements);
+        refinements.returned = null; // what this function returned, not its caller
         // The rest of the function doesn't return, so what its locals refer to is gone. Arguments are
         // older than the path.
         for (results) |*inst| {
@@ -4098,6 +4143,8 @@ pub fn splatMerge(
         );
     }
 
+    splatMergedPaths(merge_tag, results, refinements, filtered, base_len);
+
     // Detect orphaned entities: created by branch but not reachable after merge
     // Skip orphan detection for early_return merges - those are handled by onFinish
     const branch_type = mergeToBranchType(merge_tag);
@@ -4321,6 +4368,14 @@ pub fn setLength(refinements: *Refinements, gid: Gid, len: ?usize) void {
     for (pointerInfos(refinements, gid)) |*info| info.len = len;
 }
 
+/// Called where the length of a slice variable can be changed.
+pub fn forgetLength(refinements: *Refinements, gid: Gid) void {
+    for (pointerInfos(refinements, gid)) |*info| {
+        info.len = null;
+        info.whole = false;
+    }
+}
+
 /// Set the length of a slice of the first `len` elements of what it refers to.
 pub fn setPartLength(refinements: *Refinements, gid: Gid, len: usize) void {
     for (pointerInfos(refinements, gid)) |*info| info.len = partLength(refinements, info.*, len);
@@ -4401,9 +4456,13 @@ fn addCandidate(
         var other = candidate;
         other.len = existing.len;
         other.dangling = existing.dangling;
+        other.filled = existing.filled;
+        other.whole = existing.whole;
         if (!std.meta.eql(existing.*, other)) continue;
         if (existing.len != candidate.len) existing.len = null;
         existing.dangling = existing.dangling or candidate.dangling;
+        existing.filled = existing.filled and candidate.filled;
+        existing.whole = existing.whole and candidate.whole;
         return;
     }
     try members.append(allocator, candidate);
@@ -4508,6 +4567,9 @@ fn mergeCandidates(
         for (pointerCandidates(branch.refinements, gid)) |candidate| {
             if (only_preserved and !isPreservedCandidate(refinements, branch, candidate, base_len)) continue;
             var member = candidate;
+            inline for (Analyte.analyses) |Analysis| {
+                if (@hasDecl(Analysis, "target_filled")) member.filled = member.filled or Analysis.target_filled(branch.refinements, candidate.to);
+            }
             if (candidate.to >= base_len) {
                 // Created inside the branch, so it needs a counterpart here.
                 const shared_len = if (only_preserved) sharedWithReturn(refinements, branch) else base_len;
@@ -4658,6 +4720,7 @@ fn mergeRefinementRecursive(
             var first_refinements: *Refinements = undefined; // set together with first_target
             var all_same = true;
             var all_empty = true;
+            var all_whole = true;
             var common_len: ?usize = null; // unless every path has the same length
             var member_count: usize = 0;
             for (branches, branch_gids) |branch_opt, gid_opt| {
@@ -4669,6 +4732,7 @@ fn mergeRefinementRecursive(
                 if (common_len != branch_ref.pointer.info.len) common_len = null;
                 member_count += 1;
                 if (!branch_ref.pointer.info.empty) all_empty = false;
+                if (!branch_ref.pointer.info.whole) all_whole = false;
                 if (first_target) |target| {
                     // Entities that branches created can have the same GID and still differ
                     const is_shared = target == branch_ref.pointer.info.to and
@@ -4683,6 +4747,8 @@ fn mergeRefinementRecursive(
             if (member_count == 0) return;
             refinements.at(orig_gid).pointer.info.empty = all_empty;
             refinements.at(orig_gid).pointer.info.len = common_len;
+            refinements.at(orig_gid).pointer.info.whole = all_whole;
+            refinements.at(orig_gid).pointer.info.filled = false; // only for one of several values
             if (all_same) {
                 const target = first_target.?;
                 if (target == p.info.to) {
@@ -4749,6 +4815,14 @@ fn mergeRefinementRecursive(
             }
 
             // The pointer value is unchanged, but branches may have written through it.
+            for (branches, branch_gids) |branch_opt, gid_opt| {
+                const branch = branch_opt orelse continue; // unreachable branch
+                const gid = gid_opt orelse continue; // not present in this branch
+                for (p.members, pointerCandidates(branch.refinements, gid)) |*member, candidate| {
+                    member.filled = member.filled and candidate.filled;
+                    member.whole = member.whole and candidate.whole;
+                }
+            }
             // Merging a target can grow the table, so don't hold on to the members.
             const members = try allocator.dupe(Refinement.PointerInfo, p.members);
             defer allocator.free(members);

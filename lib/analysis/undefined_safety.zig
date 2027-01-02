@@ -23,7 +23,12 @@ pub const UndefinedSafety = union(enum) {
         undefined_meta: Meta, // where undefined was set
         branch_meta: Meta, // where the conditional branch occurred
         name_when_set: ?[]const u8 = null, // Full path name (arena-allocated at store time)
+        /// A function that was just called, or a block that just ended, set it on every path that could have this
+        /// result, e.g. `true` for success. No merge keeps this, so it is only known until other paths come together.
+        set_if: ?SetIf = null,
     },
+
+    const SetIf = struct { result_gid: Gid, returned: bool };
 
     pub fn initModule(allocator: std.mem.Allocator) !void {
         _ = allocator;
@@ -590,6 +595,8 @@ pub const UndefinedSafety = union(enum) {
         // The destination may be undefined beforehand: filling it is the point.
         const dest_infos = regionPointerInfos(state, params.dest) orelse return;
         for (dest_infos) |info| setSafetyState(state.refinements, info.to, .{ .defined = {} });
+        // That isn't right for an undefined value, so at least don't rely on what was set before then
+        if (params.is_undef) forgetFilled(state.refinements);
     }
     pub const memset = memsetHandler;
     pub const memset_safe = memsetHandler;
@@ -608,6 +615,7 @@ pub const UndefinedSafety = union(enum) {
             if (!fullyDefined(state.refinements, info.to, 0)) break info.to;
         } else src_infos[0].to;
         for (dest_infos) |info| copyUndefinedStateRecursive(state.refinements, info.to, src_gid);
+        if (!fullyDefined(state.refinements, src_gid, 0)) forgetFilled(state.refinements);
     }
     pub const memcpy = memcpyHandler;
     pub const memmove = memcpyHandler;
@@ -1355,7 +1363,144 @@ pub const UndefinedSafety = union(enum) {
         }
     }
 
+    /// Whether this memory is set, for a pointer that is only one of several on the current path. Only known for numbers.
+    pub fn target_filled(refinements: *Refinements, gid: Gid) bool {
+        const ref = refinements.at(gid);
+        if (ref.* != .scalar) return false;
+        const undef = ref.scalar.analyte.undefined_safety orelse return false; // not known
+        return undef == .defined;
+    }
+
+    fn isPartlyUndefined(refinements: *Refinements, gid: Gid) bool {
+        const ref = refinements.at(gid);
+        if (ref.* != .scalar) return false;
+        const undef = ref.scalar.analyte.undefined_safety orelse return false; // not known
+        return undef == .inconsistent;
+    }
+
+    /// Memory that was set can only become undefined again when such a value is stored or copied there.
+    fn forgetFilled(refinements: *Refinements) void {
+        for (refinements.list.items) |*ref| {
+            if (ref.* != .pointer_union) continue;
+            for (ref.pointer_union.members) |*member| member.filled = false;
+        }
+    }
+
+    fn holdsUndefined(refinements: *Refinements, gid: Gid) bool {
+        return switch (refinements.at(gid).*) {
+            inline .scalar, .pointer, .pointer_union, .allocator, .fnptr, .hashmap => |data| if (data.analyte.undefined_safety) |undef| undef != .defined else false,
+            inline .optional, .errorunion => |data| holdsUndefined(refinements, data.to),
+            .@"struct" => |s| for (s.fields) |field_gid| {
+                if (holdsUndefined(refinements, field_gid)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |maybe_gid| {
+                const field_gid = maybe_gid orelse continue; // not active
+                if (holdsUndefined(refinements, field_gid)) break true;
+            } else false,
+            .void, .noreturn, .unimplemented, .recursive => false, // hold no value
+        };
+    }
+
+    /// A slice without elements has none that are undefined. That only says something about the memory if the slice
+    /// is all of it. `if (buffer.len == 0) return;` leaves the buffer as filled as any other path does.
+    pub fn cond_br(state: State, index: usize, params: tag.CondBr) !void {
+        _ = index;
+        if (params.checked_result) |checked| defineCheckedFill(state, checked);
+        const inst = params.empty_slice orelse return; // checks something else
+        const refinements = state.refinements;
+        var slice_ref = refinements.at(state.results[inst].refinement.?);
+        if (slice_ref.* != .pointer) return; // one of several slices
+        const target = refinements.at(slice_ref.pointer.info.to);
+        if (target.* == .pointer) slice_ref = target; // it is the variable with the slice
+        if (target.* == .pointer_union) return; // one of several slices
+        if (!slice_ref.pointer.info.whole) return;
+        const elements = refinements.at(slice_ref.pointer.info.to);
+        if (elements.* != .scalar) return; // only done for numbers
+        elements.scalar.analyte.undefined_safety = .{ .defined = {} };
+    }
+
+    /// `if (!read(&buffer)) return;` leaves only the paths on which `read` returned true.
+    fn defineCheckedFill(state: State, checked: tag.CondBr.CheckedResult) void {
+        const result_gid = state.results[checked.inst].refinement.?; // the condition needs it
+        for (state.refinements.list.items) |*ref| {
+            if (ref.* != .scalar) continue;
+            const undef = ref.scalar.analyte.undefined_safety orelse continue; // not tracked
+            if (undef != .inconsistent) continue;
+            const set_if = undef.inconsistent.set_if orelse continue; // that doesn't depend on a result
+            if (set_if.result_gid != result_gid or set_if.returned != checked.returned) continue;
+            ref.scalar.analyte.undefined_safety = .{ .defined = {} };
+        }
+    }
+
+    /// `if (!read(&buffer) or buffer[0] != 1) return;` is a block with a result: it is only false on the path on
+    /// which `read` returned true.
+    pub fn merged_paths(comptime merge_tag: anytype, results: []const Inst, refinements: *Refinements, branches: []const ?State, base_len: Gid) void {
+        // Results have other GIDs in the branch that these come from
+        for (refinements.list.items[@min(base_len, refinements.list.items.len)..]) |*ref| {
+            if (ref.* != .scalar) continue;
+            if (ref.scalar.analyte.undefined_safety) |*undef| {
+                if (undef.* == .inconsistent) undef.inconsistent.set_if = null;
+            }
+        }
+        if (merge_tag != .cond_br and merge_tag != .switch_br) return;
+        const block_inst = endedBlock(branches) orelse return; // no result tells the paths apart
+        const result_gid = results[block_inst].refinement orelse return; // has no value
+        for (refinements.list.items[0..base_len], 0..) |*ref, gid| {
+            if (ref.* != .scalar) continue;
+            const undef = ref.scalar.analyte.undefined_safety orelse continue; // not tracked
+            if (undef != .inconsistent) continue;
+            const result = for ([_]bool{ true, false }) |result| {
+                if (isSetIf(branches, @intCast(gid), result)) break result;
+            } else continue; // whatever the result is, it can be undefined
+            ref.scalar.analyte.undefined_safety.?.inconsistent.set_if = .{ .result_gid = result_gid, .returned = result };
+        }
+    }
+
+    /// The block that all paths ended, if its result is a constant on one of them.
+    fn endedBlock(branches: []const ?State) ?usize {
+        var block_inst: ?usize = null;
+        var has_constant = false;
+        for (branches) |branch_opt| {
+            const branch = branch_opt orelse continue; // unreachable branch
+            const ended = branch.refinements.ended_block orelse return null; // it goes on somewhere else
+            if (block_inst != null and block_inst.? != ended.block) return null;
+            block_inst = ended.block;
+            if (ended.result != null) has_constant = true;
+        }
+        return if (has_constant) block_inst else null;
+    }
+
+    /// Whether a value is set on every path on which the block can have this result, and there is one.
+    fn isSetIf(branches: []const ?State, gid: Gid, result: bool) bool {
+        var is_set = false;
+        for (branches) |branch_opt| {
+            const branch = branch_opt orelse continue; // unreachable branch
+            if (branch.refinements.ended_block.?.result) |constant| if (constant != result) continue;
+            const undef = getScalarUndefined(branch, gid) orelse return false; // not known
+            if (undef != .defined) return false;
+            is_set = true;
+        }
+        return is_set;
+    }
+
     pub fn store(state: State, index: usize, params: tag.Store) !void {
+        try storeValue(state, index, params);
+        const ptr_gid: Gid = switch (params.ptr) {
+            .inst => |ptr| state.results[ptr].refinement.?, // checked by `storeValue`
+            .interned => |interned| state.refinements.getGlobal(interned.ip_idx).?,
+            .fnptr => unreachable,
+        };
+        const infos: []const Refinements.Refinement.PointerInfo = switch (state.refinements.at(ptr_gid).*) {
+            .pointer => |*p| (&p.info)[0..1],
+            .pointer_union => |p| p.members,
+            else => unreachable, // checked by `storeValue`
+        };
+        for (infos) |info| {
+            if (holdsUndefined(state.refinements, info.to)) return forgetFilled(state.refinements);
+        }
+    }
+
+    fn storeValue(state: State, index: usize, params: tag.Store) !void {
         _ = index;
         const results = state.results;
         const refinements = state.refinements;
@@ -1561,6 +1706,7 @@ pub const UndefinedSafety = union(enum) {
                     .defined => {},
                 }
                 for (refinements.at(gid).pointer_union.members) |member| {
+                    if (member.filled and isPartlyUndefined(refinements, member.to)) continue; // on another path
                     try checkUndefinedRecursive(state, member.to);
                 }
                 setSafetyState(refinements, results[index].refinement.?, .{ .defined = {} });
@@ -1807,13 +1953,17 @@ pub const UndefinedSafety = union(enum) {
         branches: []const ?State,
         branch_gids: []const ?Gid,
     ) !void {
-        _ = merge_tag;
         const orig_ref = refinements.at(orig_gid);
 
         switch (orig_ref.*) {
             .scalar => |*s| {
                 if (mergeUndefinedFromBranches(ctx, branches, branch_gids, getScalarUndefined)) |merged| {
                     s.analyte.undefined_safety = merged;
+                    if (merged != .inconsistent) return;
+                    s.analyte.undefined_safety.?.inconsistent.set_if = if (merge_tag == .early_return)
+                        setIfReturned(branches, branch_gids, true) orelse setIfReturned(branches, branch_gids, false)
+                    else
+                        null;
                 }
             },
             .pointer => |*p| {
@@ -1829,6 +1979,19 @@ pub const UndefinedSafety = union(enum) {
             // No undefined tracking on these container types - recursion handled by tag.zig
             else => {},
         }
+    }
+
+    /// Null if a path that can return `returned` didn't set the value, or if no path can.
+    fn setIfReturned(branches: []const ?State, branch_gids: []const ?Gid, returned: bool) ?SetIf {
+        var result: ?SetIf = null;
+        for (branches, branch_gids) |branch_opt, branch_gid_opt| {
+            const branch = branch_opt orelse continue; // unreachable branch
+            if (branch.refinements.returned) |value| if (value != returned) continue;
+            const undef = getScalarUndefined(branch, branch_gid_opt orelse return null) orelse return null; // not known
+            if (undef != .defined) return null;
+            result = .{ .result_gid = branch.return_gid, .returned = returned };
+        }
+        return result;
     }
 
     /// Get undefined state from a scalar at given GID
@@ -2317,6 +2480,7 @@ pub const UndefinedSafety = union(enum) {
 
         // The pointer itself is defined (the slice exists)
         ptr_ref.pointer.analyte.undefined_safety = .{ .defined = {} };
+        ptr_ref.pointer.info.whole = true;
 
         // The pointee is a region-multiplicity element.
         const region_idx = ptr_ref.pointer.info.to;
