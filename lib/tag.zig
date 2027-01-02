@@ -344,6 +344,8 @@ pub const Bitcast = struct {
                             // A slice stays as long as it was
                             else => |to| if (typeMultiplicity(to) != .region) {
                                 info.len = null;
+                            } else if (holdsSeveral(state.refinements, info.to, to) and !Refinement.mayHaveMany(state.refinements, info.*)) {
+                                info.raw_bytes = .cast;
                             },
                         }
                     };
@@ -366,6 +368,16 @@ pub const Bitcast = struct {
         try splat(.bitcast, state, index, self);
     }
 };
+
+/// Whether one value is seen as several of type `ty` by a cast, e.g. a struct as a `[*]const i32`. A pointer to a single
+/// number, or to one struct of several, stays what it is, so that a use of what comes after it is reported.
+fn holdsSeveral(refinements: *Refinements, gid: Gid, ty: Type) bool {
+    return switch (refinements.at(gid).*) {
+        .@"struct" => |s| ty != .@"struct" or ty.@"struct".type_id != s.type_id,
+        .@"union" => |u| ty != .@"union" or ty.@"union".type_id != u.type_id,
+        else => false,
+    };
+}
 
 /// Whether an index counts the same elements after a pointer to an array is cast to a pointer to `ty`.
 fn keepsElements(refinements: *Refinements, src_gid: Gid, ty: Type) bool {
@@ -1380,6 +1392,7 @@ fn updateFieldReferences(refinements: *Refinements, dest_gid: Gid, src_gid: Gid)
                 p.info.empty = src_ref.pointer.info.empty;
                 p.info.len = src_ref.pointer.info.len;
                 p.info.whole = src_ref.pointer.info.whole;
+                p.info.raw_bytes = src_ref.pointer.info.raw_bytes;
             } else if (src_ref.* == .pointer_union) {
                 retargetPointerSlot(refinements, dest_gid, src_gid);
             }
@@ -4721,6 +4734,8 @@ fn mergeRefinementRecursive(
             var all_same = true;
             var all_empty = true;
             var all_whole = true;
+            // Each path has the same type, so if one sees the target as several elements, all do
+            var raw_bytes: ?Refinement.RawBytes = null;
             var common_len: ?usize = null; // unless every path has the same length
             var member_count: usize = 0;
             for (branches, branch_gids) |branch_opt, gid_opt| {
@@ -4733,6 +4748,7 @@ fn mergeRefinementRecursive(
                 member_count += 1;
                 if (!branch_ref.pointer.info.empty) all_empty = false;
                 if (!branch_ref.pointer.info.whole) all_whole = false;
+                if (branch_ref.pointer.info.raw_bytes) |view| raw_bytes = view;
                 if (first_target) |target| {
                     // Entities that branches created can have the same GID and still differ
                     const is_shared = target == branch_ref.pointer.info.to and
@@ -4748,6 +4764,7 @@ fn mergeRefinementRecursive(
             refinements.at(orig_gid).pointer.info.empty = all_empty;
             refinements.at(orig_gid).pointer.info.len = common_len;
             refinements.at(orig_gid).pointer.info.whole = all_whole;
+            refinements.at(orig_gid).pointer.info.raw_bytes = raw_bytes;
             refinements.at(orig_gid).pointer.info.filled = false; // only for one of several values
             if (all_same) {
                 const target = first_target.?;
@@ -8171,4 +8188,56 @@ test "a pointer to one of several array elements reaches the parts of each" {
         try std.testing.expectEqual(refinements.at(field_gid).optional.to, member.to);
     }
     refinements.testValid(state.base_gid);
+}
+
+test "a struct can be seen as several numbers, but not as several structs" {
+    var buf: [256]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(std.testing.allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(std.testing.allocator);
+    defer refinements.deinit();
+    var results: [5]Inst = @splat(.{});
+    const state = testState(&ctx, &results, &refinements);
+
+    const struct_type: Type = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{ .{ .scalar = .{} }, .{ .scalar = .{} } } } };
+    const many_structs: Type = .{ .@"struct" = &.{ .type_id = 100, .fields = struct_type.@"struct".fields, .multiplicity = .region } };
+    const many_numbers: Type = .{ .scalar = .{ .multiplicity = .region } };
+    try Inst.apply(state, 0, .{ .alloc = .{ .ty = struct_type } });
+    try Inst.apply(state, 1, .{ .bitcast = .{ .src = .{ .inst = 0 }, .ty = .{ .pointer = .{ .to = &many_numbers } } } });
+    try Inst.apply(state, 2, .{ .bitcast = .{ .src = .{ .inst = 0 }, .ty = .{ .pointer = .{ .to = &many_structs } } } });
+    try Inst.apply(state, 3, .{ .alloc = .{ .ty = .{ .scalar = .{} } } });
+    try Inst.apply(state, 4, .{ .bitcast = .{ .src = .{ .inst = 3 }, .ty = .{ .pointer = .{ .to = &many_numbers } } } });
+
+    for ([_]usize{ 1, 2, 4 }, [_]bool{ true, false, false }) |inst, has_many| {
+        try std.testing.expectEqual(has_many, refinements.at(results[inst].refinement.?).hasRegionAccess(&refinements));
+    }
+}
+
+test "early_return merge keeps that a struct is seen as several numbers" {
+    const allocator = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    var discarding = std.Io.Writer.Discarding.init(&buf);
+    var ctx = Context.init(allocator, &discarding.writer);
+    defer ctx.deinit();
+    var refinements = Refinements.init(allocator);
+    defer refinements.deinit();
+
+    const target = try refinements.appendEntity(.{ .scalar = .{} });
+    const slot_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = target } } });
+    const return_gid = try refinements.appendEntity(.void);
+    const base_gid: Gid = @intCast(refinements.list.items.len);
+    var early = try refinements.clone(allocator);
+    defer early.deinit();
+    early.at(slot_gid).pointer.info.raw_bytes = .cast;
+    var main = try early.clone(allocator);
+    defer main.deinit();
+
+    var results = [_]Inst{.{ .refinement = slot_gid }};
+    var early_state = testState(&ctx, &results, &early);
+    var main_state = testState(&ctx, &results, &main);
+    early_state.return_gid = return_gid;
+    main_state.return_gid = return_gid;
+    try splatMergeEarlyReturns(&results, &ctx, &refinements, &.{ early_state, main_state }, base_gid);
+    try std.testing.expectEqual(Refinement.RawBytes.cast, refinements.at(slot_gid).pointer.info.raw_bytes.?);
 }

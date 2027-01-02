@@ -1694,3 +1694,100 @@ test "states are set once for values that refer to each other" {
     @import("undefined_safety.zig").UndefinedSafety.setNameOnUndefined(&refinements, first, "ring");
     try std.testing.expectEqualStrings("ring", refinements.at(second).pointer.analyte.undefined_safety.?.undefined.name_when_set.?);
 }
+
+test "a possible error is reported once for the same reason, and isn't an error" {
+    const allocator = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var ctx = Context.init(allocator, &writer);
+    defer ctx.deinit();
+
+    const Meta = @import("../core.zig").Meta;
+    const UndefinedSafety = @import("undefined_safety.zig").UndefinedSafety;
+    const made: Meta = .{ .function = "f", .file = "f.zig", .line = 1, .column = 2 };
+    const branch: Meta = .{ .function = "f", .file = "f.zig", .line = 3, .column = 4 };
+    const possible: UndefinedSafety = .{ .inconsistent = .{ .undefined_meta = made, .branch_meta = branch, .is_partly_filled = true } };
+    try possible.reportInconsistentBranches(&ctx);
+    const len = writer.end;
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "possible error: use of value that may be undefined"));
+    try possible.reportInconsistentBranches(&ctx);
+    try std.testing.expectEqual(len, writer.end);
+    try std.testing.expectEqual(@as(u32, 1), ctx.possible_errors.count());
+
+    // Another reason is another error
+    const other: UndefinedSafety = .{ .inconsistent = .{ .undefined_meta = branch, .branch_meta = branch, .is_partly_filled = true } };
+    try other.reportInconsistentBranches(&ctx);
+    try std.testing.expectEqual(@as(u32, 2), ctx.possible_errors.count());
+
+    const certain: UndefinedSafety = .{ .inconsistent = .{ .undefined_meta = made, .branch_meta = branch } };
+    try std.testing.expectError(error.InconsistentBranches, certain.reportInconsistentBranches(&ctx));
+    try std.testing.expectEqual(@as(u32, 2), ctx.possible_errors.count());
+}
+
+/// Merge two paths that leave a value in these states, which had the state `before` at first.
+fn mergeStates(comptime merge_tag: anytype, multiplicity: @import("../core.zig").Multiplicity, before: anytype, paths: anytype) !bool {
+    const UndefinedSafety = @import("undefined_safety.zig").UndefinedSafety;
+    const allocator = std.testing.allocator;
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    _ = try refinements.appendEntity(.void); // what the function returns
+    const gid = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = multiplicity } });
+    refinements.at(gid).scalar.analyte.undefined_safety = before;
+
+    var results: [1]Inst = @splat(.{});
+    var tables: [2]Refinements = undefined;
+    var branches: [2]?State = undefined;
+    for (&tables, &branches, paths) |*table, *branch, path| {
+        table.* = try refinements.clone(allocator);
+        table.at(gid).scalar.analyte.undefined_safety = path;
+        branch.* = fullTestState(&ctx, &results, table);
+    }
+    defer for (&tables) |*table| table.deinit();
+    try UndefinedSafety.merge(&ctx, merge_tag, &refinements, gid, &branches, &.{ gid, gid });
+    return refinements.at(gid).scalar.analyte.undefined_safety.?.inconsistent.is_partly_filled;
+}
+
+test "an array is partly filled if only a loop left it undefined" {
+    const UndefinedSafety = @import("undefined_safety.zig").UndefinedSafety;
+    const meta: @import("../core.zig").Meta = .{ .function = "f", .file = "f.zig", .line = 1 };
+    const set: UndefinedSafety = .{ .defined = {} };
+    const unset: UndefinedSafety = .{ .undefined = .{ .meta = meta } };
+    const unclear: UndefinedSafety = .{ .inconsistent = .{ .undefined_meta = meta, .branch_meta = meta } };
+    const partly: UndefinedSafety = .{ .inconsistent = .{ .undefined_meta = meta, .branch_meta = meta, .is_partly_filled = true } };
+
+    try std.testing.expect(try mergeStates(.loop, .region, unset, [_]UndefinedSafety{ set, unset }));
+    // The loop made it undefined again
+    try std.testing.expect(!try mergeStates(.loop, .region, set, [_]UndefinedSafety{ set, unset }));
+    // Only an array can be partly filled
+    try std.testing.expect(!try mergeStates(.loop, .single, unset, [_]UndefinedSafety{ set, unset }));
+    // A branch outside of a loop is a reason of its own, unless it only keeps what a loop did
+    try std.testing.expect(!try mergeStates(.cond_br, .region, unset, [_]UndefinedSafety{ set, unset }));
+    try std.testing.expect(!try mergeStates(.cond_br, .region, partly, [_]UndefinedSafety{ partly, unset }));
+    try std.testing.expect(!try mergeStates(.cond_br, .region, partly, [_]UndefinedSafety{ partly, unclear }));
+    try std.testing.expect(try mergeStates(.cond_br, .region, partly, [_]UndefinedSafety{ partly, set }));
+    try std.testing.expect(try mergeStates(.cond_br, .single, partly, [_]UndefinedSafety{ partly, partly }));
+    // The result of a function can tell which path it took
+    try std.testing.expect(!try mergeStates(.early_return, .region, unset, [_]UndefinedSafety{ partly, set }));
+    try std.testing.expect(try mergeStates(.early_return, .region, unset, [_]UndefinedSafety{ partly, partly }));
+}
+
+test "memcpy from a constant sets the destination" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    _ = try refinements.appendEntity(.void);
+    const array_gid = try refinements.appendEntity(.{ .scalar = .{ .multiplicity = .region } });
+    refinements.at(array_gid).scalar.analyte.undefined_safety = .{ .undefined = .{ .meta = ctx.meta } };
+    const pointer_gid = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = array_gid } } });
+    refinements.at(pointer_gid).pointer.analyte.undefined_safety = .{ .defined = {} };
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = pointer_gid;
+    const state = fullTestState(&ctx, &results, &refinements);
+    try Inst.apply(state, 1, .{ .memcpy = .{
+        .dest = .{ .inst = 0 },
+        .src = .{ .interned = .{ .ip_idx = 7, .ty = .{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } } } },
+    } });
+    try std.testing.expect(refinements.at(array_gid).scalar.analyte.undefined_safety.? == .defined);
+}

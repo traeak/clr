@@ -4,6 +4,41 @@ This document records bugs found and fixed during vendor wrapper testing, includ
 
 ---
 
+## Fix: Code after the first error that CLR couldn't check
+
+**Date:** 2027-01-01
+
+Now that the check goes on after a possible error, it reaches code that it stopped at or reported wrongly:
+
+- **A function can end with a `switch` where no case returns.** Looking at what follows it read past the end of the
+  results. (`Inst.localsAreStale`)
+- **One value can be cast to a pointer to several**, e.g. a struct to `[*]const i32`. Such a pointer is now marked like
+  the one of `std.mem.asBytes` (`raw_bytes`), and keeps the mark when it is returned or stored in a struct. Reading after
+  a single number or struct, and freeing a struct as a slice, are still reported.
+- **A struct can be made with a pointer to one of several values.** The field had no memory state.
+- **`@memcpy` from a constant that only an exported function uses.** It also marks the destination as set now.
+- **The address of a field can be returned if the struct is the caller's.** It was reported as a stack pointer escape,
+  because taking the address made the field look like one of the function that did it. Ordinary programs had this too.
+- Tests: `test/integration/views.bats`, `exported.bats`, `stack_pointer.bats`
+
+---
+
+## Fix: Possible errors for arrays that a loop fills in part
+
+**Date:** 2027-01-01
+
+- **If it is only unclear how much of a number array a loop has set, a use is reported as a "possible error"**, because
+  such code often knows it from a counter or the length of a slice. The check goes on as if the value was set, so it finds
+  later errors too. It still fails at the end, because CLR can't tell such code from code that reads too much. The
+  summary of exported functions counts functions with only possible errors on their own.
+- **Everything else is reported as before:** other types than number arrays, arrays that a branch outside of a loop
+  leaves undefined, arrays that are made in the loop, arrays that were set before the loop made them undefined again,
+  and arrays that a function only sets completely on some paths.
+- Each reason is only printed once, however often the array is used.
+- Tests: `test/integration/possible_errors.bats`
+
+---
+
 ## Fix: Buffers that a function only fills if it succeeds
 
 **Date:** 2027-01-01

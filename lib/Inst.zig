@@ -2173,6 +2173,8 @@ fn localsAreStale(state: State) bool {
             // A call, or not reached. The compiler knows about some calls that they don't return.
             const gid = inst.refinement orelse continue;
             if (state.refinements.at(gid).* != .noreturn) continue;
+            // Nothing follows a switch without a case that goes on, if it is the last instruction
+            if (i + 1 == state.results.len) break true;
             const next_tag = state.results[i + 1].inst_tag orelse break true;
             if (next_tag != .unreach) break true;
             continue;

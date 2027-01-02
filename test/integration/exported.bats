@@ -291,3 +291,14 @@ load test_helper
     [ "$status" -eq 0 ]
     [[ "$output" =~ "1 exported function: 1 without errors" ]]
 }
+
+@test "no error for a function that ends with a switch where no case returns" {
+    run compile_library_and_run "$TEST_CASES/exported/never_returns/every_case.zig"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1 exported function: 1 without errors" ]]
+}
+
+@test "no error for a program with a function that ends with a switch where no case returns" {
+    run compile_and_run "$TEST_CASES/exported/never_returns/every_case_main.zig"
+    [ "$status" -eq 0 ]
+}

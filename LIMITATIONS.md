@@ -265,6 +265,11 @@ of `true` or `false` that is checked by the next condition, like `if (!read(&buf
 - a function that says how much it filled, e.g. by returning a length or the filled part
 - a flag that another part of the program sets when the buffer is filled
 
+If a loop filled a part of a number array, CLR doesn't know which part. Reading it is reported as a "possible error",
+whether the code only reads what was filled or more than that. The check goes on after it, but fails at the end.
+
+If a struct is read through a cast to a pointer to several values, like `[*]const i32`, undefined fields aren't reported.
+
 `@memset(buffer, undefined)` counts as setting the buffer, so a later use of it is usually missed.
 
 ### Memory that Only Some Paths Free

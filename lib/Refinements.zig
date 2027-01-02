@@ -63,6 +63,8 @@ pub const Refinement = union(enum) {
         readonly,
         // these raw bytes can be written to (manual, unsafe override).
         readwrite,
+        // one value that a cast made look like several, e.g. a struct as a `[*]const i32`. It can't be freed like a slice.
+        cast,
     };
 
     pub const Scalar = struct {
@@ -786,7 +788,7 @@ pub const Refinement = union(enum) {
         };
     }
 
-    fn mayHaveMany(refinements: *Refinements, info: PointerInfo) bool {
+    pub fn mayHaveMany(refinements: *Refinements, info: PointerInfo) bool {
         if (info.raw_bytes != null or refinements.at(info.to).getMultiplicity() == .region) return true;
         // A C pointer doesn't tell that there are several elements
         return tag.splatIsFromCaller(refinements, info.to) or

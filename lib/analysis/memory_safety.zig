@@ -401,7 +401,8 @@ pub const MemorySafety = union(enum) {
         // (e.g., accessing an inactive union field for the first time).
         // Match the container's memory_safety type.
         switch (container_ms) {
-            .stack => paintSpatialMemory(refinements, ptr.info.to, .{ .stack = .{ .trace = state.ctx.captureTrace(), .root_gid = null } }),
+            // A field of the caller's struct belongs to the caller too, so a function can return its address
+            .stack => |s| paintSpatialMemory(refinements, ptr.info.to, .{ .stack = .{ .trace = s.trace, .root_gid = null } }),
             .interned => |g| paintSpatialMemory(refinements, ptr.info.to, .{ .interned = g }),
             .allocated => |a| {
                 // For allocated containers, fields are part of the allocation
@@ -2325,7 +2326,7 @@ pub const MemorySafety = union(enum) {
 
         const ptr_gid: Gid = switch (src) {
             .inst => |inst| requireInst(state, inst, "memory_safety.checkPtrUseAfterFree"),
-            .interned => |interned| requireGlobal(refinements, interned, "memory_safety.checkPtrUseAfterFree"),
+            .interned => |interned| refinements.getGlobal(interned.ip_idx) orelse return, // a constant, which nothing frees
             .fnptr => return,
         };
 
@@ -2704,6 +2705,11 @@ pub const MemorySafety = union(enum) {
     /// Report mismatched allocation method (create vs alloc)
     /// alloc_is_slice: true if allocation was made with alloc (slice)
     /// free_is_slice: true if free was attempted with free (expects slice)
+    /// Whether a pointer to one value shows its bytes, which can be freed like a slice.
+    fn isByteView(info: Refinements.Refinement.PointerInfo) bool {
+        return (info.raw_bytes orelse return false) != .cast; // null for a pointer to what it was made from
+    }
+
     fn reportMethodMismatch(ctx: *Context, allocation: Allocated, alloc_is_slice: bool, free_is_slice: bool) anyerror {
         try Context.printTrace(ctx.captureTrace(), ctx.writer, "allocation method mismatch in ", .{});
         const alloc_method = if (alloc_is_slice) "alloc" else "create";
@@ -3843,7 +3849,8 @@ pub const MemorySafety = union(enum) {
             },
             .pointer => |*p| {
                 p.analyte.memory_safety = switch (src_ref.*) {
-                    .pointer => |sp| sp.analyte.memory_safety,
+                    // The field gets all the targets of a pointer union afterwards, see tag.AggregateInit
+                    inline .pointer, .pointer_union => |sp| sp.analyte.memory_safety,
                     else => null, // Type mismatch - leave untracked
                 };
                 // Aggregate initialization copies the pointer value, not the
@@ -6193,7 +6200,7 @@ pub const MemorySafety = union(enum) {
         if (pointee_analyte.memory_safety) |*ms| {
             switch (ms.*) {
                 .allocated => {
-                    if (pointee_ref.getMultiplicity() != .region and ptr_refinement.pointer.info.raw_bytes == null and !ms.allocated.from_caller) {
+                    if (pointee_ref.getMultiplicity() != .region and !isByteView(ptr_refinement.pointer.info) and !ms.allocated.from_caller) {
                         return reportMethodMismatch(ctx, ms.allocated, false, true);
                     }
                 },
@@ -6280,7 +6287,7 @@ pub const MemorySafety = union(enum) {
                 if (a.allocator_gid != allocator.gid and a.type_id != allocator.type_id and !a.from_caller) {
                     return reportMismatchedAllocator(ctx, a, allocator.type_id);
                 }
-                if (pointee.getMultiplicity() != .region and member.raw_bytes == null and !a.from_caller) {
+                if (pointee.getMultiplicity() != .region and !isByteView(member) and !a.from_caller) {
                     return reportMethodMismatch(ctx, a, false, true);
                 }
             },

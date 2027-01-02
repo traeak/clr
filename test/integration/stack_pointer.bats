@@ -238,3 +238,41 @@ assert_stack_escape_trace() {
     assert_stack_escape_trace escape_param_to_global caller 14:19 18:10 \
         "pointer was for local variable 'local'" 13:4 true
 }
+
+@test "no error for a function that returns the address of a field of the caller's struct" {
+    run compile_and_run "$TEST_CASES/stack_pointer/caller_field/returned.zig"
+    [ "$status" -eq 0 ]
+}
+
+@test "no error for an exported function that uses a writer in its own struct" {
+    run compile_library_and_run "$TEST_CASES/stack_pointer/caller_field/writer.zig"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1 exported function: 1 without errors" ]]
+}
+
+@test "detects stack pointer escape of a field of a local struct" {
+    run compile_and_run "$TEST_CASES/stack_pointer/caller_field/of_local.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "stack pointer escape in of_local.find" ]]
+    [[ "$output" =~ "of_local.zig:6:4)" ]]
+    [[ "$output" =~ "pointer was for stack memory created in of_local.find" ]]
+    [[ "$output" =~ "of_local.zig:5:4)" ]]
+}
+
+@test "detects stack pointer escape of a field whose address another function returned" {
+    run compile_and_run "$TEST_CASES/stack_pointer/caller_field/of_callee.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "stack pointer escape in of_callee.find" ]]
+    [[ "$output" =~ "of_callee.zig:10:4)" ]]
+    [[ "$output" =~ "pointer was for stack memory created in of_callee.find" ]]
+    [[ "$output" =~ "of_callee.zig:9:4)" ]]
+}
+
+@test "detects stack pointer escape through a field of the caller's struct" {
+    run compile_and_run "$TEST_CASES/stack_pointer/caller_field/holds_local.zig"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "stack pointer escape in holds_local.open" ]]
+    [[ "$output" =~ "holds_local.zig:7:4)" ]]
+    [[ "$output" =~ "pointer was for local variable 'buffer' in holds_local.open" ]]
+    [[ "$output" =~ "holds_local.zig:5:4)" ]]
+}

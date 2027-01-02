@@ -3529,3 +3529,42 @@ test "merging early returns ignores locals that a path didn't have" {
     try MemorySafety.merge(&ctx, .early_return, &refinements, target, &branches, &.{ target, target });
     try std.testing.expect(refinements.at(target).scalar.analyte.memory_safety.?.allocated.freed != null);
 }
+
+test "aggregate_init gives a field that can point to one of two values a state" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const stack: MemorySafety = .{ .stack = .{ .trace = ctx.captureTrace(), .root_gid = null } };
+    var regions: [2]Gid = undefined;
+    const union_gid = try appendRegionUnion(&refinements, &regions, .{ stack, stack });
+    refinements.at(union_gid).pointer_union.analyte.memory_safety = stack;
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = union_gid;
+    const state = testState(&ctx, &results, &refinements);
+    try Inst.apply(state, 1, .{ .aggregate_init = .{
+        .ty = .{ .@"struct" = &.{ .type_id = 100, .fields = &.{.{ .pointer = .{ .to = &.{ .scalar = .{ .multiplicity = .region } } } }} } },
+        .elements = &.{.{ .inst = 0 }},
+    } });
+    const field_gid = refinements.at(results[1].refinement.?).@"struct".fields[0];
+    try std.testing.expect(refinements.at(field_gid).pointer_union.analyte.memory_safety.? == .stack);
+}
+
+test "a field has the same origin as its struct" {
+    var ctx, var refinements = initTest();
+    defer ctx.deinit();
+    defer refinements.deinit();
+    const origin = ctx.captureTrace();
+    const stack: MemorySafety = .{ .stack = .{ .trace = origin, .root_gid = null } };
+    const field_gid = try refinements.appendEntity(.{ .scalar = .{ .analyte = .{ .memory_safety = stack } } });
+    const fields = try std.testing.allocator.dupe(Gid, &.{field_gid});
+    const struct_gid = try refinements.appendEntity(.{ .@"struct" = .{ .fields = fields, .type_id = 100, .analyte = .{ .memory_safety = stack } } });
+
+    var results: [2]Inst = @splat(.{});
+    results[0].refinement = try refinements.appendEntity(.{ .pointer = .{ .info = .{ .to = struct_gid } } });
+    const state = testState(&ctx, &results, &refinements);
+    ctx.meta.function = "callee"; // gets the address of a field of its caller's struct
+    try Inst.apply(state, 1, .{ .struct_field_ptr = .{ .base = .{ .inst = 0 }, .field_index = 0, .ty = .{ .pointer = .{ .to = &.{ .scalar = .{} } } } } });
+    const trace = refinements.at(field_gid).scalar.analyte.memory_safety.?.stack.trace;
+    try std.testing.expectEqualStrings(Context.traceLeaf(origin).?.function, Context.traceLeaf(trace).?.function);
+}

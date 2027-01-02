@@ -21,7 +21,12 @@ const std = @import("std");
 const Analyte = @import("Analyte.zig");
 pub const initAnalyses = Analyte.initModules;
 pub const deinitAnalyses = Analyte.deinitModules;
-pub const finalizeAnalyses = Analyte.finalizeModules;
+
+/// Ends the check of a program. Possible errors didn't stop it, but it still fails because of them.
+pub fn finalizeAnalyses(ctx: *Context, refinements: *Refinements) !void {
+    try Analyte.finalizeModules(ctx, refinements);
+    if (ctx.possible_errors.count() > 0) return error.PossibleError;
+}
 
 // Debug utilities
 /// Dump analysis state. Call as: clr.dump(state);

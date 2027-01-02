@@ -26,6 +26,9 @@ pub const UndefinedSafety = union(enum) {
         /// A function that was just called, or a block that just ended, set it on every path that could have this
         /// result, e.g. `true` for success. No merge keeps this, so it is only known until other paths come together.
         set_if: ?SetIf = null,
+        /// It is an array of numbers, and the only doubt is how much of it a loop set. Code often knows that from a
+        /// counter or the length of a slice, so a use is only reported as a possible error.
+        is_partly_filled: bool = false,
     },
 
     const SetIf = struct { result_gid: Gid, returned: bool };
@@ -55,6 +58,7 @@ pub const UndefinedSafety = union(enum) {
     /// Hash this analysis state for memoization.
     pub fn hash(self: @This(), hasher: *std.hash.Wyhash) void {
         hasher.update(&.{@intFromEnum(self)});
+        if (self == .inconsistent) hasher.update(&.{@intFromBool(self.inconsistent.is_partly_filled)});
     }
 
     pub fn reportUseBeforeAssign(self: @This(), ctx: *Context) anyerror!void {
@@ -123,8 +127,15 @@ pub const UndefinedSafety = union(enum) {
         };
     }
 
+    /// Returns without an error if it is only a possible one. The check then goes on as if the value was set, and fails at
+    /// its end.
     pub fn reportInconsistentBranches(self: @This(), ctx: *Context) anyerror!void {
-        try ctx.meta.print(ctx.writer, "use of value that may be undefined in ", .{});
+        const is_possible = self == .inconsistent and self.inconsistent.is_partly_filled;
+        if (is_possible) {
+            // Every use of the same memory has the same reason
+            if (!try ctx.addPossibleError(self.inconsistent.undefined_meta, self.inconsistent.branch_meta)) return;
+            try ctx.meta.print(ctx.writer, "possible error: use of value that may be undefined in ", .{});
+        } else try ctx.meta.print(ctx.writer, "use of value that may be undefined in ", .{});
         switch (self) {
             .inconsistent => |p| {
                 try p.branch_meta.print(ctx.writer, "conditional branch has conflicting status at ", .{});
@@ -137,7 +148,8 @@ pub const UndefinedSafety = union(enum) {
             .defined => unreachable,
             .undefined => unreachable, // use reportUseBeforeAssign instead
         }
-        return error.InconsistentBranches;
+        if (!is_possible) return error.InconsistentBranches;
+        try ctx.writer.flush(); // the check goes on, and can still be given up on
     }
 
     pub fn alloc(state: State, index: usize, params: tag.Alloc) !void {
@@ -606,8 +618,13 @@ pub const UndefinedSafety = union(enum) {
         try checkSrcUndefined(state, params.dest);
         try checkSrcUndefined(state, params.src);
 
-        const src_infos = regionPointerInfos(state, params.src) orelse return;
         const dest_infos = regionPointerInfos(state, params.dest) orelse return;
+        if (params.src == .interned and state.refinements.getGlobal(params.src.interned.ip_idx) == null) {
+            // A constant, e.g. a string, is always defined
+            for (dest_infos) |info| setSafetyState(state.refinements, info.to, .{ .defined = {} });
+            return;
+        }
+        const src_infos = regionPointerInfos(state, params.src) orelse return;
 
         // Copying undefined memory is legal, so propagate the state instead of
         // reporting it. Of several possible sources, the least defined one decides.
@@ -673,7 +690,7 @@ pub const UndefinedSafety = union(enum) {
                     std.debug.panic("undefined_safety.checkSrcUndefined: scalar gid {d} has no undefined_safety", .{gid});
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -682,7 +699,7 @@ pub const UndefinedSafety = union(enum) {
                     std.debug.panic("undefined_safety.checkSrcUndefined: pointer gid {d} has no undefined_safety", .{gid});
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -691,7 +708,7 @@ pub const UndefinedSafety = union(enum) {
                     std.debug.panic("undefined_safety.checkSrcUndefined: pointer union gid {d} has no undefined_safety", .{gid});
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -1702,7 +1719,7 @@ pub const UndefinedSafety = union(enum) {
                     std.debug.panic("undefined_safety.load: pointer union has no undefined_safety", .{});
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                     .defined => {},
                 }
                 for (refinements.at(gid).pointer_union.members) |member| {
@@ -1723,7 +1740,7 @@ pub const UndefinedSafety = union(enum) {
                             if (field_ref.scalar.analyte.undefined_safety) |undef| {
                                 switch (undef) {
                                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                                     .defined => {},
                                 }
                             }
@@ -1748,13 +1765,12 @@ pub const UndefinedSafety = union(enum) {
                 const undef = s.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
-                    .defined => {
-                        // Propagate defined state to the loaded value
-                        const idx = results[index].refinement.?;
-                        refinements.at(idx).scalar.analyte.undefined_safety = .{ .defined = {} };
-                    },
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
+                    .defined => {},
                 }
+                // Propagate defined state to the loaded value
+                const idx = results[index].refinement.?;
+                refinements.at(idx).scalar.analyte.undefined_safety = .{ .defined = {} };
             },
             .pointer => |ind| {
                 // Check source pointer's undefined state
@@ -1767,21 +1783,20 @@ pub const UndefinedSafety = union(enum) {
                 };
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
-                    .defined => {
-                        // Propagate defined state to the loaded value.
-                        // valueCopy creates a new pointer entity that needs undefined_safety set.
-                        const idx = results[index].refinement.?;
-                        setSafetyState(refinements, idx, .{ .defined = {} });
-                    },
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
+                    .defined => {},
                 }
+                // Propagate defined state to the loaded value.
+                // valueCopy creates a new pointer entity that needs undefined_safety set.
+                const idx = results[index].refinement.?;
+                setSafetyState(refinements, idx, .{ .defined = {} });
             },
             .pointer_union => |p| {
                 const undef = p.analyte.undefined_safety orelse
                     std.debug.panic("load: pointer union has no undefined_safety", .{});
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                     .defined => {},
                 }
             },
@@ -1793,7 +1808,7 @@ pub const UndefinedSafety = union(enum) {
                         const undef = s.analyte.undefined_safety orelse return;
                         switch (undef) {
                             .undefined => return undef.reportUseBeforeAssign(ctx),
-                            .inconsistent => return undef.reportInconsistentBranches(ctx),
+                            .inconsistent => try undef.reportInconsistentBranches(ctx),
                             .defined => {},
                         }
                     },
@@ -1807,7 +1822,7 @@ pub const UndefinedSafety = union(enum) {
                         const undef = s.analyte.undefined_safety orelse return;
                         switch (undef) {
                             .undefined => return undef.reportUseBeforeAssign(ctx),
-                            .inconsistent => return undef.reportInconsistentBranches(ctx),
+                            .inconsistent => try undef.reportInconsistentBranches(ctx),
                             .defined => {},
                         }
                     },
@@ -1827,7 +1842,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = f.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                     .defined => {},
                 }
             },
@@ -1836,7 +1851,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = a.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                     .defined => {},
                 }
             },
@@ -1844,7 +1859,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = h.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                     .defined => {},
                 }
             },
@@ -1922,7 +1937,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = sc.analyte.undefined_safety orelse @panic("struct_field_val: field scalar has no undefined state");
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                     .defined => {},
                 }
             },
@@ -1930,7 +1945,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = ind.analyte.undefined_safety orelse @panic("struct_field_val: field pointer has no undefined state");
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(ctx),
                     .defined => {},
                 }
             },
@@ -1958,8 +1973,15 @@ pub const UndefinedSafety = union(enum) {
         switch (orig_ref.*) {
             .scalar => |*s| {
                 if (mergeUndefinedFromBranches(ctx, branches, branch_gids, getScalarUndefined)) |merged| {
+                    const before = s.analyte.undefined_safety;
                     s.analyte.undefined_safety = merged;
                     if (merged != .inconsistent) return;
+                    s.analyte.undefined_safety.?.inconsistent.is_partly_filled =
+                        isPartlyFilled(branches, branch_gids, if (s.multiplicity != .region) .branch else switch (merge_tag) {
+                            .loop => if (isUnset(before)) .loop else .branch,
+                            .early_return => .function,
+                            else => if (wasUnsetBeforeLoop(ctx, orig_gid)) .loop else .branch,
+                        });
                     s.analyte.undefined_safety.?.inconsistent.set_if = if (merge_tag == .early_return)
                         setIfReturned(branches, branch_gids, true) orelse setIfReturned(branches, branch_gids, false)
                     else
@@ -1979,6 +2001,43 @@ pub const UndefinedSafety = union(enum) {
             // No undefined tracking on these container types - recursion handled by tag.zig
             else => {},
         }
+    }
+
+    /// Whether a loop is the only reason why an array can be undefined. `place` says what the paths are. For a loop,
+    /// they are its runs or parts of them, and the array wasn't set before it. A path outside of a loop that leaves the array
+    /// undefined is a reason of its own. So is a path of a function that sets all of it while another one doesn't, as its
+    /// result tells which one it was, e.g. an error. A single value can only be from such an array, so it is like a branch.
+    fn isPartlyFilled(branches: []const ?State, branch_gids: []const ?Gid, place: enum { loop, branch, function }) bool {
+        var was_partly_filled = false;
+        for (branches, branch_gids) |branch_opt, branch_gid_opt| {
+            const branch = branch_opt orelse continue; // unreachable branch
+            const undef = getScalarUndefined(branch, branch_gid_opt orelse continue) orelse continue; // like in the merge
+            switch (undef) {
+                .defined => if (place == .function) return false,
+                .undefined => if (place != .loop) return false,
+                .inconsistent => |p| {
+                    if (!p.is_partly_filled) return false;
+                    was_partly_filled = true;
+                },
+            }
+        }
+        return place == .loop or was_partly_filled;
+    }
+
+    /// Whether the innermost running loop that is newer than this array began when the array wasn't set completely. If it was,
+    /// the loop made it undefined again. If there is no such loop, each run has an array of its own.
+    fn wasUnsetBeforeLoop(ctx: *Context, gid: Gid) bool {
+        var i = ctx.loop_stack.items.len;
+        while (i > 0) {
+            i -= 1;
+            const before = ctx.loop_stack.items[i].pre_loop_refinements orelse continue; // a block, see `counted_cond_br`
+            if (gid < before.list.items.len) return isUnset(before.at(gid).scalar.analyte.undefined_safety);
+        }
+        return false;
+    }
+
+    fn isUnset(state: ?UndefinedSafety) bool {
+        return (state orelse return false) != .defined; // null for memory that isn't tracked
     }
 
     /// Null if a path that can return `returned` didn't set the value, or if no path can.
@@ -2306,7 +2365,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = s.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -2314,7 +2373,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = p.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -2322,7 +2381,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = p.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -2330,7 +2389,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = h.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -2371,7 +2430,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = s.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },
@@ -2379,7 +2438,7 @@ pub const UndefinedSafety = union(enum) {
                 const undef = p.analyte.undefined_safety orelse return;
                 switch (undef) {
                     .undefined => return undef.reportUseBeforeAssign(state.ctx),
-                    .inconsistent => return undef.reportInconsistentBranches(state.ctx),
+                    .inconsistent => try undef.reportInconsistentBranches(state.ctx),
                     .defined => {},
                 }
             },

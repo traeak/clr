@@ -36,6 +36,9 @@ exported: ?core.Meta = null,
 /// The optionals that a condition like `a == null or b == null` checked. Only used for exported functions.
 combined_null_checks: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
+/// What was reported as a possible error, so that the check could go on. See `addPossibleError`.
+possible_errors: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
 /// Arena for error path names - strings allocated here are freed all at once at end of run
 error_name_arena: std.heap.ArenaAllocator,
 
@@ -192,8 +195,22 @@ pub fn init(allocator: std.mem.Allocator, writer: *std.Io.Writer) Context {
     };
 }
 
+/// Whether a possible error is a new one. Its reason consists of two places: where memory was made undefined, and
+/// where it became unclear whether it was set.
+pub fn addPossibleError(self: *Context, undefined_meta: core.Meta, branch_meta: core.Meta) !bool {
+    var hasher = std.hash.Wyhash.init(0);
+    for ([_]core.Meta{ undefined_meta, branch_meta }) |meta| {
+        hasher.update(meta.file);
+        hasher.update(std.mem.asBytes(&meta.line));
+        const column: u32 = meta.column orelse 0; // optional, as not every place has one
+        hasher.update(std.mem.asBytes(&column));
+    }
+    return !(try self.possible_errors.getOrPut(self.allocator, hasher.final())).found_existing;
+}
+
 pub fn deinit(self: *Context) void {
     self.combined_null_checks.deinit(self.allocator);
+    self.possible_errors.deinit(self.allocator);
     self.trace_arena.deinit();
     self.error_name_arena.deinit();
     for (self.loop_stack.items) |*frame| {

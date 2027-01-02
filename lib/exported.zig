@@ -253,15 +253,20 @@ fn run(program: *const Program, function: *const Function) void {
     defer _ = gpa.deinit();
     var buffer: [4096]u8 = undefined;
     var file_writer = core.stdoutWriter(&buffer);
-    runWith(program, function, gpa.allocator(), &file_writer.interface) catch |err| {
+    const is_clean = runWith(program, function, gpa.allocator(), &file_writer.interface) catch |err| {
         std.debug.print("Error: {}\n", .{err});
         file_writer.interface.flush() catch {};
         std.process.exit(1);
     };
     file_writer.interface.flush() catch {};
+    if (!is_clean) std.process.exit(possible_error_status);
 }
 
-pub fn runWith(program: *const Program, function: *const Function, allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
+/// How a process ends that only found possible errors
+const possible_error_status = 2;
+
+/// False if there are possible errors.
+pub fn runWith(program: *const Program, function: *const Function, allocator: std.mem.Allocator, writer: *std.Io.Writer) !bool {
     try Analyte.initModules(allocator);
     defer Analyte.deinitModules();
     var ctx = Context.init(allocator, writer);
@@ -285,12 +290,13 @@ pub fn runWith(program: *const Program, function: *const Function, allocator: st
 
     _ = try function.run(&ctx, &refinements, return_gid, args);
     refinements.testValid(0);
+    return ctx.possible_errors.count() == 0;
 }
 
 /// A function that takes longer is given up on, so that the others are still checked.
 const max_seconds = 120;
 
-const Outcome = enum { clean, has_error, failed };
+const Outcome = enum { clean, has_possible_error, has_error, failed };
 
 /// Check every function in a process of its own, because the analyzer exits after an error, and stops if there is
 /// something that it doesn't support.
@@ -308,6 +314,7 @@ pub fn runAll(program: *const Program, functions: []const Function) noreturn {
     var file_writer = core.stdoutWriter(&buffer);
     const out = &file_writer.interface;
     out.print("{d} exported function{s}: {d} without errors", .{ functions.len, if (functions.len == 1) "" else "s", counts.get(.clean) }) catch {};
+    if (counts.get(.has_possible_error) > 0) out.print(", {d} with only possible errors", .{counts.get(.has_possible_error)}) catch {};
     if (counts.get(.has_error) > 0) out.print(", {d} with an error", .{counts.get(.has_error)}) catch {};
     if (counts.get(.failed) > 0) out.print(", {d} that CLR can't check", .{counts.get(.failed)}) catch {};
     out.writeAll("\n") catch {};
@@ -337,7 +344,11 @@ fn check(program: *const Program, function: ?*const Function) Outcome {
         else => |err| std.debug.panic("unable to wait for a process: {s}", .{@tagName(err)}),
     };
     const ended: u32 = @bitCast(status);
-    if (linux.W.IFEXITED(ended)) return if (linux.W.EXITSTATUS(ended) == 0) .clean else .has_error;
+    if (linux.W.IFEXITED(ended)) return switch (linux.W.EXITSTATUS(ended)) {
+        0 => .clean,
+        possible_error_status => .has_possible_error,
+        else => .has_error,
+    };
     if (linux.W.TERMSIG(ended) == .ALRM) {
         std.debug.print("CLR can't check {s}: it takes longer than {d} seconds\n", .{ name, max_seconds });
     } else {
